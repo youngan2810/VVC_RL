@@ -335,3 +335,89 @@ class CausalCriticTests(unittest.TestCase):
             require_gate(p,b)
             other=json.loads(json.dumps(b));other['ppo']['clips_per_update']=2
             with self.assertRaises(RuntimeError):require_gate(p,other)
+
+
+class CombinedLauncherTests(unittest.TestCase):
+    """Exercise the published launcher boundaries without GPU work or optimization."""
+    def cells(self):
+        p=Path(__file__).resolve().parents[1]/'notebooks/VVC_RL_D_Series_Training_Kaggle.ipynb'
+        return [''.join(c['source']) for c in json.loads(p.read_text(encoding='utf-8'))['cells'] if c['cell_type']=='code']
+    def resolver(self):
+        import ast
+        source=next(s for s in self.cells() if s.startswith('def live('))
+        function=next(n for n in ast.parse(source).body if isinstance(n,ast.FunctionDef) and n.name=='resolve_resume_package')
+        namespace={'Path':Path};exec(compile(ast.Module(body=[function],type_ignores=[]),'<resume resolver>','exec'),namespace)
+        return namespace['resolve_resume_package']
+    def package(self,root):
+        source=root/'source';source.mkdir();(source/'proof.txt').write_bytes(b'CPU-only launcher contract')
+        (source/'checkpoints').mkdir();(source/'checkpoints/latest.pt').write_bytes(b'not a real model')
+        (source/'PROGRESS.json').write_text(json.dumps({'iteration':5,'validation_pending':True}))
+        archive=root/'safe.zip';export_run(source,archive)
+        expanded=root/'expanded';expanded.mkdir()
+        with zipfile.ZipFile(archive) as z:
+            for name in ('VVC_RL_payload.bin','payload_sha256.txt'):(expanded/name).write_bytes(z.read(name))
+        return archive,expanded
+    def test_resume_zip_payload_and_expanded_directory(self):
+        resolve=self.resolver()
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);archive,expanded=self.package(root)
+            for i,path in enumerate((archive,expanded/'VVC_RL_payload.bin',expanded)):
+                package=resolve(path);destination=root/f'restored{i}';import_run(package,destination)
+                self.assertEqual((destination/'proof.txt').read_bytes(),b'CPU-only launcher contract')
+    def test_resume_rejects_missing_sidecar_corruption_and_failed_wrapper(self):
+        resolve=self.resolver()
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);archive,expanded=self.package(root);side=expanded/'payload_sha256.txt'
+            side.write_bytes(b'0'*64)
+            with self.assertRaisesRegex(ValueError,'digest mismatch'):resolve(expanded)
+            side.unlink()
+            with self.assertRaisesRegex(ValueError,'payload_sha256'):resolve(expanded)
+            failed=root/'run_FAILED_fixture.zip';failed.write_bytes(archive.read_bytes())
+            with self.assertRaisesRegex(ValueError,'non-FAILED'):resolve(failed)
+            with self.assertRaises(FileNotFoundError):resolve(root/'missing')
+    def control_namespace(self,root,variant,budget):
+        import sys,time
+        checkpoint=root/'train/checkpoints/best_validation.pt';checkpoint.parent.mkdir(parents=True,exist_ok=True);checkpoint.write_bytes(b'not a real model')
+        calls=[]
+        return {'RUN_FIXED_DIAGNOSTICS':True,'VARIANT':variant,'MAX_DIAGNOSTIC_ENCODES':budget,
+            'verify_source':lambda:None,'gate_check':lambda:None,'TRAIN':root/'train','WORK':root,'TAG':'CPU','time':time,'sys':sys,
+            'live':lambda command,*args:calls.append(command),'common_args':lambda:[],'REPO':root,'PREFLIGHT':root/'gate'},calls
+    def test_control_mode_and_budget_match_runtime_planner(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from vvcrl.diagnose import diagnose
+        from vvcrl.config import D5_STATE
+        code=next(s for s in self.cells() if s.startswith('if RUN_FIXED_DIAGNOSTICS:'))
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            for variant,version,mode,needed in (('D4',D4_STATE,'rd',120),('D5',D5_STATE,'rd',120),('D3',D3_STATE,'compact',60)):
+                namespace,calls=self.control_namespace(root,variant,needed);exec(code,namespace)
+                self.assertEqual(len(calls),1);command=calls[0]
+                self.assertEqual(command[command.index('--diagnostic-mode')+1],mode)
+                self.assertEqual(command[command.index('--max-diagnostic-encodes')+1],needed)
+                with patch('vvcrl.diagnose.VideoCatalog',return_value=SimpleNamespace(selected={'val':['a','b','c','d']})):
+                    with self.assertRaisesRegex(ValueError,'need up to '+str(needed)):
+                        diagnose(root,root/'unused',root/'gate',{},root,root,root/'checkpoint',state_version=version,mode=mode,max_encodes=needed-1)
+    def test_controls_are_disabled_or_require_explicit_sufficient_budget(self):
+        code=next(s for s in self.cells() if s.startswith('if RUN_FIXED_DIAGNOSTICS:'))
+        exec(code,{'RUN_FIXED_DIAGNOSTICS':False})
+        with tempfile.TemporaryDirectory() as d:
+            for budget in (0,119,True):
+                namespace,calls=self.control_namespace(Path(d),'D5',budget)
+                with self.assertRaisesRegex(ValueError,'Explicitly authorize'):exec(code,namespace)
+                self.assertEqual(calls,[])
+    def test_training_cell_imports_expanded_safe_before_dispatching_resume(self):
+        import sys,time
+        code=next(s for s in self.cells() if s.startswith('if RUN_MINI_TRAINING:'))
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);_,expanded=self.package(root);calls=[];train=root/'restored'
+            def live(command,*unused):
+                calls.append(command)
+                if 'import' in command:import_run(command[command.index('--package')+1],command[command.index('--output')+1])
+            namespace=dict(RUN_MINI_TRAINING=True,verify_source=lambda:None,gate_check=lambda:None,
+                RESUME_PACKAGE=str(expanded),RESUME_EXISTING=True,resolve_resume_package=self.resolver(),
+                TRAIN=train,Path=Path,sys=sys,json=json,live=live,REPO=root,ADDITIONAL_UPDATES=0,FINAL_TARGET=20,
+                time=time,SESSION_HOURS=1.,STARTED=time.monotonic(),PREFLIGHT=root/'gate',VAL_EVERY=5,common_args=lambda:[])
+            exec(code,namespace)
+            self.assertEqual(len(calls),2);self.assertIn('import',calls[0]);self.assertIn('train-mini',calls[1])
+            self.assertEqual(calls[1][calls[1].index('--resume')+1],train/'checkpoints/latest.pt')
