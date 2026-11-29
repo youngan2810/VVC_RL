@@ -2,7 +2,7 @@ import hashlib,io,copy
 import torch
 from torch import nn
 from torch.distributions import Categorical
-from .config import NY,NX,N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,D2_NEUTRAL_STATE,D4_STATE,BUDGET_VALUE_SCALE
+from .config import NY,NX,N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,D2_NEUTRAL_STATE,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE
 
 class ActorCritic(nn.Module):
     def __init__(self,state_version=LEGACY_STATE):
@@ -54,6 +54,15 @@ class ActorCritic(nn.Module):
                     nn.init.zeros_(head[-1].weight);nn.init.zeros_(head[-1].bias)
             if state_version==D2_NEUTRAL_STATE:
                 with torch.no_grad():self.actor.bias.zero_()
+        if state_version==D5_STATE:
+            # Preserve seeded Actor AND initial legacy value exactly. New heads
+            # are residuals; prefix information is task-only (CPU probe did not
+            # support giving it to the bitrate predictor).
+            with torch.random.fork_rng(devices=[]):
+                self.critic_task_context=nn.Sequential(nn.Linear(context_size+CRITIC_CONTEXT_SIZE,64),nn.Tanh(),nn.Linear(64,1))
+                self.critic_cost=nn.Sequential(nn.Linear(context_size,64),nn.Tanh(),nn.Linear(64,1))
+                for head in (self.critic_task_context,self.critic_cost):
+                    nn.init.zeros_(head[-1].weight);nn.init.zeros_(head[-1].bias)
 
     def actor_parameters(self):
         modules=[self.spatial,self.global_net,self.actor]
@@ -62,7 +71,9 @@ class ActorCritic(nn.Module):
 
     def critic_parameters(self):
         if self.state_version not in D_STATES:raise ValueError('Shared representation has no disjoint critic partition')
-        return [p for module in (self.critic_spatial,self.critic_global,self.critic,self.auxiliary) for p in module.parameters()]
+        modules=[self.critic_spatial,self.critic_global,self.critic,self.auxiliary]
+        if self.state_version==D5_STATE:modules.extend((self.critic_task_context,self.critic_cost))
+        return [p for module in modules for p in module.parameters()]
 
     def _features(self,x,g,spatial,global_net):
         z=spatial(x);global_z=global_net(g)
@@ -84,9 +95,9 @@ class ActorCritic(nn.Module):
         anchor total, or terminal outcome is used. The terminal potential is
         zero via the existing done mask in GAE, never a next-episode offset.
         """
-        if self.state_version!=D4_STATE:return g.new_zeros(len(g))
+        if self.state_version not in BUDGET_STATES:return g.new_zeros(len(g))
         return (BUDGET_VALUE_SCALE*10*g[:,14]*g[:,18].clamp_min(0)).detach()
-    def evaluate(self,x,g,actions=None,deterministic=False):
+    def evaluate(self,x,g,actions=None,deterministic=False,*,critic_context=None,actor_only=False):
         z,pool=self.features(x,g);batch=len(x)
         roi=(x[:,0]>0).reshape(batch,N)
         masks=torch.stack([roi,~roi],1)
@@ -129,13 +140,31 @@ class ActorCritic(nn.Module):
             z,pool=self._features(x,g,self.critic_spatial,self.critic_global)
         aux=self.auxiliary(torch.cat([z,onehot],1)).squeeze(1)
         value_residual=self.critic(pool).squeeze(-1);value_offset=self.value_budget_offset(g)
+        value_task=value_residual;value_cost=torch.zeros_like(value_residual)
+        if self.state_version==D5_STATE:
+            if actor_only:
+                # Validation/Test needs only Actor. No GT requirement, and these
+                # explicit placeholders are never accepted as training values.
+                value_task=torch.zeros_like(value_residual);value_offset=torch.zeros_like(value_residual)
+            else:
+                if critic_context is None or critic_context.shape!=(batch,CRITIC_CONTEXT_SIZE) or not torch.isfinite(critic_context).all():raise ValueError('Training requires finite causal critic context')
+                def critic_pool(v):
+                    return torch.einsum('bcn,bhn->bhc',v.reshape(batch,v.shape[1],N),weights)/weights.sum(-1,keepdim=True).clamp_min(1e-8)
+                context=torch.cat([critic_pool(z[:,:32]).flatten(1),z[:,32:,0,0],critic_pool(x).flatten(1),g,
+                    weights.sum(-1)/area.sum(-1,keepdim=True),active.to(z.dtype)],1)
+                value_task=value_residual+self.critic_task_context(torch.cat([context,critic_context.detach()],1)).squeeze(-1)
+                value_cost=self.critic_cost(context).squeeze(-1)
+            value_residual=value_task-(10*g[:,14]).detach()*value_cost
         return {'actions':actions,'log_prob':logp,'value':value_residual+value_offset,
           'value_residual':value_residual,'value_budget_offset':value_offset,
+          'value_task':value_task,'value_cost':value_cost,
           'entropy_joint':entropy.sum(-1),'entropy_mean':entropy.sum(-1)/active.sum(-1).clamp_min(1),
           'logits':logits,'factor_logits':factor_logits,'base_factor_logits':base_logits,'residual_factor_logits':residual_logits,'factor_actions':factors,'active_factors':active,'aux_logits':aux}
-    def act(self,x,g,deterministic=False):
+    def act(self,x,g,deterministic=False,*,critic_context=None,actor_only=False):
+        actor_only=actor_only or (self.state_version==D5_STATE and deterministic and critic_context is None)
         with torch.inference_mode():
-            result=self.evaluate(torch.as_tensor(x).unsqueeze(0),torch.as_tensor(g).unsqueeze(0),deterministic=deterministic)
+            result=self.evaluate(torch.as_tensor(x).unsqueeze(0),torch.as_tensor(g).unsqueeze(0),deterministic=deterministic,
+                critic_context=None if critic_context is None else torch.as_tensor(critic_context).unsqueeze(0),actor_only=actor_only)
         return {k:v[0].cpu().numpy() for k,v in result.items()}
 
 def state_dict_hash(weights):

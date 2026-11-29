@@ -2,7 +2,7 @@
 import ast,json,sys,subprocess,tempfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
-from vvcrl.config import fingerprint,GT_REWARD,D4_STATE
+from vvcrl.config import fingerprint,GT_REWARD,D5_STATE
 from vvcrl.repository import verify_checkout
 
 def verify_runtime(root=ROOT,expected_source_sha256=None):
@@ -45,14 +45,16 @@ def verify_d_series(root=ROOT):
         code='\n'.join(sources);commit=values.get('SOURCE_COMMIT','')
         if len(commit)!=40 or any(c not in '0123456789abcdef' for c in commit):raise ValueError('D-series requires immutable source pin')
         if values.get('EXPECTED_SOURCE_SHA256')!=actual:raise ValueError('D-series functional fingerprint differs: '+name)
-        if values.get('VARIANT')!='D4' or values.get('CREDIT_MODE')!='full-clip':raise ValueError('D4 launchers must default to full-clip credit')
-        if values.get('VARIANTS',{}).get('D4')!=(D4_STATE,GT_REWARD):raise ValueError('D4 launcher uses a stale proxy reward: '+name)
+        if values.get('VARIANT')!='D5' or values.get('CREDIT_MODE')!='full-clip':raise ValueError('D5 launchers must default to full-clip credit')
+        if values.get('VARIANTS',{}).get('D5')!=(D5_STATE,GT_REWARD):raise ValueError('D5 launcher uses a stale proxy reward: '+name)
         if 'training_ground_truth' not in code or 'dataset_script,INPUT,FRAMES,STATE_VERSION,REWARD_VERSION' not in code:
-            raise ValueError('D4 launcher lacks authenticated Train GT precheck: '+name)
+            raise ValueError('D5 launcher lacks authenticated Train GT precheck: '+name)
         if "'--gae-lambda',str(GAE_LAMBDA)" not in code or "GAE_LAMBDA = 1.0 if CREDIT_MODE == 'full-clip' else 0.95" not in code:
-            raise ValueError('D4 preflight/train/resume estimator differs: '+name)
-        if 'PPOConfig(gae_lambda=float(lam))' not in code or 'STATE_VERSION,REWARD_VERSION,FRAMES,GAE_LAMBDA' not in code:
-            raise ValueError('Gate recheck ignores selected credit estimator: '+name)
+            raise ValueError('D5 preflight/train/resume estimator differs: '+name)
+        if 'PPOConfig(gae_lambda=float(lam),clips_per_update=int(clips))' not in code or 'STATE_VERSION,REWARD_VERSION,FRAMES,GAE_LAMBDA,CLIPS_PER_UPDATE' not in code:
+            raise ValueError('Gate recheck ignores selected estimator/batch: '+name)
+        if "'--clips-per-update',CLIPS_PER_UPDATE" not in code or 'FIRST_TARGET = 5120 // (FRAMES * CLIPS_PER_UPDATE)' not in code or 'FINAL_TARGET = 80 // CLIPS_PER_UPDATE' not in code:
+            raise ValueError('D5 launcher sample budget differs from bound batch size: '+name)
         pins.append(commit)
     if len(set(pins))!=1:raise ValueError('D-series source commits differ across stages')
     print('D_SERIES_NOTEBOOKS_PASS',len(names),pins[0],actual,flush=True)

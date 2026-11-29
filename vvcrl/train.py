@@ -95,9 +95,9 @@ def resume_progress(output,state):
         if json.loads(p.read_text()).get('iteration')!=int(p.stem):raise ValueError('Update journal identity mismatch')
     return progress['validation_pending']
 
-def check_update_budget(iteration,episodes,updates,schedule_size,pending):
-    if episodes<0 or iteration<0 or iteration*2!=episodes or updates<0 or (updates==0 and not pending) or episodes+2*updates>schedule_size:
-        raise ValueError('Mini schedule/resume exceeds the unique 40-update train budget or has nothing pending')
+def check_update_budget(iteration,episodes,updates,schedule_size,pending,clips=2):
+    if clips not in (2,4) or episodes<0 or iteration<0 or iteration*clips!=episodes or updates<0 or (updates==0 and not pending) or episodes+clips*updates>schedule_size:
+        raise ValueError('Mini schedule/resume exceeds the unique clip budget or has nothing pending')
 
 def export_training_run(output,invocation,failed=False):
     """A failed attempt must not overwrite the last resumable SAFE export."""
@@ -143,12 +143,12 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
         if pending and iteration%val_every:raise ValueError('Unexpected pending validation')
     catalog=VideoCatalog(input_root,mode='mini',seed=20261111);catalog.check_available(('train','val'))
     schedule=mixed_train_schedule(catalog.selected['train'],seed=seed) if train_schedule=='mixed' else list(itertools.product(catalog.selected['train'],RATES))
-    check_update_budget(iteration,episodes,updates,len(schedule),pending)
+    check_update_budget(iteration,episodes,updates,len(schedule),pending,ppo_config.clips_per_update)
     deadline=time.monotonic()+hours*3600
-    def specs(items,split,snapshot,tag):
+    def specs(items,split,snapshot,tag,seed_offset=0):
         return [dict(input=str(input_root),output=str(output),tools=str(tools),encoder=str(toolchain['encoder']),decoder=str(toolchain['decoder']),
           snapshot=str(snapshot),model_sha256=model_hash(model),profile=asdict(profile),reward_config=asdict(reward_config),reward_scale=ppo_config.reward_scale,state_version=state_version,video=v,split=split,rate=r,price=prices.values[str(r)],
-          seed=seed+episodes+i,device=f'cuda:{i}',episode_id=f'{invocation}_{tag}_{i}',validation_gt=val_gt.get(v) if split=='val' else None,
+          seed=seed+episodes+seed_offset+i,device=f'cuda:{i}',episode_id=f'{invocation}_{tag}_{i}',validation_gt=val_gt.get(v) if split=='val' else None,
           training_gt=train_gt.get(v) if split=='train' else None) for i,(v,r) in enumerate(items)]
     latest=output/'checkpoints/latest.pt'
     def publish(pending):
@@ -199,10 +199,16 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
             if time.monotonic()>deadline-900:break
             snapshot=output/'snapshots'/f'collector_{iteration:06}.pt';snapshot.parent.mkdir(exist_ok=True)
             torch.save({'model':model.state_dict(),'state_version':state_version},snapshot)
-            items=schedule[episodes:episodes+2]
-            rows=collect(specs(items,'train',snapshot,f'train_update{iteration:06}'))
-            stats=ppo.update(load_batches(rows,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=model_hash(model)),diagnostics_path=output/'updates'/f'{iteration+1:06}_signals.npz');episodes+=2;iteration+=1
-            prices.update([r['result'] for r in rows],training=True,config=reward_config)
+            items=schedule[episodes:episodes+ppo_config.clips_per_update];rows=[]
+            # Two physical GPU workers; one frozen model/price state for all waves.
+            for wave in range(0,len(items),2):
+                tag=f'train_update{iteration:06}'+(f'_wave{wave//2}' if len(items)>2 else '')
+                rows+=collect(specs(items[wave:wave+2],'train',snapshot,tag,seed_offset=wave))
+            if len(rows)!=ppo_config.clips_per_update:raise ValueError('Incomplete fresh on-policy clip batch')
+            stats=ppo.update(load_batches(rows,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=model_hash(model)),diagnostics_path=output/'updates'/f'{iteration+1:06}_signals.npz');episodes+=len(rows);iteration+=1
+            # Keep the original price step per pair of complete Train clips.
+            # Apply after collection; never change prices mid-rollout or on Val.
+            for j in range(0,len(rows),2):prices.update([r['result'] for r in rows[j:j+2]],training=True,config=reward_config)
             atomic_json(output/'updates'/f'{iteration:06}.json',{'iteration':iteration,'episodes':episodes,'stats':stats,'prices':prices.state(),'rollout_diagnostics':rollout_summary(rows),
               'schedule_mode':train_schedule,'ppo_config':asdict(ppo_config),'completed':[{'video':r['video'],'rate':r['result']['rate'],'bits':r['result']['bits'],'budget':r['result']['budget'],'quality':r['result']['task_retention_f1_v2'],'task_utility':r['result']['task_utility'],'utility_version':r['result']['utility_version']} for r in rows]})
             pending=iteration%val_every==0

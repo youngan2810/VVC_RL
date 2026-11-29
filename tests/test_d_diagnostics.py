@@ -249,3 +249,89 @@ class DiagnosticsTests(unittest.TestCase):
             with self.assertRaises(ValueError):verify_runtime(p,expected)
             extra.unlink();source.write_bytes(b'raise RuntimeError\n')
             with self.assertRaises(ValueError):verify_runtime(p,expected)
+
+
+class CausalCriticTests(unittest.TestCase):
+    def setUp(self):torch.set_num_threads(1);torch.manual_seed(20261120)
+    def batch(self):
+        from vvcrl.config import D5_STATE
+        m=ActorCritic(D5_STATE);n=16;x=torch.rand(n,11,3,4);x[:,0]=0;x[:,0,0,0]=.5;x[:,7]=1
+        g=torch.zeros(n,20);g[:,14]=.1;g[:,18]=torch.arange(n).remainder(8)*.001
+        context=torch.zeros(n,14)
+        with torch.no_grad():out=m.evaluate(x,g,critic_context=context)
+        done=np.asarray(([False]*7+[True])*2);offset=out['value_budget_offset'].numpy()
+        task=np.repeat([.3,-.2],8).astype(np.float32);cost=np.repeat([0.,.1],8).astype(np.float32)
+        rewards=offset-np.r_[offset[1:],0.]*(~done);rewards[done]+=np.asarray([.3,-.3])
+        b={k:out[k].numpy() for k in ('actions','log_prob','value')}
+        b.update(x=x.numpy(),g=g.numpy(),critic_context=context.numpy(),task_return=task,cost_return=cost,reward=rewards.astype(np.float32),done=done,aux_target=np.zeros((n,3,4),np.float32),aux_weight=np.ones((n,3,4),np.float32))
+        return m,b
+    def test_seeded_actor_and_initial_value_match_d4(self):
+        from vvcrl.config import D4_STATE,D5_STATE
+        torch.manual_seed(11);old=ActorCritic(D4_STATE);torch.manual_seed(11);new=ActorCritic(D5_STATE)
+        for a,b in zip(old.actor_parameters(),new.actor_parameters()):self.assertTrue(torch.equal(a,b))
+        x=torch.rand(3,11,3,4);x[:,7]=1;g=torch.zeros(3,20);g[:,14]=.1
+        with torch.no_grad():a=old.evaluate(x,g,deterministic=True);b=new.evaluate(x,g,deterministic=True,critic_context=torch.zeros(3,14))
+        self.assertTrue(torch.equal(a['factor_logits'],b['factor_logits']));self.assertTrue(torch.equal(a['value'],b['value']))
+    def test_prefix_changes_cannot_change_actor_or_cost(self):
+        m,b=self.batch()
+        with torch.no_grad():m.critic_task_context[-1].weight.fill_(.05)
+        x=torch.tensor(b['x']);g=torch.tensor(b['g']);a=torch.tensor(b['actions'],dtype=torch.long)
+        first=m.evaluate(x,g,a,critic_context=torch.zeros(16,14));second=m.evaluate(x,g,a,critic_context=torch.ones(16,14))
+        self.assertTrue(torch.equal(first['factor_logits'],second['factor_logits']));self.assertTrue(torch.equal(first['log_prob'],second['log_prob']))
+        self.assertTrue(torch.equal(first['value_cost'],second['value_cost']));self.assertFalse(torch.equal(first['value_task'],second['value_task']))
+        gradients=torch.autograd.grad(second['value'].sum()+second['aux_logits'].sum(),m.actor_parameters(),allow_unused=True)
+        self.assertTrue(all(g is None or torch.count_nonzero(g)==0 for g in gradients))
+    def test_training_requires_context_actor_only_needs_no_gt(self):
+        m,b=self.batch();x=torch.tensor(b['x']);g=torch.tensor(b['g'])
+        with self.assertRaises(ValueError):m.evaluate(x,g)
+        with torch.no_grad():out=m.evaluate(x,g,deterministic=True,actor_only=True)
+        self.assertTrue(torch.equal(out['value'],torch.zeros(16)))
+        inference=m.act(b['x'][0],b['g'][0],deterministic=True)
+        np.testing.assert_array_equal(inference['actions'],out['actions'][0].numpy())
+        self.assertTrue(torch.equal(out['factor_logits'],m.evaluate(x,g,deterministic=True,critic_context=torch.zeros(16,14))['factor_logits']))
+    def test_ppo_uses_unchanged_return_and_separate_targets(self):
+        from dataclasses import replace
+        m,b=self.batch();stats=PPO(m,replace(resolve_ppo_config(m.state_version),epochs=1,minibatch=8)).update(b)
+        self.assertEqual(stats['learning_diagnostics']['credit_assignment']['selected'],'full_clip_return')
+        self.assertGreater(stats['module_diagnostics']['critic_cost']['parameter_max_change'],0)
+        self.assertGreater(stats['module_diagnostics']['critic_task_context']['parameter_max_change'],0)
+        self.assertLess(stats['replay_value_error'],2e-5)
+    def test_malformed_or_wrong_targets_are_rejected(self):
+        for key in ('critic_context','task_return','cost_return'):
+            m,b=self.batch();b.pop(key)
+            with self.assertRaises(ValueError):PPO(m).update(b)
+        m,b=self.batch();b['task_return'][0]+=1
+        with self.assertRaises(ValueError):PPO(m).update(b)
+        m,b=self.batch();b['cost_return'][:8]=-.1
+        with self.assertRaises(ValueError):PPO(m).update(b)
+    def test_context_is_strictly_previous_coding_picture(self):
+        from vvcrl.state import CausalTaskContext
+        c=CausalTaskContext(4);np.testing.assert_array_equal(c.before(0),np.zeros(14))
+        c.advance(0,3);np.testing.assert_array_equal(c.before(1),np.zeros(14))
+        with self.assertRaises(ValueError):c.before(2)
+        c.advance(1,0,[[0,0,100,100]],[[0,0,100,100,.9]],[])
+        v=c.before(2);self.assertEqual(v[1],1.);self.assertEqual(v[2],1.);self.assertEqual(v[5],1.)
+        with self.assertRaises(ValueError):c.advance(2,0)
+        c.advance(2,1,[],[],[]);self.assertTrue(np.isfinite(c.before(3)).all())
+    def test_new_batch_default_and_sample_budget(self):
+        from vvcrl.config import D4_STATE,D5_STATE
+        from vvcrl.train import check_update_budget
+        self.assertEqual(resolve_ppo_config(D4_STATE).clips_per_update,2)
+        self.assertEqual(resolve_ppo_config(D5_STATE).clips_per_update,4)
+        check_update_budget(5,20,15,80,False,4)
+        with self.assertRaises(ValueError):check_update_budget(5,10,1,80,False,4)
+        with self.assertRaises(ValueError):check_update_budget(20,80,1,80,False,4)
+
+    def test_causal_binding_rejects_old_gate_and_batch_mismatch(self):
+        from unittest.mock import patch
+        from vvcrl.config import D5_STATE,Profile,GT_REWARD
+        from vvcrl.gates import binding,required_checks,write_gate,require_gate
+        with patch('vvcrl.gates.fingerprint',return_value='fixture'),patch('vvcrl.gates.digest',return_value='fixture'):
+            b=binding('.',dict(encoder='fixture',vanilla='fixture',decoder='fixture'),Profile(),state_version=D5_STATE)
+        self.assertEqual(len(required_checks(b)),20);self.assertEqual(b['ppo']['clips_per_update'],4);self.assertEqual(b['reward']['version'],GT_REWARD)
+        self.assertFalse(b['critic_observation']['actor_receives_gt'])
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp);(p/'proof').write_bytes(b'fixture');write_gate(p,b,{k:True for k in required_checks(b)},[p/'proof'])
+            require_gate(p,b)
+            other=json.loads(json.dumps(b));other['ppo']['clips_per_update']=2
+            with self.assertRaises(RuntimeError):require_gate(p,other)

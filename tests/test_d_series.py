@@ -3,7 +3,7 @@ import json,tempfile,unittest
 from pathlib import Path
 import numpy as np
 import torch
-from vvcrl.config import (FEEDBACK_STATE,D1_STATE,D1_ISOLATED_STATE,D2_STATE,D2_NEUTRAL_STATE,D3_STATE,D4_STATE,ONLINE_STATES,
+from vvcrl.config import (FEEDBACK_STATE,D1_STATE,D1_ISOLATED_STATE,D2_STATE,D2_NEUTRAL_STATE,D3_STATE,D4_STATE,D5_STATE,GT_REWARD,ONLINE_STATES,
     D_STATES,REGION_STATES,ISOLATED_STATES,COMBINED_REWARD,ONLINE_REWARD,RewardConfig,PPOConfig,state_shape,validate_experiment,FB)
 from vvcrl.model import ActorCritic,model_hash
 from vvcrl.ppo import PPO,gae
@@ -29,7 +29,7 @@ class DSeriesTests(unittest.TestCase):
             for k in ('factor_logits','value','actions','log_prob','aux_logits'):
                 torch.testing.assert_close(reference[k],out[k],atol=1e-6,rtol=1e-6)
     def test_gradient_partition_and_update(self):
-        for v in D_STATES:
+        for v in (s for s in D_STATES if s!=D5_STATE):  # D5 causal targets are covered by CausalCriticTests.
             torch.manual_seed(22);m=ActorCritic(v);x,g=self.state(v);out=m.evaluate(x,g)
             ap,cp=m.actor_parameters(),m.critic_parameters()
             self.assertFalse(set(map(id,ap))&set(map(id,cp)))
@@ -63,7 +63,7 @@ class DSeriesTests(unittest.TestCase):
         self.assertEqual(legacy.order,(3,1,0,2))
     def test_variant_binding(self):
         for v in D_STATES:
-            cfg=RewardConfig(ONLINE_REWARD if v in ONLINE_STATES else COMBINED_REWARD)
+            cfg=RewardConfig(GT_REWARD if v==D5_STATE else ONLINE_REWARD if v in ONLINE_STATES else COMBINED_REWARD)
             validate_experiment(v,cfg)
             with self.assertRaises(ValueError):validate_experiment(v,RewardConfig())
         with self.assertRaises(ValueError):validate_experiment(FEEDBACK_STATE,RewardConfig(ONLINE_REWARD))

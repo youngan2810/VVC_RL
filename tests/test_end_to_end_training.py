@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from vvcrl import train
 from vvcrl.artifacts import import_run
-from vvcrl.config import Profile,PPOConfig,RewardConfig,atomic_json,digest,state_shape,LEGACY_STATE,FEEDBACK_STATE,D1_STATE,D1_ISOLATED_STATE,D2_STATE,D2_NEUTRAL_STATE,D3_STATE,D4_STATE,COMBINED_REWARD,ONLINE_REWARD
+from vvcrl.config import Profile,PPOConfig,RewardConfig,atomic_json,digest,state_shape,LEGACY_STATE,FEEDBACK_STATE,D1_STATE,D1_ISOLATED_STATE,D2_STATE,D2_NEUTRAL_STATE,D3_STATE,D4_STATE,D5_STATE,COMBINED_REWARD,ONLINE_REWARD
 from vvcrl.episode import verified_result
 from vvcrl.collect import load_batches
 from vvcrl.model import ActorCritic,model_hash
@@ -32,7 +32,7 @@ def fixture_collect(specs):
             x[:,3]=np.linspace(.1,.9,n)[:,None,None]
             g=np.zeros((n,gc),np.float32);g[:,0]=np.log(spec['rate']/120)
             deterministic=spec['split']=='val'
-            with torch.no_grad():out=model.evaluate(torch.from_numpy(x),torch.from_numpy(g),deterministic=deterministic)
+            with torch.no_grad():out=model.evaluate(torch.from_numpy(x),torch.from_numpy(g),deterministic=deterministic,critic_context=torch.zeros(n,14) if spec['state_version']==D5_STATE else None,actor_only=deterministic and spec['state_version']==D5_STATE)
             batch={k:out[k].numpy() for k in ('actions','log_prob','value')}
         reward=np.linspace(-.1,.2,n,dtype=np.float32)
         batch.update(x=x,g=g,reward=reward,done=np.array([False]*(n-1)+[True]),aux_target=np.ones((n,3,4),np.float32),aux_weight=np.ones((n,3,4),np.float32))
@@ -51,6 +51,30 @@ def fixture_collect(specs):
         atomic_json(folder/'SEAL.json',{p.name:digest(p) for p in folder.iterdir()})
         rows.append(dict(folder=str(folder),result=result,video=spec['video']))
     return rows
+
+
+def synchronize_causal_fixture(spec,row):
+    if spec['state_version']!=D5_STATE:return
+    from vvcrl.state import CausalTaskContext
+    folder=Path(row['folder']);r=row['result'];n=spec['profile']['frames']
+    b=dict(np.load(folder/'rollout.npz'));context=CausalTaskContext(n);contexts=[]
+    frames=[dict(k=k,poc=k) for k in range(n)]
+    if spec['split']=='train':
+        a=r['training_ap'];base=r['anchor_training_ap'];labels={f['poc']:f for f in a['ground_truth']};pred={f['image_id']:f['boxes'] for f in a['predictions']};ref={f['image_id']:f['boxes'] for f in base['predictions']}
+        for k in range(n):
+            contexts.append(context.before(k));f=labels.get(k)
+            context.advance(k,k,f['boxes'] if f else None,pred[f['image_id']] if f else None,ref[f['image_id']] if f else None)
+    else:contexts=np.zeros((n,14),np.float32)
+    b['critic_context']=np.asarray(contexts,np.float32)
+    r['critic_mode']='causal-task-prefix' if spec['split']=='train' else 'actor-only-no-training-value'
+    objective=clip_objective(r['task_utility'],r['anchor_task_utility'],r['bits'],r['anchor_bits'],r['budget'],spec['price'],RewardConfig(**spec['reward_config']))
+    r.update(clip_objective=objective,raw_return=objective['raw'])
+    b['task_return']=np.full(n,spec['reward_scale']*objective['task_component'],np.float32);b['cost_return']=np.full(n,spec['reward_scale']*objective['overshoot_fraction'],np.float32)
+    b['reward']=np.zeros(n,np.float32);b['reward'][-1]=spec['reward_scale']*objective['raw']
+    m=ActorCritic(D5_STATE);m.load_state_dict(torch.load(spec['snapshot'],weights_only=True)['model'])
+    with torch.no_grad():o=m.evaluate(torch.tensor(b['x']),torch.tensor(b['g']),torch.tensor(b['actions'],dtype=torch.long),critic_context=torch.tensor(b['critic_context']),actor_only=spec['split']=='val')
+    b['value']=o['value'].numpy();np.savez(folder/'rollout.npz',**b);atomic_json(folder/'frames.json',frames);atomic_json(folder/'result.json',r)
+    atomic_json(folder/'SEAL.json',{p.name:digest(p) for p in folder.iterdir() if p.name!='SEAL.json'})
 
 
 def rd_fixture_collect(specs):
@@ -75,6 +99,7 @@ def rd_fixture_collect(specs):
                 batch['reward']=np.zeros(spec['profile']['frames'],np.float32);batch['reward'][-1]=spec['reward_scale']*objective['raw']
                 np.savez(folder/'rollout.npz',**batch);atomic_json(folder/'result.json',result)
                 atomic_json(folder/'SEAL.json',{p.name:digest(p) for p in folder.iterdir() if p.name!='SEAL.json'})
+            synchronize_causal_fixture(spec,row)
             continue
         result=row['result'];gt=spec['validation_gt']['frames'];index=RATES.index(spec['rate'])
         if spec.get('training_gt') is not None:raise AssertionError('Training GT leaked into Validation')
@@ -90,6 +115,7 @@ def rd_fixture_collect(specs):
         folder=Path(row['folder']);(folder/'stream.266').write_bytes(bytes(bits//8))
         result['bitstream_sha256']=digest(folder/'stream.266');atomic_json(folder/'result.json',result)
         atomic_json(folder/'SEAL.json',{p.name:digest(p) for p in folder.iterdir() if p.name!='SEAL.json'})
+        synchronize_causal_fixture(spec,row)
     return rows
 
 class EndToEndTests(unittest.TestCase):
@@ -102,12 +128,12 @@ class EndToEndTests(unittest.TestCase):
     def test_training_export_import_resume_exact(self):
         torch.set_num_threads(1)
         from vvcrl.config import GT_REWARD,TRAINING_REWARD_PROTOCOL
-        variants=[(LEGACY_STATE,'task-budget-v2'),(FEEDBACK_STATE,'task-budget-v2'),(LEGACY_STATE,'task-budget-v3-progressive'),(LEGACY_STATE,'task-budget-v2-soft-iou'),(FEEDBACK_STATE,'task-budget-v3-progressive-soft-iou'),(D1_STATE,COMBINED_REWARD),(D1_ISOLATED_STATE,COMBINED_REWARD),(D2_STATE,COMBINED_REWARD),(D2_NEUTRAL_STATE,COMBINED_REWARD),(D3_STATE,ONLINE_REWARD),(D4_STATE,ONLINE_REWARD),(D4_STATE,ONLINE_REWARD,'GT-RD'),(D4_STATE,ONLINE_REWARD,'GT-RD-MC'),(D4_STATE,GT_REWARD,'GT-AP')]
+        variants=[(LEGACY_STATE,'task-budget-v2'),(FEEDBACK_STATE,'task-budget-v2'),(LEGACY_STATE,'task-budget-v3-progressive'),(LEGACY_STATE,'task-budget-v2-soft-iou'),(FEEDBACK_STATE,'task-budget-v3-progressive-soft-iou'),(D1_STATE,COMBINED_REWARD),(D1_ISOLATED_STATE,COMBINED_REWARD),(D2_STATE,COMBINED_REWARD),(D2_NEUTRAL_STATE,COMBINED_REWARD),(D3_STATE,ONLINE_REWARD),(D4_STATE,ONLINE_REWARD),(D4_STATE,ONLINE_REWARD,'GT-RD'),(D4_STATE,ONLINE_REWARD,'GT-RD-MC'),(D4_STATE,GT_REWARD,'GT-AP'),(D5_STATE,GT_REWARD,'GT-AP')]
         for variant in variants:
             version,reward_version=variant[:2];rd=len(variant)==3
             with self.subTest(version=version,reward=reward_version),tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp);cfg=RewardConfig(reward_version)
-                pc=PPOConfig(gae_lambda=1. if variant[-1] in ('GT-RD-MC','GT-AP') else .95)
+                pc=PPOConfig(gae_lambda=1. if variant[-1] in ('GT-RD-MC','GT-AP') else .95,clips_per_update=4 if version==D5_STATE else 2)
                 bind={'state_version':version,'reward':asdict(cfg),'ppo':asdict(pc)}
                 if rd:
                     from vvcrl.config import VALIDATION_SELECTION

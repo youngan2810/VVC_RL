@@ -2,7 +2,7 @@
 from itertools import combinations
 import numpy as np
 import torch
-from .config import ONLINE_STATES,uses_feedback,REGION_STATES
+from .config import ONLINE_STATES,uses_feedback,REGION_STATES,D5_STATE
 from .model import model_hash
 
 HEADS=('roi','background')
@@ -52,13 +52,13 @@ def validation_policy_diagnostics(model,batch,rows,reward_config):
     for row,start,end in zip(rows,starts,ends):
         r=row['result'];n=int(end-start);x=x_all[start:end];g=g_all[start:end]
         if r['split']!='val' or n!=r['identity']['profile']['frames']:raise ValueError('Validation diagnostic split/length differs')
-        old=model.evaluate(x,g,deterministic=True);base=old['factor_logits'];active=old['active_factors']
+        old=model.evaluate(x,g,deterministic=True,actor_only=model.state_version==D5_STATE);base=old['factor_logits'];active=old['active_factors']
         # Deterministic half-clip shift, avoiding a dependence on global RNG.
         perm=torch.roll(torch.arange(n),max(1,n//2))
         masks=x[:,0]>0
         probes={}
         def probe(name,xx,gg):
-            new=model.evaluate(xx,gg,deterministic=True)
+            new=model.evaluate(xx,gg,deterministic=True,actor_only=model.state_version==D5_STATE)
             if not torch.equal(active,new['active_factors']):raise ValueError('Probe changed ROI routing')
             probes[name]=_compare(base,new['factor_logits'],active)
         xx=x.clone();xx[:,1:3]=torch.where(masks[:,None],x[perm,1:3],0.)

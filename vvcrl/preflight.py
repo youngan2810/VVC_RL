@@ -47,15 +47,20 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
         for split in ('train','val'):
             checked[split]=[{'video':v,'sha256':digest(catalog.source(v))} for v in catalog.selected[split]]
         atomic_json(output/'LOCKED_DATASET_VERIFIED.json',{'splits':checked,'test_used':False})
-        def specs(videos,split,snapshot,model,tag):
+        def specs(videos,split,snapshot,model,tag,seed_offset=0):
             return [dict(input=str(input_root),output=str(output),tools=str(tools),encoder=str(toolchain['encoder']),decoder=str(toolchain['decoder']),
               snapshot=str(snapshot),model_sha256=model_hash(model),profile=asdict(profile),reward_config=asdict(reward_config),reward_scale=ppo_config.reward_scale,state_version=state_version,video=v,split=split,rate=120,price=1.,
-              seed=seed+i,device=f'cuda:{i}',episode_id=f'{tag}_{i}',validation_gt=val_gt.get(v) if split=='val' else None,
+              seed=seed+seed_offset+i,device=f'cuda:{i}',episode_id=f'{tag}_{i}',validation_gt=val_gt.get(v) if split=='val' else None,
               training_gt=train_gt.get(v) if split=='train' else None) for i,v in enumerate(videos)]
-        train=collect(specs(catalog.selected['train'][:2],'train',snapshot,model,'mechanical_train'))
-        if {r['device'] for r in train}!={'cuda:0','cuda:1'} or len({r['pid'] for r in train})!=2:raise ValueError('Two-GPU collection contract failed')
+        train=[]
+        for wave in range(0,ppo_config.clips_per_update,2):
+            part=collect(specs(catalog.selected['train'][wave:wave+2],'train',snapshot,model,f'mechanical_train_wave{wave//2}',seed_offset=wave))
+            if {r['device'] for r in part}!={'cuda:0','cuda:1'} or len({r['pid'] for r in part})!=2:raise ValueError('Two-GPU collection contract failed')
+            train+=part
         checks['two_gpu_collectors']=True;checks['real_train_rollout']=True
         before=model_hash(model);batch=load_batches(train,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=before);stats=ppo.update(batch,diagnostics_path=output/'MECHANICAL_SIGNALS.npz')
+        if 'critic_observation' in bind:
+            checks['causal_critic_context']=len(train)==ppo_config.clips_per_update and all(r['result']['critic_mode']=='causal-task-prefix' for r in train)
         checks['logprob_value_replay']=stats['replay_logprob_error']<=2e-5 and stats['replay_value_error']<=2e-5
         # Entropy alone can change Actor weights: require a nonzero policy-loss
         # gradient as well. This is still a mechanism check, not useful learning.
@@ -71,7 +76,8 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
                     checks['training_gt_ap'] &= proof['protocol']==TRAINING_REWARD_PROTOCOL and coco_ap(proof['ground_truth'],proof['predictions'])==proof['metrics'] and proof['metrics']['ap50_95'] is not None
             checks['training_gt_ap']=bool(checks['training_gt_ap'])
         atomic_json(output/'PPO_MECHANICAL_UPDATE.json',{'before':before,'after':model_hash(model),'stats':stats,'ppo_config':asdict(ppo_config),'train_schedule':train_schedule,'scope':'one train-only update; not evidence of useful policy'})
-        after=output/'mechanical_checkpoint.pt';prices=RatePrices();prices.update([r['result'] for r in train],config=reward_config)
+        after=output/'mechanical_checkpoint.pt';prices=RatePrices()
+        for j in range(0,len(train),2):prices.update([r['result'] for r in train[j:j+2]],config=reward_config)
         rng=torch.get_rng_state().clone()
         save_checkpoint(after,model,ppo,prices,1,len(train),bind,0.,seed)
         restored=ActorCritic(state_version);restored_ppo=PPO(restored,ppo_config)

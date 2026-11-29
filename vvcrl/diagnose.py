@@ -2,7 +2,7 @@
 from pathlib import Path
 from dataclasses import asdict
 import json,torch,uuid,itertools,sys
-from .config import Profile,RewardConfig,PPOConfig,atomic_json,LEGACY_STATE,D4_STATE,RATES,resolve_ppo_config,resolve_reward_config
+from .config import Profile,RewardConfig,PPOConfig,atomic_json,LEGACY_STATE,D4_STATE,BUDGET_STATES,RATES,resolve_ppo_config,resolve_reward_config
 from .gates import binding,require_gate
 from .model import ActorCritic,model_hash
 from .train import load_checkpoint
@@ -21,10 +21,10 @@ def diagnose(root,output,gate,toolchain,input_root,tools,checkpoint,profile=Prof
     """
     ppo_config=resolve_ppo_config(state_version,ppo_config)
     reward_config=resolve_reward_config(state_version,reward_config)
-    if mode=='auto':mode='rd' if state_version==D4_STATE else 'legacy'
+    if mode=='auto':mode='rd' if state_version in BUDGET_STATES else 'legacy'
     if mode not in ('legacy','compact','rd'):raise ValueError('Unknown diagnostic mode')
     rd=mode=='rd'
-    if (state_version==D4_STATE)!=rd:raise ValueError('D4 requires GT RD diagnostics; legacy/compact modes are historical teacher-only protocols')
+    if (state_version in BUDGET_STATES)!=rd:raise ValueError('D4 requires GT RD diagnostics; legacy/compact modes are historical teacher-only protocols')
     if type(max_encodes) is not int or max_encodes<0:raise ValueError('Invalid diagnostic encode budget')
     catalog=VideoCatalog(input_root,mode='mini',seed=20261111)
     rates=RATES if rd else ((50,120,200) if mode=='compact' else (120,))

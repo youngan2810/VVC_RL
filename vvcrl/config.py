@@ -22,7 +22,10 @@ D2_STATE='d2-region-v1'
 D2_NEUTRAL_STATE='d2-region-neutral-v1'
 D3_STATE='d3-online-budget-v1'
 D4_STATE='d4-budget-value-v1'
-ONLINE_STATES=(D3_STATE,D4_STATE)
+D5_STATE='d5-causal-task-value-v1'
+BUDGET_STATES=(D4_STATE,D5_STATE)
+CRITIC_CONTEXT_SIZE=14
+ONLINE_STATES=(D3_STATE,*BUDGET_STATES)
 D_STATES=(D1_STATE,D1_ISOLATED_STATE,D2_STATE,D2_NEUTRAL_STATE,*ONLINE_STATES)
 REGION_STATES=(D2_STATE,D2_NEUTRAL_STATE,*ONLINE_STATES)
 ISOLATED_STATES=(D1_ISOLATED_STATE,*REGION_STATES)
@@ -45,7 +48,8 @@ def validate_experiment(state_version,reward_config):
     state_shape(state_version);reward_config.validate()
     if state_version in D_STATES:
         expected=ONLINE_REWARD if state_version in ONLINE_STATES else COMBINED_REWARD
-        if reward_config.version!=expected and not (state_version==D4_STATE and reward_config.version==GT_REWARD):raise ValueError('D-series state/reward binding mismatch')
+        if reward_config.version!=expected and not (state_version in BUDGET_STATES and reward_config.version==GT_REWARD):raise ValueError('D-series state/reward binding mismatch')
+        if state_version==D5_STATE and reward_config.version!=GT_REWARD:raise ValueError('Causal task critic requires authenticated Train GT AP reward')
     elif reward_config.online:
         raise ValueError('Online reward requires an online-budget state for policy experiments')
 
@@ -76,7 +80,7 @@ class RewardConfig:
 def resolve_reward_config(state_version=LEGACY_STATE,config=None):
     state_shape(state_version)
     if config is None:
-        config=RewardConfig(GT_REWARD if state_version==D4_STATE else
+        config=RewardConfig(GT_REWARD if state_version in BUDGET_STATES else
             ONLINE_REWARD if state_version==D3_STATE else COMBINED_REWARD if state_version in D_STATES else 'task-budget-v2')
     if not isinstance(config,RewardConfig):raise ValueError('Expected a RewardConfig or None')
     validate_experiment(state_version,config)
@@ -96,6 +100,7 @@ class PPOConfig:
     max_grad:float=.5
     target_kl:float=.05
     reward_scale:float=100.
+    clips_per_update:int=2
     def validate(self):
         if not all(math.isfinite(float(v)) for v in asdict(self).values()):
             raise ValueError('PPO configuration must be finite')
@@ -103,6 +108,7 @@ class PPOConfig:
             raise ValueError('Locked experiment supports gamma=1 and GAE lambda in {0.95, 1.0}')
         if self.learning_rate<=0 or self.epochs<1 or self.minibatch<1 or not 0<self.clip<1 or self.max_grad<=0 or self.target_kl<=0 or self.reward_scale<=0:
             raise ValueError('Invalid PPO optimizer configuration')
+        if type(self.clips_per_update) is not int or self.clips_per_update not in (2,4):raise ValueError('Choose two or four complete clips per update')
         return self
 
 def resolve_ppo_config(state_version=LEGACY_STATE,config=None):
@@ -113,8 +119,9 @@ def resolve_ppo_config(state_version=LEGACY_STATE,config=None):
     as a separate, source/gate/checkpoint-bound controlled experiment.
     """
     state_shape(state_version)
-    if config is None:config=PPOConfig(gae_lambda=1. if state_version==D4_STATE else .95)
+    if config is None:config=PPOConfig(gae_lambda=1. if state_version in BUDGET_STATES else .95,clips_per_update=4 if state_version==D5_STATE else 2)
     if not isinstance(config,PPOConfig):raise ValueError('Expected a PPOConfig or None')
+    if state_version==D5_STATE and config.gae_lambda!=1.:raise ValueError('Causal task/cost targets require full-clip credit lambda=1')
     return config.validate()
 
 @dataclass(frozen=True)

@@ -2,7 +2,7 @@ from dataclasses import asdict
 from pathlib import Path
 import numpy as np
 import torch
-from .config import PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,BUDGET_VALUE_SCALE,resolve_ppo_config
+from .config import PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE,resolve_ppo_config
 
 def gae(rewards,values,terminated,gamma=1.,lam=.95,last_value=0.):
     r=np.asarray(rewards,np.float32);v=np.asarray(values,np.float32);d=np.asarray(terminated,bool)
@@ -101,7 +101,7 @@ def policy_state_diagnostics(model,batch):
         x=torch.as_tensor(batch['x'],dtype=torch.float32)
         g=torch.as_tensor(batch['g'],dtype=torch.float32)
         actions=torch.as_tensor(batch['actions'],dtype=torch.long)
-        out=model.evaluate(x,g,actions)
+        out=model.evaluate(x,g,actions,actor_only=model.state_version==D5_STATE)
         return {**head_diagnostics(out),'joint':joint_diagnostics(out)}
 
 def diagnostic_groups(model):
@@ -110,6 +110,7 @@ def diagnostic_groups(model):
             'value_head':model.critic,'auxiliary':model.auxiliary}
     if model.state_version in REGION_STATES:
         groups.update(roi_residual=model.region_heads[0],bg_residual=model.region_heads[1])
+    if model.state_version==D5_STATE:groups.update(critic_task_context=model.critic_task_context,critic_cost=model.critic_cost)
     return {k:list(v.parameters()) for k,v in groups.items()}
 
 def norm_of(grads):
@@ -127,7 +128,7 @@ def residual_mechanics_ok(model,stats):
 class PPO:
     def __init__(self,model,config=None):
         config=resolve_ppo_config(model.state_version,config);self.model,self.config=model,config
-        if model.state_version==D4_STATE and config.reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('D4 analytic value requires reward_scale=100')
+        if model.state_version in BUDGET_STATES and config.reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('Analytic value requires reward_scale=100')
         self.isolated=model.state_version in ISOLATED_STATES
         if model.state_version in D_STATES:
             ap,cp=model.actor_parameters(),model.critic_parameters()
@@ -170,8 +171,18 @@ class PPO:
         adv=(adv-adv.mean())/(adv.std(unbiased=False)+1e-8)
         if not torch.isfinite(adv).all() or not torch.isfinite(ret).all() or not np.isfinite(td_error).all() or not np.isfinite(variance):raise ValueError('Nonfinite PPO return/advantage')
         target=torch.as_tensor(batch['aux_target'],dtype=torch.float32);weight=torch.as_tensor(batch['aux_weight'],dtype=torch.float32)
+        context=task_return=cost_return=None
+        if m.state_version==D5_STATE:
+            for key,shape in (('critic_context',(n,CRITIC_CONTEXT_SIZE)),('task_return',(n,)),('cost_return',(n,))):
+                if key not in batch or np.asarray(batch[key]).shape!=shape or not np.isfinite(batch[key]).all():raise ValueError('Missing/invalid causal critic rollout: '+key)
+            context=torch.as_tensor(batch['critic_context'],dtype=torch.float32)
+            task_return=torch.as_tensor(batch['task_return'],dtype=torch.float32);cost_return=torch.as_tensor(batch['cost_return'],dtype=torch.float32)
+            if (cost_return<0).any():raise ValueError('Negative terminal cost target')
+            ends=np.flatnonzero(done)+1;starts=np.r_[0,ends[:-1]]
+            for start,end in zip(starts,ends):
+                if (task_return[start:end]!=task_return[start]).any() or (cost_return[start:end]!=cost_return[start]).any():raise ValueError('Task/cost targets must be complete-clip constants')
         with torch.no_grad():
-            replay=m.evaluate(x,g,a)
+            replay=m.evaluate(x,g,a,critic_context=context)
             replay_error=float((replay['log_prob']-old_log).abs().max())
             value_error=float((replay['value']-torch.as_tensor(batch['value'])).abs().max())
             learning['head_behavior_before_update']=head_diagnostics(replay)
@@ -182,7 +193,7 @@ class PPO:
             value_offset=replay['value_budget_offset'].cpu().numpy()
             value_residual=replay['value_residual'].cpu().numpy()
         extra_signals={}
-        if m.state_version==D4_STATE:
+        if m.state_version in BUDGET_STATES:
             # References use this SAME sampled trajectory and frozen values.
             # Do not infer stochastic Q from deterministic intervention runs.
             mc_advantage,_=gae(rewards,old_values,done,c.gamma,1.)
@@ -206,6 +217,20 @@ class PPO:
             extra_signals=dict(value_budget_offset=value_offset,value_residual=value_residual,
                 returns_residual=residual_returns,advantage_monte_carlo=mc_advantage,
                 advantage_gae095=short_advantage)
+        if m.state_version==D5_STATE:
+            expected=task_return-(10*g[:,14])*cost_return+torch.as_tensor(value_offset)
+            if not torch.allclose(ret,expected,rtol=2e-5,atol=3e-5):raise ValueError('Task/cost/offset targets differ from the unchanged return')
+            def explained(y,p):
+                variance=float(y.var(unbiased=False))
+                return float(1-(y-p).var(unbiased=False)/variance) if variance>1e-12 else None
+            learning['task_cost_baseline']={'task_explained_variance':explained(task_return,replay['value_task']),
+                'cost_explained_variance':explained(cost_return,replay['value_cost']),
+                'task_MSE':float((task_return-replay['value_task']).square().mean()),
+                'cost_MSE':float((cost_return-replay['value_cost']).square().mean()),
+                'zero_task_MSE':float(task_return.square().mean()),'zero_cost_MSE':float(cost_return.square().mean()),
+                'scope':'Pre-update current on-policy clips; not held-out predictor accuracy or useful-policy evidence'}
+            extra_signals.update(task_return=task_return.numpy(),cost_return=cost_return.numpy(),
+                value_task=replay['value_task'].numpy(),value_cost=replay['value_cost'].numpy())
         if not np.isfinite([replay_error,value_error]).all() or replay_error>2e-5 or value_error>2e-5:raise ValueError('Collector policy/value differs from optimizer before update')
         before_actor=m.actor.weight.detach().clone();before_critic=m.critic[-1].weight.detach().clone();metrics=[];stopped=False
         groups=diagnostic_groups(m) if m.state_version in D_STATES else {}
@@ -214,12 +239,14 @@ class PPO:
         policy_params=m.actor_parameters() if groups else list(m.actor.parameters())
         for epoch in range(c.epochs):
             for idx in torch.randperm(len(x)).split(c.minibatch):
-                out=m.evaluate(x[idx],g[idx],a[idx]);log_ratio=out['log_prob']-old_log[idx];ratio=log_ratio.exp()
+                out=m.evaluate(x[idx],g[idx],a[idx],critic_context=None if context is None else context[idx]);log_ratio=out['log_prob']-old_log[idx];ratio=log_ratio.exp()
                 kl=((ratio-1)-log_ratio).mean()
                 if not torch.isfinite(kl):raise ValueError('Nonfinite PPO KL')
                 if float(kl.detach())>c.target_kl:stopped=True;break
                 policy=-torch.minimum(ratio*adv[idx],ratio.clamp(1-c.clip,1+c.clip)*adv[idx]).mean()
-                if m.state_version==D4_STATE:
+                if m.state_version==D5_STATE:
+                    value=.5*((out['value_task']-task_return[idx]).square().mean()+(out['value_cost']-cost_return[idx]).square().mean())
+                elif m.state_version==D4_STATE:
                     # Same value error, but make the neural target explicitly
                     # exclude the known refund. Actor uses the SAME selected
                     # shaped-return convention; no double refund/subtraction.

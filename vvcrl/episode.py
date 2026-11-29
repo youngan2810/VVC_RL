@@ -2,9 +2,9 @@ from dataclasses import asdict
 from pathlib import Path
 import hashlib,json,time,shutil,gzip
 import numpy as np
-from .config import FB,W,H,DELTAS,TASK,GT_TASK,RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION
+from .config import FB,W,H,DELTAS,TASK,GT_TASK,RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,BUDGET_STATES,BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION
 from .engine import NativeProcess,verify_decode,audit_trace
-from .state import StateBuilder
+from .state import StateBuilder,CausalTaskContext
 from .metrics import task,summary
 from .reward import reward,clip_objective,ProgressiveBudget
 from .model import model_hash
@@ -17,7 +17,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     # No-op references have no Actor schema but use the explicitly bound reward.
     reward_config=resolve_reward_config(state_version,reward_config) if model is not None or state_version in D_STATES else (reward_config or RewardConfig()).validate()
     if not np.isfinite(reward_scale) or reward_scale<=0:raise ValueError('Invalid reward scale')
-    if state_version==D4_STATE and reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('D4 analytic value requires reward_scale=100')
+    if state_version in BUDGET_STATES and reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('Analytic value requires reward_scale=100')
     reward_config.validate();state_shape(state_version)
     if model is not None or state_version in D_STATES:validate_experiment(state_version,reward_config)
     if model is not None and fixed is not None:raise ValueError('Choose a policy or fixed control, not both')
@@ -51,6 +51,10 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     if split!='train' and not deterministic and fixed is None:raise ValueError('Validation policy must be deterministic')
     progress=ProgressiveBudget(profile.frames,rate*1000*profile.frames/30,reward_config,anchor) if reward_config.progressive else None
     before=model_hash(model) if model is not None else None
+    causal=CausalTaskContext(profile.frames) if state_version==D5_STATE and model is not None and split=='train' else None
+    if causal and anchor is None:raise ValueError('Causal task critic requires the exact paired Train anchor')
+    if causal:
+        anchor_predictions={f['image_id']:f['boxes'] for f in anchor['training_ap']['predictions']} if anchor is not None else {}
     state=StateBuilder(source,boxes,profile.frames,rate,price,state_version,reward_config)
     try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=uses_feedback(state_version))
     except BaseException:state.close();raise
@@ -58,13 +62,16 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     try:
         for k in range(profile.frames):
             obs=proc.observation();started=time.perf_counter();x,g=state.build(obs);poc=obs['poc'];occupancies.append(x[0].ravel().copy());timing['state']+=time.perf_counter()-started;started=time.perf_counter()
+            critic_context=causal.before(k) if causal else np.zeros(CausalTaskContext.size,np.float32)
             if fixed is not None:
                 requested=np.asarray(fixed(obs))
                 if requested.size!=12 or requested.dtype.kind not in 'iu' or (requested< -2).any() or (requested>2).any():raise ValueError('Fixed control requires legal integer residuals')
                 delta=requested.astype(np.int64).reshape(12);actions=delta+2;lp=value=0.
             elif model is None:actions=np.full(12,2,np.int64);delta=actions-2;lp=value=0.
             else:
-                out=model.act(x,g,deterministic);actions=out['actions'];delta=actions-2;lp=float(out['log_prob']);value=float(out['value'])
+                if state_version==D5_STATE:out=model.act(x,g,deterministic,critic_context=critic_context if causal else None,actor_only=not bool(causal))
+                else:out=model.act(x,g,deterministic)
+                actions=out['actions'];delta=actions-2;lp=float(out['log_prob']);value=float(out['value'])
             timing['decision']+=time.perf_counter()-started;started=time.perf_counter();outcome,recon=proc.step(delta);timing['encode_handshake']+=time.perf_counter()-started
             started=time.perf_counter();yuv8=np.minimum(255,(recon.astype(np.uint32)+2)>>2).astype(np.uint8);pred=detector(yuv8);timing['decoded_detector']+=time.perf_counter()-started;metrics=task(boxes[poc],pred)
             if poc in ap_frames:
@@ -72,6 +79,10 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                 ap_started=time.perf_counter()
                 ap_predictions.append({'image_id':ap_frames[poc]['image_id'],'boxes':validation_ap_prediction(detector,yuv8)})
                 timing['validation_ap_detector']=timing.get('validation_ap_detector',0.)+time.perf_counter()-ap_started
+            if causal:
+                label=ap_frames.get(poc)
+                causal.advance(k,poc,label['boxes'] if label else None,
+                    ap_predictions[-1]['boxes'] if label else None,anchor_predictions[label['image_id']] if label else None)
             baseline=anchor['by_poc'][str(poc)] if anchor is not None else {'score':metrics['score'],'matched_iou_f1_v1':metrics['matched_iou_f1_v1'],'bits':outcome['bits']}
             if reward_config.gt_ap:
                 score=anchor_score=0.
@@ -96,7 +107,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
               state_sha256=hashlib.sha256(x.tobytes()+g.tobytes()).hexdigest(),mse_y_10bit=mse,reconstruction_sha256=hashlib.sha256(recon.tobytes()).hexdigest())
             if model is not None:
                 record.update(log_probability=lp,value=value,entropy_mean=float(out['entropy_mean']),logits=out['logits'].tolist())
-                if state_version==D4_STATE:
+                if state_version in BUDGET_STATES and (state_version!=D5_STATE or causal):
                     expected_offset=reward_scale*price*rew['previous_excess_bits']/state.budget
                     value_offset=float(out['value_budget_offset'])
                     if not np.isclose(value_offset,expected_offset,rtol=2e-6,atol=2e-5):
@@ -106,6 +117,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
             if uses_feedback(state_version):record['native_feedback']={'poc':poc,'winning_qp':outcome['winning_qp'],'pre_action_ctu_qp':obs['qp']}
             records.append(record);by_poc[str(poc)]={'score':metrics['score'],'matched_iou_f1_v1':metrics['matched_iou_f1_v1'],'bits':outcome['bits']}
             for key,val in [('x',x),('g',g),('actions',actions),('log_prob',lp),('value',value),('reward',rew['train']),('done',k==profile.frames-1),('aux_target',metrics['aux_target']),('aux_weight',metrics['aux_weight'])]:batch[key].append(val)
+            if state_version==D5_STATE:batch.setdefault('critic_context',[]).append(critic_context)
             state.advance(obs,delta,outcome)
             if (k+1)%16==0:print('PICTURE_PROGRESS',split,k+1,'/',profile.frames,'poc',poc,'bits',outcome['bits_total'],flush=True)
         result=proc.finish();result['decoder_native_parity']=verify_decode(folder,decoder,profile.frames)
@@ -118,7 +130,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
           'mean_delta_background_ctus':float(actions[occ==0].mean()) if (occ==0).any() else None,
           'per_ctu_distribution':[{str(d):float(np.mean(actions[:,i]==d)) for d in DELTAS} for i in range(12)]}
         result['mean_action_entropy']=float(np.mean([r['entropy_mean'] for r in records])) if model is not None else None
-        if state_version==D4_STATE and model is not None:
+        if state_version in BUDGET_STATES and model is not None and (state_version!=D5_STATE or causal):
             result['value_budget_identity_error']=max(r['value_budget_identity_error'] for r in records)
         result.update(identity=identity,state_version=state_version,split=split,rate=rate,budget=state.budget,by_poc=by_poc,coding_order=[r['poc'] for r in records],model_sha256=before,deterministic=deterministic,
           anchor_bits=anchor['bits'] if anchor is not None else result['bits'],anchor_quality=anchor['task_retention_f1_v2'] if anchor is not None else result['task_retention_f1_v2'],
@@ -151,6 +163,10 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
         if not np.isclose(raw,expected,rtol=0,atol=1e-10):raise ValueError('Reward sum does not equal clip objective')
         if not np.isclose(sum(r['reward']['train'] for r in records),reward_scale*expected,rtol=0,atol=1e-8):raise ValueError('Scaled reward sum does not equal clip objective')
         result['raw_return']=raw;result['reward_identity_error']=abs(raw-expected)
+        if state_version==D5_STATE:
+            result['critic_mode']='causal-task-prefix' if causal else 'actor-only-no-training-value'
+            batch['task_return']=[reward_scale*objective['task_component']]*profile.frames
+            batch['cost_return']=[reward_scale*objective['overshoot_fraction']]*profile.frames
         if state_version in D_STATES and progress is not None:
             phase={}
             for rec,g in zip(records,batch['g']):

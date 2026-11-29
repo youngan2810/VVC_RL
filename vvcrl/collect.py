@@ -4,7 +4,7 @@ from pathlib import Path
 import hashlib,json,multiprocessing as mp,os,time
 import numpy as np
 import torch
-from .config import Profile,RewardConfig,atomic_json,canonical,digest,LEGACY_STATE,UTILITY_SCHEMA,state_shape,NY,NX,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION
+from .config import Profile,RewardConfig,atomic_json,canonical,digest,LEGACY_STATE,UTILITY_SCHEMA,state_shape,NY,NX,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION,D5_STATE,CRITIC_CONTEXT_SIZE
 from .model import ActorCritic,model_hash
 from .data import DETECTOR_ID,open_detector,prepared_clip
 from .episode import run_episode,verified_result,cache_identity
@@ -103,6 +103,20 @@ def load_batches(results,*,expected_split=None,state_version=None,reward_config=
         if expected_split is not None and proof.get('deterministic',expected_split=='val')!=(expected_split=='val'):raise ValueError('Rollout sampling mode differs from split')
         n=proof['identity']['profile']['frames']
         if record['x'].shape!=(n,sc,NY,NX) or record['g'].shape!=(n,gc) or record['done'].shape!=(n,) or not record['done'][-1] or record['done'][:-1].any():raise ValueError('Rollout tensor/complete episode contract mismatch')
+        if version==D5_STATE:
+            mode='causal-task-prefix' if proof['split']=='train' else 'actor-only-no-training-value'
+            if proof.get('critic_mode')!=mode:raise ValueError('Wrong critic collection mode')
+            for key,shape in (('critic_context',(n,CRITIC_CONTEXT_SIZE)),('task_return',(n,)),('cost_return',(n,))):
+                if key not in record or record[key].shape!=shape or not np.isfinite(record[key]).all():raise ValueError('Missing causal critic evidence: '+key)
+            if not np.allclose(record['task_return'],scale*proof['clip_objective']['task_component'],rtol=0,atol=2e-5) or not np.allclose(record['cost_return'],scale*proof['clip_objective']['overshoot_fraction'],rtol=0,atol=2e-5):raise ValueError('Critic targets differ from real clip objective')
+            if proof['split']=='train':
+                from .state import CausalTaskContext
+                frames=json.loads((Path(r['folder'])/'frames.json').read_text());ap=proof['training_ap'];base=proof['anchor_training_ap']
+                labels={f['poc']:f for f in ap['ground_truth']};pred={f['image_id']:f['boxes'] for f in ap['predictions']};anchor_pred={f['image_id']:f['boxes'] for f in base['predictions']};context=CausalTaskContext(n)
+                for k,frame in enumerate(frames):
+                    if not np.array_equal(record['critic_context'][k],context.before(k)):raise ValueError('Critic context uses current/future data or differs from completed prefix')
+                    label=labels.get(frame['poc']);context.advance(k,frame['poc'],label['boxes'] if label else None,pred[label['image_id']] if label else None,anchor_pred[label['image_id']] if label else None)
+            elif record['critic_context'].any() or record['value'].any():raise ValueError('Validation must be Actor-only')
         records.append(record)
     if len(set(contracts))!=1:raise ValueError('Cannot mix split, schema, reward or policy in a rollout batch')
     return {k:np.concatenate([r[k] for r in records]) for k in records[0]}

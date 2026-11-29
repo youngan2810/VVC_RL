@@ -151,6 +151,15 @@ class GroundTruthRDTests(unittest.TestCase):
             self.assertLess(result['reward_identity_error'],1e-10)
             self.assertNotIn('validation_ap',result);self.assertEqual(result['training_ap']['protocol'],TRAINING_REWARD_PROTOCOL)
             self.assertEqual(before,model_hash(model));self.assertEqual(detector.model.conf,.25)
+            from vvcrl.config import D5_STATE
+            from vvcrl.ppo import PPO
+            model5=ActorCritic(D5_STATE)
+            with patch('vvcrl.episode.NativeProcess',Native),patch('vvcrl.episode.verify_decode',return_value=True),patch('vvcrl.episode.audit_trace',return_value={'fixture':True}):
+                result5,batch5=run_episode(**args,folder=p/'causal_policy',model=model5,state_version=D5_STATE,anchor=anchor)
+            self.assertEqual(result5['critic_mode'],'causal-task-prefix')
+            np.testing.assert_array_equal(batch5['critic_context'][:26],np.zeros((26,14)))
+            self.assertEqual(batch5['critic_context'][26,1],1.)
+            self.assertLess(PPO(model5).update(batch5)['replay_value_error'],2e-5)
             with patch('vvcrl.episode.NativeProcess') as native:
                 bad=dict(args);bad.pop('training_gt')
                 with self.assertRaises(ValueError):run_episode(**bad,folder=p/'bad',model=model,state_version=D4_STATE)

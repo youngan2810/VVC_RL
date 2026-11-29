@@ -71,3 +71,49 @@ class StateBuilder:
             self.feedback_global=np.asarray([gap/63,int(roi.any()),int((~roi).any())],np.float32);self.pending=None
         self.last_action=np.asarray(deltas,np.float32).reshape(NY,NX);self.last_bits=outcome['bits'];self.used=outcome['bits_total'];self.last_poc=event['poc'];self.k+=1
     def close(self):self.raw._mmap.close()
+
+
+class CausalTaskContext:
+    """Learner-only summary of completed labelled pictures, never current/future GT.
+
+    These are baseline inputs, not AP rewards. Confidence-.25 matching is a
+    cheap prefix descriptor built from the already computed low-conf AP boxes.
+    Every picture advances the journal, including unlabelled pictures.
+    """
+    size=14
+    def __init__(self,frames):
+        if type(frames) is not int or frames<=0:raise ValueError('Invalid context horizon')
+        self.frames=frames;self.k=0;self.pocs=set();self.images=0;self.gt=0
+        self.sums=np.zeros((2,5),np.float64) # TP, FP, FN, matched IoU, matched confidence
+
+    def before(self,k):
+        if type(k) is not int or k!=self.k or k>=self.frames:raise ValueError('Noncausal critic context read')
+        def features(s):
+            tp,fp,fn,iou,confidence=s
+            return [tp/(tp+fp) if tp+fp else 0.,tp/(tp+fn) if tp+fn else 0.,
+                    iou/tp if tp else 0.,confidence/tp if tp else 0.]
+        a,b=np.asarray(features(self.sums[0])),np.asarray(features(self.sums[1]))
+        value=np.r_[self.images/self.frames,float(self.images>0),float(self.gt>0),
+                    np.log1p(self.gt)/np.log1p(self.frames*10),a,b,a[1]-b[1],a[2]-b[2]].astype(np.float32)
+        if not np.isfinite(value).all():raise ValueError('Nonfinite critic context')
+        return value
+
+    def advance(self,k,poc,ground_truth=None,predictions=None,anchor_predictions=None):
+        if type(k) is not int or k!=self.k or k>=self.frames or type(poc) is not int or not 0<=poc<self.frames or poc in self.pocs:
+            raise ValueError('Noncausal/duplicate critic context outcome')
+        if ground_truth is None:
+            if predictions is not None or anchor_predictions is not None:raise ValueError('Unlabelled context has predictions')
+        else:
+            if predictions is None or anchor_predictions is None:raise ValueError('Incomplete paired critic context')
+            from .locked.method import detection_assignments,boxes_checked
+            raw=np.asarray(ground_truth,dtype=np.float64).reshape(-1,4)
+            raw=np.c_[raw,np.ones(len(raw))];boxes_checked(raw)
+            for i,boxes in enumerate((predictions,anchor_predictions)):
+                boxes=boxes_checked(boxes);boxes=boxes[boxes[:,4]>=.25]
+                ref,pred,correct,matched=detection_assignments(raw,boxes)
+                tp=int(correct.sum());p=pred[correct];q=ref[matched[correct]]
+                inter=np.prod(np.maximum(0.,np.minimum(p[:,2:4],q[:,2:4])-np.maximum(p[:,:2],q[:,:2])),axis=1)
+                union=np.prod(p[:,2:4]-p[:,:2],axis=1)+np.prod(q[:,2:4]-q[:,:2],axis=1)-inter
+                self.sums[i]+=np.asarray([tp,len(pred)-tp,len(ref)-tp,float((inter/union).sum()),float(p[:,4].sum())])
+            self.images+=1;self.gt+=len(raw)
+        self.pocs.add(poc);self.k+=1

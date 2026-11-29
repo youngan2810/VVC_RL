@@ -3,7 +3,7 @@ from pathlib import Path
 import json,platform
 import numpy as np
 import torch
-from .config import SCHEMA,TASK,GT_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,BUDGET_VALUE_SCALE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL
+from .config import SCHEMA,TASK,GT_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL
 from .data import DETECTOR_ID
 
 MANDATORY=('unit_contracts','rgb_protocol','native_noop_parity','all_five_integer_bins','spatial_mapping','actor_to_encoder',
@@ -16,11 +16,11 @@ def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,
     reward_config=resolve_reward_config(state_version,reward_config)
     profile.validate()
     if reward_config.gt_ap and ppo_config.gae_lambda!=1.:raise ValueError('GT clip AP reward requires full-clip credit lambda=1')
-    if state_version==D4_STATE and ppo_config.reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('D4 analytic value requires reward_scale=100')
+    if state_version in BUDGET_STATES and ppo_config.reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('Analytic value requires reward_scale=100')
     if train_schedule not in ('blocked','mixed'):raise ValueError('Unknown training schedule')
     result={'schema':SCHEMA,'task':TASK,'source_sha256':fingerprint(root),'profile':asdict(profile),'ppo':asdict(ppo_config),'train_schedule':train_schedule,'reward':asdict(reward_config),'detector':DETECTOR_ID,
       'binary_sha256':{k:digest(toolchain[k]) for k in ('encoder','vanilla','decoder')},'workers':workers,'environment':environment(),'state_version':state_version,'utility_schema':UTILITY_SCHEMA,'optimization_utility':reward_config.utility}
-    if state_version==D4_STATE:
+    if state_version in BUDGET_STATES:
         from .config import VALIDATION_SELECTION
         import importlib.metadata
         if importlib.metadata.version('pycocotools')!='2.0.11':raise ValueError('COCO AP engine must be pycocotools==2.0.11')
@@ -29,10 +29,12 @@ def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,
     if reward_config.gt_ap:
         result['task']=GT_TASK
         result['training_reward_protocol']=TRAINING_REWARD_PROTOCOL
+    if state_version==D5_STATE:result['critic_observation']={'schema':'causal-paired-task-prefix/1','channels':CRITIC_CONTEXT_SIZE,'actor_receives_gt':False,'validation':'actor-only','targets':'scaled terminal GT AP gain and unpriced terminal overshoot','prefix':'strictly completed coding pictures; task head only'}
     return result
 def required_checks(bind):
     return (*MANDATORY,*(('validation_gt_ap',) if 'validation_selection' in bind else ()),
-            *(('training_gt_ap',) if 'training_reward_protocol' in bind else ()))
+            *(('training_gt_ap',) if 'training_reward_protocol' in bind else ()),
+            *(('causal_critic_context',) if 'critic_observation' in bind else ()))
 
 def write_gate(folder,bind,checks,evidence):
     folder=Path(folder)
