@@ -51,7 +51,10 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     if split!='train' and not deterministic and fixed is None:raise ValueError('Validation policy must be deterministic')
     progress=ProgressiveBudget(profile.frames,rate*1000*profile.frames/30,reward_config,anchor) if reward_config.progressive else None
     before=model_hash(model) if model is not None else None
-    causal=CausalTaskContext(profile.frames) if state_version==D5_STATE and model is not None and split=='train' else None
+    interval=model.decision_interval if model is not None else 1
+    decisions=[];held=None
+    learned_prior=model is not None and model.baseline_mode=='causal'
+    causal=CausalTaskContext(profile.frames,paired_ap=learned_prior) if state_version==D5_STATE and model is not None and split=='train' else None
     if causal and anchor is None:raise ValueError('Causal task critic requires the exact paired Train anchor')
     if causal:
         anchor_predictions={f['image_id']:f['boxes'] for f in anchor['training_ap']['predictions']} if anchor is not None else {}
@@ -63,15 +66,22 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
         for k in range(profile.frames):
             obs=proc.observation();started=time.perf_counter();x,g=state.build(obs);poc=obs['poc'];occupancies.append(x[0].ravel().copy());timing['state']+=time.perf_counter()-started;started=time.perf_counter()
             critic_context=causal.before(k) if causal else np.zeros(CausalTaskContext.size,np.float32)
+            if learned_prior:
+                from .reward import bitrate_cap
+                critic_prior=causal.prior(k,state.used,state.budget,bitrate_cap(state.budget,anchor['bits'],reward_config)) if causal else np.zeros(3,np.float32)
             if fixed is not None:
                 requested=np.asarray(fixed(obs))
                 if requested.size!=12 or requested.dtype.kind not in 'iu' or (requested< -2).any() or (requested>2).any():raise ValueError('Fixed control requires legal integer residuals')
                 delta=requested.astype(np.int64).reshape(12);actions=delta+2;lp=value=0.
             elif model is None:actions=np.full(12,2,np.int64);delta=actions-2;lp=value=0.
             else:
-                if state_version==D5_STATE:out=model.act(x,g,deterministic,critic_context=critic_context if causal else None,actor_only=not bool(causal))
-                else:out=model.act(x,g,deterministic)
-                actions=out['actions'];delta=actions-2;lp=float(out['log_prob']);value=float(out['value'])
+                if k%interval==0:
+                    if state_version==D5_STATE:held=model.act(x,g,deterministic,critic_context=critic_context if causal else None,actor_only=not bool(causal),critic_prior=critic_prior if learned_prior and causal else None)
+                    else:held=model.act(x,g,deterministic)
+                    decisions.append(held['factor_actions'].copy())
+                out=held
+                actions=(np.where(x[0].reshape(-1)>0,out['factor_actions'][0],out['factor_actions'][1]) if interval>1 else out['actions'])
+                delta=actions-2;lp=float(out['log_prob']) if k%interval==0 else 0.;value=float(out['value']) if k%interval==0 else 0.
             timing['decision']+=time.perf_counter()-started;started=time.perf_counter();outcome,recon=proc.step(delta);timing['encode_handshake']+=time.perf_counter()-started
             started=time.perf_counter();yuv8=np.minimum(255,(recon.astype(np.uint32)+2)>>2).astype(np.uint8);pred=detector(yuv8);timing['decoded_detector']+=time.perf_counter()-started;metrics=task(boxes[poc],pred)
             if poc in ap_frames:
@@ -106,8 +116,11 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
               source_boxes=np.asarray(boxes[poc]).tolist(),decoded_boxes=np.asarray(pred).tolist(),requested_delta=delta.tolist(),actions=actions.tolist(),
               state_sha256=hashlib.sha256(x.tobytes()+g.tobytes()).hexdigest(),mse_y_10bit=mse,reconstruction_sha256=hashlib.sha256(recon.tobytes()).hexdigest())
             if model is not None:
-                record.update(log_probability=lp,value=value,entropy_mean=float(out['entropy_mean']),logits=out['logits'].tolist())
-                if state_version in BUDGET_STATES and (state_version!=D5_STATE or causal):
+                routed=np.where((x[0].reshape(-1)>0)[:,None],out['factor_logits'][0],out['factor_logits'][1]) if interval>1 else out['logits']
+                record.update(log_probability=lp if k%interval==0 else None,value=value if k%interval==0 else None,
+                              entropy_mean=float(out['entropy_mean']),logits=routed.tolist(),
+                              decision_index=k//interval,decision_start=k%interval==0,held_factor_actions=out['factor_actions'].tolist())
+                if k%interval==0 and state_version in BUDGET_STATES and (state_version!=D5_STATE or causal):
                     expected_offset=reward_scale*price*rew['previous_excess_bits']/state.budget
                     value_offset=float(out['value_budget_offset'])
                     if not np.isclose(value_offset,expected_offset,rtol=2e-6,atol=2e-5):
@@ -118,6 +131,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
             records.append(record);by_poc[str(poc)]={'score':metrics['score'],'matched_iou_f1_v1':metrics['matched_iou_f1_v1'],'bits':outcome['bits']}
             for key,val in [('x',x),('g',g),('actions',actions),('log_prob',lp),('value',value),('reward',rew['train']),('done',k==profile.frames-1),('aux_target',metrics['aux_target']),('aux_weight',metrics['aux_weight'])]:batch[key].append(val)
             if state_version==D5_STATE:batch.setdefault('critic_context',[]).append(critic_context)
+            if learned_prior:batch.setdefault('critic_prior',[]).append(critic_prior)
             state.advance(obs,delta,outcome)
             if (k+1)%16==0:print('PICTURE_PROGRESS',split,k+1,'/',profile.frames,'poc',poc,'bits',outcome['bits_total'],flush=True)
         result=proc.finish();result['decoder_native_parity']=verify_decode(folder,decoder,profile.frames)
@@ -131,7 +145,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
           'per_ctu_distribution':[{str(d):float(np.mean(actions[:,i]==d)) for d in DELTAS} for i in range(12)]}
         result['mean_action_entropy']=float(np.mean([r['entropy_mean'] for r in records])) if model is not None else None
         if state_version in BUDGET_STATES and model is not None and (state_version!=D5_STATE or causal):
-            result['value_budget_identity_error']=max(r['value_budget_identity_error'] for r in records)
+            result['value_budget_identity_error']=max(r['value_budget_identity_error'] for r in records if 'value_budget_identity_error' in r)
         result.update(identity=identity,state_version=state_version,split=split,rate=rate,budget=state.budget,by_poc=by_poc,coding_order=[r['poc'] for r in records],model_sha256=before,deterministic=deterministic,
           anchor_bits=anchor['bits'] if anchor is not None else result['bits'],anchor_quality=anchor['task_retention_f1_v2'] if anchor is not None else result['task_retention_f1_v2'],
           psnr_y_10bit=10*np.log10(1023**2/max(np.mean([r['mse_y_10bit'] for r in records]),1e-30)))
@@ -179,7 +193,17 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
         if terminal_only and any(r['reward']['bit_component']!=0 for r in records[:-1]):raise ValueError('V2 bitrate penalty must occur only at the final coding step')
         if model is not None and model_hash(model)!=before:raise ValueError('Collection/validation changed model weights')
         folder=Path(folder);atomic_json(folder/'frames.json',records);atomic_json(folder/'result.json',result)
-        packed={k:np.asarray(v) for k,v in batch.items()};np.savez_compressed(folder/'rollout.npz',**packed)
+        packed={k:np.asarray(v) for k,v in batch.items()}
+        result['decision_interval']=interval
+        result['baseline_mode']=model.baseline_mode if model is not None else 'frozen'
+        result['policy_transitions']=(profile.frames+interval-1)//interval
+        result['rollout_schema']='coding-group-policy/1' if interval>1 else 'picture-policy/1'
+        atomic_json(folder/'result.json',result)
+        if interval>1:
+            from .rollout import group_rollout
+            np.savez_compressed(folder/'pictures.npz',**packed)
+            packed=group_rollout(packed,np.asarray(decisions,dtype=np.int64),interval)
+        np.savez_compressed(folder/'rollout.npz',**packed)
         files={p.relative_to(folder).as_posix():digest(p) for p in folder.rglob('*') if p.is_file() and 'recon' not in p.relative_to(folder).parts and p.name!='SEAL.json'}
         atomic_json(folder/'SEAL.json',files)
         # Every raw reconstructed picture was independently verified and hashed.

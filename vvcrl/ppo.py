@@ -3,6 +3,18 @@ from pathlib import Path
 import numpy as np
 import torch
 from .config import PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE,resolve_ppo_config
+from .rollout import picture_indices
+
+def auxiliary_loss(model,batch,idx,out=None):
+    if 'picture_x' not in batch:
+        logits=out['aux_logits'] if out is not None else model.auxiliary_logits(torch.as_tensor(batch['x'][idx]),torch.as_tensor(batch['g'][idx]),torch.as_tensor(batch['actions'][idx],dtype=torch.long))
+        target=torch.as_tensor(batch['aux_target'][idx]);weight=torch.as_tensor(batch['aux_weight'][idx])
+    else:
+        p=picture_indices(batch,idx)
+        logits=model.auxiliary_logits(torch.as_tensor(batch['picture_x'][p]),torch.as_tensor(batch['picture_g'][p]),torch.as_tensor(batch['picture_actions'][p],dtype=torch.long))
+        target=torch.as_tensor(batch['picture_aux_target'][p]);weight=torch.as_tensor(batch['picture_aux_weight'][p])
+    return (nn_bce(logits,target)*weight).sum()/weight.sum().clamp_min(1)
+
 
 def gae(rewards,values,terminated,gamma=1.,lam=.95,last_value=0.):
     r=np.asarray(rewards,np.float32);v=np.asarray(values,np.float32);d=np.asarray(terminated,bool)
@@ -101,7 +113,7 @@ def policy_state_diagnostics(model,batch):
         x=torch.as_tensor(batch['x'],dtype=torch.float32)
         g=torch.as_tensor(batch['g'],dtype=torch.float32)
         actions=torch.as_tensor(batch['actions'],dtype=torch.long)
-        out=model.evaluate(x,g,actions,actor_only=model.state_version==D5_STATE)
+        out=model.evaluate(x,g,actions,actor_only=model.state_version==D5_STATE,factor_actions=torch.as_tensor(batch['factor_actions'],dtype=torch.long) if 'factor_actions' in batch else None)
         return {**head_diagnostics(out),'joint':joint_diagnostics(out)}
 
 def diagnostic_groups(model):
@@ -128,6 +140,7 @@ def residual_mechanics_ok(model,stats):
 class PPO:
     def __init__(self,model,config=None):
         config=resolve_ppo_config(model.state_version,config);self.model,self.config=model,config
+        if model.decision_interval!=config.decision_interval or model.baseline_mode!=config.baseline_mode:raise ValueError('Model/PPO decision semantics differ')
         if model.state_version in BUDGET_STATES and config.reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('Analytic value requires reward_scale=100')
         self.isolated=model.state_version in ISOLATED_STATES
         if model.state_version in D_STATES:
@@ -144,6 +157,19 @@ class PPO:
         done_flags=np.asarray(batch['done'])
         if done_flags.ndim!=1 or done_flags.size<2 or done_flags.dtype.kind not in 'biu' or not np.isin(done_flags,[0,1]).all() or not done_flags[-1]:raise ValueError('Update requires complete finite clips')
         n=len(done_flags)
+        grouped=c.decision_interval>1
+        if c.baseline_mode=='causal' and ('critic_prior' not in batch or batch['critic_prior'].shape!=(n,3) or not np.isfinite(batch['critic_prior']).all()):raise ValueError('Causal baseline evidence missing')
+        if grouped and ('factor_actions' not in batch or batch['factor_actions'].shape!=(n,2)):raise ValueError('Grouped latent decisions missing')
+        if grouped:
+            from .rollout import validate_group
+            ends=np.flatnonzero(done_flags)+1;starts=np.r_[0,ends[:-1]];picture_offset=0
+            for start,end in zip(starts,ends):
+                count=int(np.sum(batch['picture_count'][start:end]));part={}
+                for key,value in batch.items():
+                    part[key]=value[picture_offset:picture_offset+count] if key.startswith('picture_') and key not in ('picture_count','picture_start') else value[start:end]
+                part['picture_start']=part['picture_start']-picture_offset
+                validate_group(part,count,c.decision_interval);picture_offset+=count
+            if picture_offset!=len(batch['picture_x']):raise ValueError('Unassigned auxiliary pictures')
         for key in ('x','g','actions','log_prob','value','reward','aux_target','aux_weight'):
             arr=np.asarray(batch[key])
             if len(arr)!=n or not np.isfinite(arr).all():raise ValueError('Nonfinite or mismatched PPO rollout: '+key)
@@ -182,7 +208,7 @@ class PPO:
             for start,end in zip(starts,ends):
                 if (task_return[start:end]!=task_return[start]).any() or (cost_return[start:end]!=cost_return[start]).any():raise ValueError('Task/cost targets must be complete-clip constants')
         with torch.no_grad():
-            replay=m.evaluate(x,g,a,critic_context=context)
+            replay=m.evaluate(x,g,a,critic_context=context,critic_prior=torch.as_tensor(batch['critic_prior'],dtype=torch.float32) if c.baseline_mode=='causal' else None,factor_actions=torch.as_tensor(batch['factor_actions'],dtype=torch.long) if grouped else None)
             replay_error=float((replay['log_prob']-old_log).abs().max())
             value_error=float((replay['value']-torch.as_tensor(batch['value'])).abs().max())
             learning['head_behavior_before_update']=head_diagnostics(replay)
@@ -232,14 +258,33 @@ class PPO:
             extra_signals.update(task_return=task_return.numpy(),cost_return=cost_return.numpy(),
                 value_task=replay['value_task'].numpy(),value_cost=replay['value_cost'].numpy())
         if not np.isfinite([replay_error,value_error]).all() or replay_error>2e-5 or value_error>2e-5:raise ValueError('Collector policy/value differs from optimizer before update')
+        if c.baseline_mode=='causal':
+            prior=torch.as_tensor(batch['critic_prior'],dtype=torch.float32)
+            learning['causal_baseline']={'scope':'strictly completed paired AP prefix, known incurred cost and learned residual; no future RL outcome inputs',
+                'task_prior_MSE':float((task_return-100*prior[:,0]).square().mean()),
+                'cost_prior_MSE':float((cost_return-100*prior[:,1]).square().mean())}
+            extra_signals.update(causal_task_prior=100*batch['critic_prior'][:,0],causal_cost_prior=100*batch['critic_prior'][:,1],constraint_ratio=batch['critic_prior'][:,2])
+        if m.state_version==D5_STATE:
+            # Exact decomposition of the first frozen joint policy gradient.
+            # This is a diagnostic, never a per-clip centering transformation.
+            probe=m.evaluate(x,g,a,critic_context=context,critic_prior=torch.as_tensor(batch['critic_prior'],dtype=torch.float32) if c.baseline_mode=='causal' else None,factor_actions=torch.as_tensor(batch['factor_actions'],dtype=torch.long) if grouped else None)
+            ends=np.flatnonzero(done)+1;starts=np.r_[0,ends[:-1]];between=torch.empty_like(adv)
+            for start,end in zip(starts,ends):between[start:end]=adv[start:end].mean()
+            def vector(weights):
+                gs=torch.autograd.grad(-(probe['log_prob']*weights).mean(),m.actor_parameters(),retain_graph=True,allow_unused=True)
+                return torch.cat([(torch.zeros_like(p) if v is None else v).detach().flatten() for p,v in zip(m.actor_parameters(),gs)])
+            all_grad=vector(adv);between_grad=vector(between);within_grad=vector(adv-between)
+            learning['gradient_credit']={'between_norm':float(between_grad.norm()),'within_norm':float(within_grad.norm()),
+                'sum_error':float((all_grad-between_grad-within_grad).abs().max()),'scope':'pre-update full-batch joint gradient; not historical Adam steps'}
+            del probe
         before_actor=m.actor.weight.detach().clone();before_critic=m.critic[-1].weight.detach().clone();metrics=[];stopped=False
         groups=diagnostic_groups(m) if m.state_version in D_STATES else {}
         group_before={k:[p.detach().clone() for p in ps] for k,ps in groups.items()}
         group_metrics={k:[] for k in groups}
         policy_params=m.actor_parameters() if groups else list(m.actor.parameters())
         for epoch in range(c.epochs):
-            for idx in torch.randperm(len(x)).split(c.minibatch):
-                out=m.evaluate(x[idx],g[idx],a[idx],critic_context=None if context is None else context[idx]);log_ratio=out['log_prob']-old_log[idx];ratio=log_ratio.exp()
+            for idx in torch.randperm(len(x)).split(c.minibatch//c.decision_interval):
+                out=m.evaluate(x[idx],g[idx],a[idx],critic_context=None if context is None else context[idx],critic_prior=torch.as_tensor(batch['critic_prior'][idx.numpy()],dtype=torch.float32) if c.baseline_mode=='causal' else None,factor_actions=torch.as_tensor(batch['factor_actions'][idx.numpy()],dtype=torch.long) if grouped else None);log_ratio=out['log_prob']-old_log[idx];ratio=log_ratio.exp()
                 kl=((ratio-1)-log_ratio).mean()
                 if not torch.isfinite(kl):raise ValueError('Nonfinite PPO KL')
                 if float(kl.detach())>c.target_kl:stopped=True;break
@@ -253,7 +298,7 @@ class PPO:
                     target_residual=ret[idx]-out['value_budget_offset']
                     value=.5*(out['value_residual']-target_residual).square().mean()
                 else:value=.5*(out['value']-ret[idx]).square().mean()
-                per=nn_bce(out['aux_logits'],target[idx]);aux=(per*weight[idx]).sum()/weight[idx].sum().clamp_min(1)
+                aux=auxiliary_loss(m,batch,idx.numpy(),out)
                 entropy=out['entropy_mean'].mean()
                 loss=policy+c.value_coef*value-c.entropy_coef*entropy+c.auxiliary_coef*aux
                 if not torch.isfinite(loss):raise ValueError('Nonfinite PPO objective')
@@ -293,6 +338,8 @@ class PPO:
                 } for name,ps in groups.items()}
         stats.update(optimizer_steps=len(metrics),early_stop=stopped,replay_logprob_error=replay_error,replay_value_error=value_error,
           actor_head_change=float((m.actor.weight-before_actor).abs().max().detach()),critic_head_change=float((m.critic[-1].weight-before_critic).abs().max().detach()),learning_diagnostics=learning)
+        stats.update(decision_interval=c.decision_interval,policy_transitions=n,native_pictures=int(np.sum(batch['picture_count'])) if grouped else n,
+            decision_minibatch=c.minibatch//c.decision_interval,critic_optimizer_steps=len(metrics),critic_optimizer_convention='persistent Adam; unchanged task/cost residual loss')
         if diagnostics_path is not None:
             path=Path(diagnostics_path);path.parent.mkdir(parents=True,exist_ok=True)
             # Saved in Kaggle run artifacts, never in the repository or Test split.

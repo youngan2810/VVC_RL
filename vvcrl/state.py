@@ -81,10 +81,33 @@ class CausalTaskContext:
     Every picture advances the journal, including unlabelled pictures.
     """
     size=14
-    def __init__(self,frames):
+    def __init__(self,frames,paired_ap=False):
         if type(frames) is not int or frames<=0:raise ValueError('Invalid context horizon')
         self.frames=frames;self.k=0;self.pocs=set();self.images=0;self.gt=0
         self.sums=np.zeros((2,5),np.float64) # TP, FP, FN, matched IoU, matched confidence
+        self.paired_ap=paired_ap;self.ap_gt=[];self.ap_pred=[];self.ap_anchor=[];self.cached_task_prior=0.
+
+    def prior(self,k,used,budget,cap):
+        """Learner-only state baseline, NOT a reward decomposition.
+
+        Prefix AP is non-additive; coverage-scaled paired AP is a value prior
+        whose error the neural residual learns. Refresh every 32 completed
+        coding pictures to avoid unstable one-image AP and repeated metric work.
+        This fixed cadence does not assume a display-POC/GOP boundary.
+        The cap comes from the already encoded fixed QPA reference, not future
+        RL bits/GT. No future label count or terminal RL outcome is consulted.
+        """
+        if not self.paired_ap or k!=self.k or not 0<=k<self.frames:raise ValueError('Noncausal AP baseline read')
+        if not np.isfinite([used,budget,cap]).all() or used<0 or min(budget,cap)<=0:raise ValueError('Invalid prior budget')
+        if k%32==0:
+            self.cached_task_prior=0.
+            if self.ap_gt and any(f['boxes'] for f in self.ap_gt):
+                from .metrics import coco_ap
+                a=coco_ap(self.ap_gt,self.ap_pred)['ap50_95'];b=coco_ap(self.ap_gt,self.ap_anchor)['ap50_95']
+                # Annotation cadence is locked at 5fps against normalized 30fps.
+                coverage=min(1.,len(self.ap_gt)/math.ceil(self.frames/6))
+                self.cached_task_prior=coverage*(a-b)
+        return np.asarray([self.cached_task_prior,max(0.,(used-cap)/budget),cap/budget],np.float32)
 
     def before(self,k):
         if type(k) is not int or k!=self.k or k>=self.frames:raise ValueError('Noncausal critic context read')
@@ -105,6 +128,10 @@ class CausalTaskContext:
             if predictions is not None or anchor_predictions is not None:raise ValueError('Unlabelled context has predictions')
         else:
             if predictions is None or anchor_predictions is None:raise ValueError('Incomplete paired critic context')
+            if self.paired_ap:
+                self.ap_gt.append({'image_id':poc+1,'boxes':np.asarray(ground_truth).reshape(-1,4).tolist()})
+                self.ap_pred.append({'image_id':poc+1,'boxes':np.asarray(predictions).reshape(-1,5).tolist()})
+                self.ap_anchor.append({'image_id':poc+1,'boxes':np.asarray(anchor_predictions).reshape(-1,5).tolist()})
             from .locked.method import detection_assignments,boxes_checked
             raw=np.asarray(ground_truth,dtype=np.float64).reshape(-1,4)
             raw=np.c_[raw,np.ones(len(raw))];boxes_checked(raw)

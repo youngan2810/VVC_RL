@@ -41,13 +41,14 @@ def save_checkpoint(path,model,ppo,prices,iteration,episodes,bind,best,seed):
     p=Path(path);p.parent.mkdir(parents=True,exist_ok=True);tmp=p.with_name(p.name+'.tmp')
     torch.save({'schema':CHECKPOINT_SCHEMA,'model':model.state_dict(),'optimizer':ppo.optimizer.state_dict(),
       'prices':prices.state(),'iteration':iteration,'episodes':episodes,'binding':bind,'best_validation':best,'seed':seed,
-      'torch_rng':torch.get_rng_state(),'model_sha256':model_hash(model),'ppo_config':asdict(ppo.config),'state_version':model.state_version},tmp)
+      'torch_rng':torch.get_rng_state(),'model_sha256':model_hash(model),'ppo_config':asdict(ppo.config),'state_version':model.state_version,'decision_interval':model.decision_interval,'baseline_mode':model.baseline_mode},tmp)
     tmp.replace(p);atomic_json(p.with_suffix('.identity.json'),{'sha256':digest(p),'model_sha256':model_hash(model),'iteration':iteration,'binding':bind,'checkpoint_schema':CHECKPOINT_SCHEMA,'state_version':model.state_version})
 
 def load_checkpoint(path,model,ppo,expected):
     p=Path(path);identity=json.loads(p.with_suffix('.identity.json').read_text())
     if digest(p)!=identity['sha256']:raise ValueError('Checkpoint digest differs')
     c=torch.load(p,map_location='cpu',weights_only=True)
+    if c.get('decision_interval',1)!=model.decision_interval or c.get('baseline_mode','frozen')!=model.baseline_mode:raise ValueError('Checkpoint decision semantics differ')
     schema=c.get('schema')
     if schema not in (CHECKPOINT_SCHEMA,'vvc-rl-checkpoint/2'):
         raise ValueError('Legacy frozen controls cannot resume a current PPO experiment')
@@ -135,7 +136,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
     if resume and train_gt and json.loads((output/'TRAINING_GT.json').read_text())!=train_gt:
         raise ValueError('Resume Training GT coverage/identity differs')
     torch.set_num_threads(1);torch.manual_seed(seed)
-    model=ActorCritic(state_version);ppo=PPO(model,ppo_config);prices=RatePrices();iteration=episodes=0;best=None if rd_selection else 0.;pending=False
+    model=ActorCritic(state_version,ppo_config.decision_interval,ppo_config.baseline_mode);ppo=PPO(model,ppo_config);prices=RatePrices();iteration=episodes=0;best=None if rd_selection else 0.;pending=False
     if resume:
         state=load_checkpoint(resume,model,ppo,bind);iteration=state['iteration'];episodes=state['episodes'];seed=state['seed'];best=state['best_validation']
         if seed!=run_contract['seed']:raise ValueError('Checkpoint seed differs from run protocol')
@@ -148,7 +149,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
     def specs(items,split,snapshot,tag,seed_offset=0):
         return [dict(input=str(input_root),output=str(output),tools=str(tools),encoder=str(toolchain['encoder']),decoder=str(toolchain['decoder']),
           snapshot=str(snapshot),model_sha256=model_hash(model),profile=asdict(profile),reward_config=asdict(reward_config),reward_scale=ppo_config.reward_scale,state_version=state_version,video=v,split=split,rate=r,price=prices.values[str(r)],
-          seed=seed+episodes+seed_offset+i,device=f'cuda:{i}',episode_id=f'{invocation}_{tag}_{i}',validation_gt=val_gt.get(v) if split=='val' else None,
+          seed=seed+episodes+seed_offset+i,device=f'cuda:{i}',episode_id=f'{invocation}_{tag}_{i}',decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode,validation_gt=val_gt.get(v) if split=='val' else None,
           training_gt=train_gt.get(v) if split=='train' else None) for i,(v,r) in enumerate(items)]
     latest=output/'checkpoints/latest.pt'
     def publish(pending):
@@ -158,7 +159,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
         nonlocal best
         val_snapshot=output/'snapshots'/f'validation_{iteration:06}.pt'
         val_snapshot.parent.mkdir(exist_ok=True)
-        torch.save({'model':model.state_dict(),'state_version':state_version},val_snapshot)
+        torch.save({'model':model.state_dict(),'state_version':state_version,'decision_interval':ppo_config.decision_interval,'baseline_mode':ppo_config.baseline_mode},val_snapshot)
         val_items=list(itertools.product(catalog.selected['val'],RATES if rd_selection else (50,120,200)));validation=[];before=model_hash(model)
         for j in range(0,len(val_items),2):
             if time.monotonic()>deadline-900:break
@@ -198,7 +199,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
         for _ in range(updates):
             if time.monotonic()>deadline-900:break
             snapshot=output/'snapshots'/f'collector_{iteration:06}.pt';snapshot.parent.mkdir(exist_ok=True)
-            torch.save({'model':model.state_dict(),'state_version':state_version},snapshot)
+            torch.save({'model':model.state_dict(),'state_version':state_version,'decision_interval':ppo_config.decision_interval,'baseline_mode':ppo_config.baseline_mode},snapshot)
             items=schedule[episodes:episodes+ppo_config.clips_per_update];rows=[]
             # Two physical GPU workers; one frozen model/price state for all waves.
             for wave in range(0,len(items),2):

@@ -30,11 +30,20 @@ def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,
         result['task']=GT_TASK
         result['training_reward_protocol']=TRAINING_REWARD_PROTOCOL
     if state_version==D5_STATE:result['critic_observation']={'schema':'causal-paired-task-prefix/1','channels':CRITIC_CONTEXT_SIZE,'actor_receives_gt':False,'validation':'actor-only','targets':'scaled terminal GT AP gain and unpriced terminal overshoot','prefix':'strictly completed coding pictures; task head only'}
+    result['decision_semantics']={'interval':ppo_config.decision_interval,'order':'coding pictures','rollout_schema':'coding-group-policy/1' if ppo_config.decision_interval>1 else 'picture-policy/1',
+        'sampled_factors':'both at group start without future masks' if ppo_config.decision_interval>1 else 'present regions only',
+        'mapping':'current picture source ROI','auxiliary':'per-picture targets and executed CTU map',
+        'picture_minibatch':ppo_config.minibatch,'decision_minibatch':ppo_config.minibatch//ppo_config.decision_interval}
+    result['baseline_estimator']={'mode':ppo_config.baseline_mode,'conditional_on_current_action':False,
+        'prior_schema':'completed-paired-AP-and-incurred-cost/1' if ppo_config.baseline_mode=='causal' else None,
+        'AP_refresh':'every 32 completed coding pictures','critic_optimizer':'persistent Adam; unchanged coefficients'}
     return result
 def required_checks(bind):
     return (*MANDATORY,*(('validation_gt_ap',) if 'validation_selection' in bind else ()),
             *(('training_gt_ap',) if 'training_reward_protocol' in bind else ()),
-            *(('causal_critic_context',) if 'critic_observation' in bind else ()))
+            *(('causal_critic_context',) if 'critic_observation' in bind else ()),
+            *(('grouped_decision_contract','picture_auxiliary_evidence') if bind.get('ppo',{}).get('decision_interval',1)>1 else ()),
+            *(('causal_baseline_contract',) if bind.get('ppo',{}).get('baseline_mode')=='causal' else ()))
 
 def write_gate(folder,bind,checks,evidence):
     folder=Path(folder)

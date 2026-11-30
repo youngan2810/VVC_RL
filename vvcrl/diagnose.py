@@ -38,7 +38,7 @@ def diagnose(root,output,gate,toolchain,input_root,tools,checkpoint,profile=Prof
         raise ValueError(f'Diagnostic encode budget too small: need up to {planned} including anchors; explicitly pass max_encodes/--max-diagnostic-encodes before any native collection')
     output=Path(output);output.mkdir(parents=True,exist_ok=False);bind=binding(root,toolchain,profile,reward_config=reward_config,ppo_config=ppo_config,train_schedule=train_schedule,state_version=state_version);require_gate(gate,bind)
     if rd and 'validation_selection' not in bind:raise ValueError('D4 diagnostics require the GT RD gate, never a teacher-only gate')
-    torch.set_num_threads(1);model=ActorCritic(state_version);state=load_checkpoint(checkpoint,model,PPO(model,ppo_config),bind);before=model_hash(model)
+    torch.set_num_threads(1);model=ActorCritic(state_version,ppo_config.decision_interval,ppo_config.baseline_mode);state=load_checkpoint(checkpoint,model,PPO(model,ppo_config),bind);before=model_hash(model)
     rows={};token=uuid.uuid4().hex[:8];summaries={}
     try:
         from .data import validation_ground_truth
@@ -52,7 +52,7 @@ def diagnose(root,output,gate,toolchain,input_root,tools,checkpoint,profile=Prof
             for start in range(0,len(items),2):
                 specs=[dict(input=str(input_root),output=str(output),tools=str(tools),encoder=str(toolchain['encoder']),decoder=str(toolchain['decoder']),
                     snapshot=str(checkpoint),model_sha256=before,profile=asdict(profile),reward_config=asdict(reward_config),reward_scale=ppo_config.reward_scale,state_version=state_version,video=v,split='val',rate=rate,price=state['prices']['values'][str(rate)],
-                    seed=20261120+i+start,device=f'cuda:{i}',episode_id=f'{token}_{control}_{i+start}',control=control,
+                    seed=20261120+i+start,device=f'cuda:{i}',episode_id=f'{token}_{control}_{i+start}',control=control,decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode,
                     validation_gt=val_gt.get(v)) for i,(v,rate) in enumerate(items[start:start+2])]
                 results+=collect(specs)
             rows[control]=[{'video':r['video'],**r['result']} for r in results]

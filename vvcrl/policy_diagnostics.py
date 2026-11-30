@@ -51,7 +51,8 @@ def validation_policy_diagnostics(model,batch,rows,reward_config):
     episodes=[];observed={}
     for row,start,end in zip(rows,starts,ends):
         r=row['result'];n=int(end-start);x=x_all[start:end];g=g_all[start:end]
-        if r['split']!='val' or n!=r['identity']['profile']['frames']:raise ValueError('Validation diagnostic split/length differs')
+        pictures=r['identity']['profile']['frames']
+        if r['split']!='val' or n!=(pictures+model.decision_interval-1)//model.decision_interval:raise ValueError('Validation diagnostic split/length differs')
         old=model.evaluate(x,g,deterministic=True,actor_only=model.state_version==D5_STATE);base=old['factor_logits'];active=old['active_factors']
         # Deterministic half-clip shift, avoiding a dependence on global RNG.
         perm=torch.roll(torch.arange(n),max(1,n//2))
@@ -71,29 +72,31 @@ def validation_policy_diagnostics(model,batch,rows,reward_config):
             probe('previous_action_and_feedback_shift',xx,gg)
         # Shift cumulative bit use, recompute derived features coherently at
         # original step and target. Other historical features held fixed.
-        gg=g.clone();gg[:,3]=g[perm,3];step=g[:,1]*n
-        gg[:,4]=((1-gg[:,3])*n/(n-step).clamp_min(1)).clamp(-4,4)/4
+        gg=g.clone();gg[:,3]=g[perm,3];step=g[:,1]*pictures
+        gg[:,4]=((1-gg[:,3])*pictures/(pictures-step).clamp_min(1)).clamp(-4,4)/4
         if model.state_version in ONLINE_STATES:
             tol=1+reward_config.rate_tolerance
-            gg[:,18]=gg[:,3]-tol*step/n
-            gg[:,19]=(tol*(step+1)-gg[:,3]*n).clamp(-4,4)/4
+            gg[:,18]=gg[:,3]-tol*step/pictures
+            gg[:,19]=(tol*(step+1)-gg[:,3]*pictures).clamp(-4,4)/4
         probe('budget_use_shift_derived_features_recomputed',x,gg)
         # Isolated log_rate input sensitivity; not a physically consistent
         # re-encode. Actual observed pairs are separately compared below.
         for rate in (50,120,200):
             if rate!=r['rate']:
                 gg=g.clone();gg[:,0]=float(np.log(rate/120));probe('log_rate_only_to_'+str(rate),x,gg)
-        episodes.append({'video':row['video'],'rate':r['rate'],'frames':n,'probes':probes,'logit_decomposition':_decomposition(old)})
+        episodes.append({'video':row['video'],'rate':r['rate'],'frames':pictures,'policy_transitions':n,'probes':probes,'logit_decomposition':_decomposition(old)})
         order=r.get('coding_order')
         if order is not None:
-            if len(order)!=n or set(order)!=set(range(n)):raise ValueError('Invalid POC order for cross-rate diagnostics')
-            idx=torch.as_tensor(np.argsort(order),dtype=torch.long)
-            observed[(row['video'],r['rate'])]=(base[idx],active[idx],x[idx,0]>0)
+            if len(order)!=pictures or set(order)!=set(range(pictures)):raise ValueError('Invalid POC order for cross-rate diagnostics')
+            order=order[::model.decision_interval];idx=torch.as_tensor(np.argsort(order),dtype=torch.long)
+            observed[(row['video'],r['rate'])]=(base[idx],active[idx],x[idx,0]>0,np.sort(order))
     paired=[]
     for video in sorted({v for v,_ in observed}):
         rates=sorted(r for v,r in observed if v==video)
         for a,b in combinations(rates,2):
-            la,ma,ra=observed[(video,a)];lb,mb,rb=observed[(video,b)]
+            la,ma,ra,oa=observed[(video,a)];lb,mb,rb,ob=observed[(video,b)]
+            common,ia,ib=np.intersect1d(oa,ob,return_indices=True)
+            la,ma,ra=la[ia],ma[ia],ra[ia];lb,mb,rb=lb[ib],mb[ib],rb[ib]
             same=(ra==rb).flatten(1).all(1)
             paired.append({'video':video,'rates':[a,b],'same_roi_mask_frames':int(same.sum()),
                 'comparison':_compare(la,lb,ma&mb&same[:,None])})

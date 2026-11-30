@@ -39,8 +39,8 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
         from .locked.pixels import verify_conversion
         atomic_json(output/'RGB_PROTOCOL.json',verify_conversion());checks['rgb_protocol']=True
         native=run_smoke(toolchain,output/'native_smoke');checks.update(native['checks'])
-        torch.set_num_threads(1);torch.manual_seed(seed);model=ActorCritic(state_version);ppo=PPO(model,ppo_config)
-        snapshot=output/'collector_initial.pt';torch.save({'model':model.state_dict(),'state_version':state_version},snapshot)
+        torch.set_num_threads(1);torch.manual_seed(seed);model=ActorCritic(state_version,ppo_config.decision_interval,ppo_config.baseline_mode);ppo=PPO(model,ppo_config)
+        snapshot=output/'collector_initial.pt';torch.save({'model':model.state_dict(),'state_version':state_version,'decision_interval':ppo_config.decision_interval,'baseline_mode':ppo_config.baseline_mode},snapshot)
         catalog=VideoCatalog(input_root,mode='mini',seed=20261111)
         catalog.check_available(('train','val'))
         checked={}
@@ -50,7 +50,7 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
         def specs(videos,split,snapshot,model,tag,seed_offset=0):
             return [dict(input=str(input_root),output=str(output),tools=str(tools),encoder=str(toolchain['encoder']),decoder=str(toolchain['decoder']),
               snapshot=str(snapshot),model_sha256=model_hash(model),profile=asdict(profile),reward_config=asdict(reward_config),reward_scale=ppo_config.reward_scale,state_version=state_version,video=v,split=split,rate=120,price=1.,
-              seed=seed+seed_offset+i,device=f'cuda:{i}',episode_id=f'{tag}_{i}',validation_gt=val_gt.get(v) if split=='val' else None,
+              seed=seed+seed_offset+i,device=f'cuda:{i}',episode_id=f'{tag}_{i}',decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode,validation_gt=val_gt.get(v) if split=='val' else None,
               training_gt=train_gt.get(v) if split=='train' else None) for i,v in enumerate(videos)]
         train=[]
         for wave in range(0,ppo_config.clips_per_update,2):
@@ -67,6 +67,11 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
         checks['actor_head_updated']=stats['actor_head_change']>0 and stats['policy_head_gradient_norm']>0 and residual_mechanics_ok(model,stats)
         checks['critic_head_updated']=stats['critic_head_change']>0
         checks['reward_identity']=all(r['result']['reward_identity_error']<1e-10 for r in train)
+        if 'grouped_decision_contract' in checks:
+            checks['grouped_decision_contract']=all(r['result']['policy_transitions']==(profile.frames+ppo_config.decision_interval-1)//ppo_config.decision_interval for r in train)
+            checks['picture_auxiliary_evidence']=len(batch['picture_x'])==profile.frames*len(train) and len(batch['x'])==sum(r['result']['policy_transitions'] for r in train)
+        if 'causal_baseline_contract' in checks:
+            checks['causal_baseline_contract']=bool(np.isfinite(batch['critic_prior']).all() and stats['critic_optimizer_steps']==stats['optimizer_steps'])
         if reward_config.gt_ap:
             from .metrics import coco_ap
             checks['training_gt_ap']=True
@@ -80,7 +85,7 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
         for j in range(0,len(train),2):prices.update([r['result'] for r in train[j:j+2]],config=reward_config)
         rng=torch.get_rng_state().clone()
         save_checkpoint(after,model,ppo,prices,1,len(train),bind,0.,seed)
-        restored=ActorCritic(state_version);restored_ppo=PPO(restored,ppo_config)
+        restored=ActorCritic(state_version,ppo_config.decision_interval,ppo_config.baseline_mode);restored_ppo=PPO(restored,ppo_config)
         restored_state=load_checkpoint(after,restored,restored_ppo,bind)
         checks['checkpoint_reload']=model_hash(restored)==model_hash(model) and torch.equal(torch.get_rng_state(),rng) and restored_state['prices']==prices.state() and restored_state['iteration']==1 and restored_state['episodes']==len(train)
         if not checks['checkpoint_reload']:raise ValueError('Production checkpoint reload failed')

@@ -12,6 +12,8 @@ def main():
     p.add_argument('--rate-tolerance',type=float,default=.02);p.add_argument('--seed',type=int,default=20261120)
     p.add_argument('--gamma',type=float,default=1.0)
     p.add_argument('--clips-per-update',type=int,choices=(2,4),default=None,help='Complete fresh clips per frozen policy; D5 defaults to four, two GPU workers in waves')
+    p.add_argument('--decision-interval',type=int,choices=(1,8),default=1,help='Hold two sampled ROI/background factors across coding pictures; one PPO transition per group')
+    p.add_argument('--baseline-mode',choices=('frozen','causal'),default='frozen',help='Action-independent collector value or causal paired-prefix task/incurred-cost plus learned residual')
     p.add_argument('--gae-lambda',type=float,default=None,help='D4 defaults to full-clip credit (1.0); historical states to 0.95. Explicit 0.95 remains a controlled comparison.')
     p.add_argument('--state-version',choices=tuple(STATE_SHAPES),default=LEGACY_STATE)
     p.add_argument('--train-schedule',choices=['blocked','mixed'],default='mixed')
@@ -34,7 +36,7 @@ def main():
     reward_default=resolve_reward_config(a.state_version)
     reward_config=resolve_reward_config(a.state_version,RewardConfig(a.reward_version or reward_default.version,a.rate_tolerance))
     defaults=resolve_ppo_config(a.state_version)
-    ppo_config=replace(defaults,gamma=a.gamma,gae_lambda=defaults.gae_lambda if a.gae_lambda is None else a.gae_lambda,clips_per_update=defaults.clips_per_update if a.clips_per_update is None else a.clips_per_update).validate()
+    ppo_config=resolve_ppo_config(a.state_version,replace(defaults,gamma=a.gamma,gae_lambda=defaults.gae_lambda if a.gae_lambda is None else a.gae_lambda,clips_per_update=defaults.clips_per_update if a.clips_per_update is None else a.clips_per_update,decision_interval=a.decision_interval,baseline_mode=a.baseline_mode))
     if a.command=='preflight':
         from .preflight import full_preflight
         full_preflight(root,a.output,t,a.input,a.tools,profile,seed=a.seed,reward_config=reward_config,ppo_config=ppo_config,train_schedule=a.train_schedule,state_version=a.state_version);return

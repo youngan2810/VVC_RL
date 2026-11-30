@@ -8,13 +8,13 @@ This is a new research implementation, not a resume of the earlier Gaussian/PPO 
 
 ## Current D5 controlled experiment
 
-On `research/d-series-adaptive-policy`, start with [D-Series Preflight](notebooks/VVC_RL_D_Series_01_Preflight_Kaggle.ipynb), then [the first 5,120 transitions](notebooks/VVC_RL_D_Series_02_Train10_Kaggle.ipynb). Only after reviewing Validation should [Stage 3](notebooks/VVC_RL_D_Series_03_Resume30_Kaggle.ipynb) complete the 20,480-transition mini budget. Existing filenames are retained; D5 uses four clips/update, so these stages finish at 5 and 20 updates (20 and 80 clips), not the historical D4 10/40 updates. The current two/four-clip launcher configurations both validate at 5,120-transition milestones; this is not the historical D4 five-update cadence. Two GPU workers run in two waves under one frozen policy and price state, with distinct seeds. Prices still receive one original-size update per pair of Train clips after collection.
+On `research/d-series-adaptive-policy`, start with [D-Series Preflight](notebooks/VVC_RL_D_Series_01_Preflight_Kaggle.ipynb), then [the first 5,120 native pictures](notebooks/VVC_RL_D_Series_02_Train10_Kaggle.ipynb). Only after reviewing Validation should [Stage 3](notebooks/VVC_RL_D_Series_03_Resume30_Kaggle.ipynb) complete the 20,480-picture mini budget. Existing filenames are retained; D5 uses four clips/update, so these stages finish at 5 and 20 updates (20 and 80 clips), not the historical D4 10/40 updates. The current two/four-clip launcher configurations both validate at 5,120-picture milestones; this is not the historical D4 five-update cadence. Two GPU workers run in two waves under one frozen policy and price state, with distinct seeds. Prices still receive one original-size update per pair of Train clips after collection.
 
-D5 keeps the D4 Actor, 11 spatial / 20 global observations, two ROI/background categoricals, native QPA/RC, GT AP50:95 reward, cap and dataset lock. It changes only the learner baseline: regional task/cost predictions plus the existing analytic budget offset. A 14-channel paired detection-prefix summary enters the task predictor only, after its pictures complete. The cost predictor does not receive GT context. Actor/critic parameters remain disjoint, and seeded Actor weights/logits match D4. Validation/inference is Actor-only and requires no GT for actions. Training must store causal contexts and task/cost targets; the loader reconstructs the prefix and rejects current/future leakage. Returns and joint PPO ratios are unchanged; never use fixed-tail intervention outcomes as Q-pi targets.
+D5 keeps the D4 Actor, 11 spatial / 20 global observations, two ROI/background categoricals, native QPA/RC, GT AP50:95 reward, cap and dataset lock. The current grouped-credit revision adds a coding-picture decision interval and a causal residual baseline, described below; native reward and validation remain unchanged. A 14-channel paired detection-prefix summary enters the task predictor only, after its pictures complete. The cost predictor does not receive GT context. Actor/critic parameters remain disjoint, and seeded Actor weights/logits match D4. Validation/inference is Actor-only and requires no GT for actions. Training must store causal contexts and task/cost targets; the loader reconstructs the prefix and rejects current/future leakage. Returns and joint PPO ratios are unchanged; never use fixed-tail intervention outcomes as Q-pi targets.
 
 The CPU probe used 80 historical Train clips with leave-video-out folds. Prefix features reduced pooled task MSE by about 5%, but improved only 7/16 video groups and worsened cost MSE. This motivates a controlled task-only input, not a demonstrated RL improvement. Compare D4 and D5 with explicit `--clips-per-update 2` or `4`, identical transitions and Validation milestones. Do not infer useful adaptation from gradient/entropy/EV alone. The implementation does not claim to beat QPA or the fixed `(0,+1)` control before a fresh experiment.
 
-Start D5 from fresh weights and a new same-source **20-check preflight**. D4 gates/checkpoints cannot resume D5. Stage 1 needs the original locked BDD100K MOV dataset and authenticated MOT labels; Stage 2 adds the new gate SAFE and its exact toolchain; Stage 3 adds the completed Stage 2 SAFE. Expanded payload/sidecar and toolchain directories are supported. Historical D4 remains selectable as a frozen-method control, with its defaults unchanged. No encoder/C++/reward/metric changes are part of D5.
+Start the current schema /4 from fresh weights and a new same-source preflight (23 checks for interval 8 + causal baseline). D4 gates/checkpoints cannot resume D5. Stage 1 needs the original locked BDD100K MOV dataset and authenticated MOT labels; Stage 2 adds the new gate SAFE and its exact toolchain; Stage 3 adds the completed Stage 2 SAFE. Expanded payload/sidecar and toolchain directories are supported. Historical D4 remains selectable as a frozen-method control, with its defaults unchanged. No encoder/C++/reward/metric changes are part of D5.
 
 The optional [combined launcher](notebooks/VVC_RL_D_Series_Training_Kaggle.ipynb) accepts a SAFE ZIP, a raw `payload.bin` with its `payload_sha256.txt`, or their expanded directory for resume. It checks the sidecar before the existing importer verifies every member; training still rejects incompatible source/configuration/checkpoints. The three-stage workflow above is the recommended route across Kaggle sessions.
 
@@ -65,11 +65,11 @@ python -m vvcrl preflight --output /kaggle/working/vvc_rl_preflight --toolchain 
 python -m vvcrl train-mini --output /kaggle/working/vvc_rl_mini --toolchain /kaggle/working/vvc_rl_tools/TOOLCHAIN.json --preflight /kaggle/working/vvc_rl_preflight --updates 10 --start-mini-training
 ```
 
-For a checkpoint resume, add `--resume /path/checkpoints/latest.pt` and keep its adjacent `.identity.json`. Source, profile and environment changes invalidate compatibility. The semantic-region policy requires a fresh model and preflight: old V1/V2 checkpoints remain frozen controls, not optimizer/weight resume inputs. Historical B/V2 uses checkpoint format `/2`. Current D5 uses `/3`, its own state version and configuration binding, and cannot resume historical checkpoints. A `paired-linear-v1` run here changes only the formula, not the policy, so it is not an exact V1 replication. Historical V1 remains at `4d185279e0ba6596ff31bbf6359ab88a33f36288`, independent-CTU V2 at `968d9de9792b790d65fde25424f80e602537a549`.
+For a checkpoint resume, add `--resume /path/checkpoints/latest.pt` and keep its adjacent `.identity.json`. Source, profile and environment changes invalidate compatibility. The semantic-region policy requires a fresh model and preflight: old V1/V2 checkpoints remain frozen controls, not optimizer/weight resume inputs. Historical B/V2 uses checkpoint format `/2`. Current D5 uses `/4`, its own state version and configuration binding, and cannot resume historical checkpoints. A `paired-linear-v1` run here changes only the formula, not the policy, so it is not an exact V1 replication. Historical V1 remains at `4d185279e0ba6596ff31bbf6359ab88a33f36288`, independent-CTU V2 at `968d9de9792b790d65fde25424f80e602537a549`.
 
 Per-update `updates/000001_signals.npz` (and subsequent numbers) preserves raw per-transition advantage, return, TD error, rewards, done flags, ROI/background categorical probabilities, executed factors and active-head masks. `updates/000001.json` includes summary statistics and critic explained variance; validation JSON includes per-head probability variation and deterministic action frequencies across observed states. These diagnose behavior but do not establish improved F1. SAFE exports use experiment-specific names, not a shared overwrite-prone archive.
 
-For historical B/V2, `--updates` counts complete two-clip PPO updates. Current D5 defaults to four clips/update: 5 updates = 5,120 transitions and 20 updates = 20,480 transitions. In both methods it counts optimizer collection cycles, not individual clips or epochs. The schedule rotates all 16 train videos × 5 rates; a short run is not a complete schedule. Windows encoder builds use `scripts/build_native.py` with MinGW; the complete real-data preflight requires Linux/CUDA.
+For historical B/V2, `--updates` counts complete two-clip PPO updates. Current D5 defaults to four clips/update: 5 updates = 5,120 native pictures and 20 updates = 20,480 native pictures; divide by decision_interval for the policy transition count. In both methods it counts optimizer collection cycles, not individual clips or epochs. The schedule rotates all 16 train videos × 5 rates; a short run is not a complete schedule. Windows encoder builds use `scripts/build_native.py` with MinGW; the complete real-data preflight requires Linux/CUDA.
 
 `python -m vvcrl diagnose` provides validation-only paired PPO/random/fixed−2/fixed+2/no-op/ROI-protect/ROI-redistribute comparisons at 120 kbps. Pass the same toolchain/preflight and trained checkpoint using `--resume`. It does not optimize on validation and is not a BD-rate study. Historical mini variants use teacher-F1 validation at 50/120/200 kbps. **D4 and current D5 use real-GT car AP on four Validation videos at all five rates, selecting the lowest valid BD-rate AP50:95 vs QPA with positive BD-AP50:95 and all 20 pairs within the unchanged bitrate cap.** Undefined RD metrics never fall back to F1. See [the selection protocol retained from D4](docs/D_SERIES.md#checkpoint-selection-d4-current-source-only). It logs task/bitrate reward components, requested/effective actions, entropy, budget feasibility and per-clip quality regressions. No Test data changes prices or policy. If no checkpoint qualifies, there is no claimed best model.
 
@@ -89,6 +89,76 @@ See [docs/VERIFICATION.json](docs/VERIFICATION.json) for actual local checks. Lo
 
 `vendor/vvenc` includes the full VVenC source at `1a4f83bd9feeb91c6792fb8e0676b1c8f3683d4f` with the narrow native integration. `native/originals` and `native/online_manifest.json` preserve the original/modified hashes. Vanilla baseline is restored from those originals; old CTU32 or unrelated binary results must not be substituted. External decoder/detector versions and weights are pinned separately. See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) and preserved upstream licenses. No models, credentials, videos or historical results are published.
 
+
+## Grouped D5 decisions and causal residual baseline
+
+The current runtime/checkpoint schema is `/4`. Start fresh weights and a fresh
+configuration-bound preflight; historical `/3` D5 checkpoints remain frozen
+evidence, not resume inputs. The existing four `VVC_RL_D_Series_*` notebooks
+default to `--decision-interval 8 --baseline-mode causal` for D5.
+
+`decision_interval=1` with `baseline_mode=frozen` retains the previous picture
+policy and value estimator. At interval 8, both ROI/background categorical
+factors are sampled once from the first coding picture's state, including a
+currently absent region. This is a latent action, not a prediction of future
+ROI. Both factors enter the joint log probability exactly once. Each picture
+routes the held pair through its own current source ROI mask. Argmax uses the
+same holding/remapping rule at inference. A final short group is one terminal
+transition. With gamma=lambda=1, summing original picture rewards within each
+group preserves the complete task/budget objective and terminal correction.
+An absent region retains its existing learned Actor intercept plus the causal
+region context head; its empty spatial pool must not erase the intercept into
+uniform logits and an artificial argmax tie at category -2.
+
+`rollout.npz` contains one policy transition per group; `pictures.npz` preserves
+every picture's state, executed CTU map, reward and auxiliary target. The
+auxiliary loss consumes those individual labels, never an averaged group label.
+For 256 pictures there are 32 decisions, not 256 duplicated policy samples.
+
+The optional `causal` Critic adds a learner-only baseline prior: paired GT
+AP50:95 on strictly completed labelled coding pictures, coverage-scaled and
+refreshed every 32 completed coding pictures; already incurred terminal-cap
+overshoot; and the fixed QPA-reference cap ratio. The learned task/cost heads
+predict residual errors around these priors. Prefix AP is **not** an additive
+reward, a counterfactual action value, or an Actor input. No current/future RL
+outcome enters it. The reference cap is available from the QPA anchor encoded
+before the episode. The existing analytic online-budget offset is retained
+separately, with the original return identity checked during PPO replay.
+
+For a pre-action history-dependent baseline `b(H)`, conditional categorical
+scores satisfy `E[b(H) grad log pi(a|s) | H] = 0`. We retain frozen collector
+values, full-clip returns and the unchanged joint PPO clipped objective; there
+is no current-rollout Critic refit before advantage construction and no per-clip
+advantage centering. The clipped surrogate and batch normalization retain their
+usual PPO approximation; this is not a claim of an unbiased clipped gradient.
+
+A read-only CPU probe on the existing D5 Stage-2 SAFE (20 Train clips, five
+updates) added the implemented 32-picture-cadence priors to the frozen historical
+values at every eighth saved decision state. Mean return MSE decreased from
+5.91036 to 5.20425 (11.95%), with lower four-clip mean MSE in all five updates.
+No model fit, action intervention or new rollout was performed. These are
+historical picture-policy trajectories, not held-out baseline evaluation or
+evidence that the grouped policy will improve mAP. A cross-fitted Critic-refit
+candidate was rejected after worsening MSE in four of these five batches.
+
+Run the four controlled arms separately: `(1,frozen)`, `(8,frozen)`,
+`(1,causal)`, `(8,causal)`. Keep seed, ordered Train clips, initial Actor,
+reward, prices update rule, validation cadence and the 80-clip budget fixed.
+The picture minibatch remains 64: at interval 8 it contains 8 decisions and
+their 64 original auxiliary pictures. Four 256-picture clips and 3 epochs give
+48 planned Adam steps per update in both intervals; actual KL early stops are
+logged and must be reported. This matches optimizer exposure and native data,
+not the number or independence of policy decisions. The first 20 clips give
+5,120 native pictures: 5,120 decisions at interval 1 or 640 at interval 8.
+The full 80 clips give 20,480 pictures: 20,480 or 2,560 decisions respectively.
+
+Diagnostics record pre-update task/cost MSE, explained variance, prior errors,
+between/within-clip gradient decomposition, categorical probabilities and
+matched saved-state sensitivity. The gradient decomposition is diagnostic only;
+it does not transform the optimization advantage. These changes are testable
+research hypotheses, not evidence of better detection or guaranteed action
+diversity. Require the fresh native/two-GPU preflight, then inspect the first
+mini stage and unchanged Validation BD-rate/BD-AP/cap criteria before continuing.
 
 ## D-series research variants
 

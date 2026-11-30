@@ -2,8 +2,8 @@ from dataclasses import dataclass, asdict
 import hashlib,json,math
 from pathlib import Path
 
-SCHEMA='vvc-rl-qpa-ppo/3'
-CHECKPOINT_SCHEMA='vvc-rl-checkpoint/3'
+SCHEMA='vvc-rl-qpa-ppo/4'
+CHECKPOINT_SCHEMA='vvc-rl-checkpoint/4'
 TASK='task_retention_f1_v2'
 GT_TASK='car_detection_gt_ap50_95'
 UPSTREAM='1a4f83bd9feeb91c6792fb8e0676b1c8f3683d4f'
@@ -101,14 +101,19 @@ class PPOConfig:
     target_kl:float=.05
     reward_scale:float=100.
     clips_per_update:int=2
+    decision_interval:int=1
+    baseline_mode:str='frozen'
     def validate(self):
-        if not all(math.isfinite(float(v)) for v in asdict(self).values()):
+        if not all(math.isfinite(float(v)) for k,v in asdict(self).items() if k!='baseline_mode'):
             raise ValueError('PPO configuration must be finite')
         if self.gamma!=1.0 or self.gae_lambda not in (0.95,1.0):
             raise ValueError('Locked experiment supports gamma=1 and GAE lambda in {0.95, 1.0}')
         if self.learning_rate<=0 or self.epochs<1 or self.minibatch<1 or not 0<self.clip<1 or self.max_grad<=0 or self.target_kl<=0 or self.reward_scale<=0:
             raise ValueError('Invalid PPO optimizer configuration')
         if type(self.clips_per_update) is not int or self.clips_per_update not in (2,4):raise ValueError('Choose two or four complete clips per update')
+        if type(self.decision_interval) is not int or self.decision_interval not in (1,8):raise ValueError('Decision interval must be 1 or 8 coding pictures')
+        if self.minibatch%self.decision_interval:raise ValueError('Picture minibatch must be divisible by decision interval')
+        if self.baseline_mode not in ('frozen','causal'):raise ValueError('Unknown value baseline estimator')
         return self
 
 def resolve_ppo_config(state_version=LEGACY_STATE,config=None):
@@ -122,6 +127,7 @@ def resolve_ppo_config(state_version=LEGACY_STATE,config=None):
     if config is None:config=PPOConfig(gae_lambda=1. if state_version in BUDGET_STATES else .95,clips_per_update=4 if state_version==D5_STATE else 2)
     if not isinstance(config,PPOConfig):raise ValueError('Expected a PPOConfig or None')
     if state_version==D5_STATE and config.gae_lambda!=1.:raise ValueError('Causal task/cost targets require full-clip credit lambda=1')
+    if (config.decision_interval!=1 or config.baseline_mode!='frozen') and (state_version!=D5_STATE or config.gamma!=1. or config.gae_lambda!=1.):raise ValueError('Grouped decisions and causal baseline require D5 full-clip task/cost credit')
     return config.validate()
 
 @dataclass(frozen=True)

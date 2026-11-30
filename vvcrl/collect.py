@@ -38,7 +38,11 @@ def _worker(spec):
     version=spec.get('state_version',LEGACY_STATE)
     checkpoint=torch.load(spec['snapshot'],map_location='cpu',weights_only=True)
     if checkpoint.get('state_version',checkpoint.get('binding',{}).get('state_version',LEGACY_STATE))!=version:raise ValueError('Collector state schema mismatch')
-    model=ActorCritic(version);model.load_state_dict(checkpoint['model']);model.eval()
+    interval=int(spec.get('decision_interval',1))
+    if checkpoint.get('decision_interval',1)!=interval:raise ValueError('Collector checkpoint decision interval differs')
+    mode=spec.get('baseline_mode','frozen')
+    if checkpoint.get('baseline_mode','frozen')!=mode:raise ValueError('Collector Critic baseline semantics differ')
+    model=ActorCritic(version,interval,mode);model.load_state_dict(checkpoint['model']);model.eval()
     if model_hash(model)!=spec['model_sha256']:raise ValueError('Collector checkpoint differs from parent')
     profile=Profile(**spec['profile']);detector=open_detector(spec['tools'],spec['device'])
     try:
@@ -76,7 +80,7 @@ def collect(specs):
     if len({x['pid'] for x in results})!=len(specs):raise ValueError('Collectors were not independent processes')
     return results
 
-def load_batches(results,*,expected_split=None,state_version=None,reward_config=None,reward_scale=None,expected_model=None):
+def load_batches(results,*,expected_split=None,state_version=None,reward_config=None,reward_scale=None,expected_model=None,decision_interval=None):
     if not results:raise ValueError('Empty rollout batch')
     if len({str(Path(r['folder']).resolve()) for r in results})!=len(results):raise ValueError('Duplicate rollout episode')
     records=[];contracts=[]
@@ -98,10 +102,14 @@ def load_batches(results,*,expected_split=None,state_version=None,reward_config=
                 raise ValueError('GT reward rollout lacks same-split AP evidence')
             if any(ap[k]!=base[k] for k in ('gt_sha256','ground_truth')) or proof['task_utility']!=ap['metrics']['ap50_95'] or proof['anchor_task_utility']!=base['metrics']['ap50_95']:
                 raise ValueError('GT reward rollout objective/labels mismatch')
-        contracts.append((proof['split'],version,canonical(cfg),scale,proof['model_sha256']))
+        interval=proof.get('decision_interval',1)
+        if type(interval) is not int or interval not in (1,8):raise ValueError('Invalid rollout interval')
+        if interval>1 and (version!=D5_STATE or proof.get('rollout_schema')!='coding-group-policy/1' or proof.get('policy_transitions')!=(proof['identity']['profile']['frames']+interval-1)//interval):raise ValueError('Grouped rollout schema/decision count mismatch')
+        if decision_interval is not None and interval!=decision_interval:raise ValueError('Rollout decision interval differs')
+        contracts.append((proof['split'],version,canonical(cfg),scale,proof['model_sha256'],interval,proof.get('baseline_mode','frozen')))
         with np.load(Path(r['folder'])/'rollout.npz',allow_pickle=False) as z:record={k:z[k].copy() for k in z.files}
         if expected_split is not None and proof.get('deterministic',expected_split=='val')!=(expected_split=='val'):raise ValueError('Rollout sampling mode differs from split')
-        n=proof['identity']['profile']['frames']
+        pictures=proof['identity']['profile']['frames'];n=(pictures+interval-1)//interval
         if record['x'].shape!=(n,sc,NY,NX) or record['g'].shape!=(n,gc) or record['done'].shape!=(n,) or not record['done'][-1] or record['done'][:-1].any():raise ValueError('Rollout tensor/complete episode contract mismatch')
         if version==D5_STATE:
             mode='causal-task-prefix' if proof['split']=='train' else 'actor-only-no-training-value'
@@ -109,14 +117,30 @@ def load_batches(results,*,expected_split=None,state_version=None,reward_config=
             for key,shape in (('critic_context',(n,CRITIC_CONTEXT_SIZE)),('task_return',(n,)),('cost_return',(n,))):
                 if key not in record or record[key].shape!=shape or not np.isfinite(record[key]).all():raise ValueError('Missing causal critic evidence: '+key)
             if not np.allclose(record['task_return'],scale*proof['clip_objective']['task_component'],rtol=0,atol=2e-5) or not np.allclose(record['cost_return'],scale*proof['clip_objective']['overshoot_fraction'],rtol=0,atol=2e-5):raise ValueError('Critic targets differ from real clip objective')
+            if interval>1:
+                from .rollout import validate_group
+                validate_group(record,pictures,interval)
+                with np.load(Path(r['folder'])/'pictures.npz',allow_pickle=False) as f:picture_record={k:f[k].copy() for k in f.files}
+                starts=record['picture_start']
+                for key in ('x','g','actions','aux_target','aux_weight'):
+                    if not np.array_equal(record['picture_'+key],picture_record[key]):raise ValueError('Picture auxiliary evidence differs')
+                for key in ('critic_context','task_return','cost_return','log_prob','value',*(('critic_prior',) if proof.get('baseline_mode')=='causal' else ())):
+                    if not np.array_equal(record[key],picture_record[key][starts]):raise ValueError('Decision is not the group start: '+key)
+                summed=np.array([picture_record['reward'][s:s+c].astype(np.float64).sum() for s,c in zip(starts,record['picture_count'])],np.float32)
+                if not np.array_equal(record['reward'],summed):raise ValueError('Grouped reward conservation failed')
+            else:picture_record=record
             if proof['split']=='train':
                 from .state import CausalTaskContext
                 frames=json.loads((Path(r['folder'])/'frames.json').read_text());ap=proof['training_ap'];base=proof['anchor_training_ap']
-                labels={f['poc']:f for f in ap['ground_truth']};pred={f['image_id']:f['boxes'] for f in ap['predictions']};anchor_pred={f['image_id']:f['boxes'] for f in base['predictions']};context=CausalTaskContext(n)
+                labels={f['poc']:f for f in ap['ground_truth']};pred={f['image_id']:f['boxes'] for f in ap['predictions']};anchor_pred={f['image_id']:f['boxes'] for f in base['predictions']};context=CausalTaskContext(pictures,paired_ap=proof.get('baseline_mode')=='causal')
                 for k,frame in enumerate(frames):
-                    if not np.array_equal(record['critic_context'][k],context.before(k)):raise ValueError('Critic context uses current/future data or differs from completed prefix')
+                    if not np.array_equal(picture_record['critic_context'][k],context.before(k)):raise ValueError('Critic context uses current/future data or differs from completed prefix')
+                    if proof.get('baseline_mode')=='causal':
+                        prior=context.prior(k,frame['reward']['previous_bits'],proof['budget'],proof['clip_objective']['budget_cap_bits'])
+                        if not np.array_equal(picture_record['critic_prior'][k],prior):raise ValueError('Prior contains unavailable/current/future outcomes or wrong cap')
                     label=labels.get(frame['poc']);context.advance(k,frame['poc'],label['boxes'] if label else None,pred[label['image_id']] if label else None,anchor_pred[label['image_id']] if label else None)
-            elif record['critic_context'].any() or record['value'].any():raise ValueError('Validation must be Actor-only')
+            elif record['critic_context'].any() or record['value'].any() or ('critic_prior' in record and record['critic_prior'].any()):raise ValueError('Validation must be Actor-only')
         records.append(record)
     if len(set(contracts))!=1:raise ValueError('Cannot mix split, schema, reward or policy in a rollout batch')
-    return {k:np.concatenate([r[k] for r in records]) for k in records[0]}
+    from .rollout import concatenate
+    return concatenate(records)
