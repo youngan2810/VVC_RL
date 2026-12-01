@@ -3,15 +3,16 @@ from pathlib import Path
 import itertools,json,time,uuid,math,sys
 import numpy as np
 import torch
-from .config import Profile,PPOConfig,RewardConfig,RATES,atomic_json,digest,LEGACY_STATE,CHECKPOINT_SCHEMA
+from .config import Profile,PPOConfig,RewardConfig,RATES,atomic_json,digest,LEGACY_STATE,CHECKPOINT_SCHEMA,D_STATES,resolve_ppo_config,resolve_reward_config
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash,state_dict_hash
 from .ppo import PPO,policy_state_diagnostics
 from .reward import RatePrices
-from .validation import validation_summary,rollout_summary
+from .validation import validation_summary,rd_validation_summary,better_rd_checkpoint,selection_progress,rollout_summary
 from .collect import collect,load_batches
 from .gates import binding,require_gate
 from .artifacts import export_run
+from .policy_diagnostics import validation_policy_diagnostics
 
 def mixed_train_schedule(videos,rates=RATES,*,seed=20261120):
     """Deterministic seeded interleaving: one video per round and every video/rate once.
@@ -40,13 +41,14 @@ def save_checkpoint(path,model,ppo,prices,iteration,episodes,bind,best,seed):
     p=Path(path);p.parent.mkdir(parents=True,exist_ok=True);tmp=p.with_name(p.name+'.tmp')
     torch.save({'schema':CHECKPOINT_SCHEMA,'model':model.state_dict(),'optimizer':ppo.optimizer.state_dict(),
       'prices':prices.state(),'iteration':iteration,'episodes':episodes,'binding':bind,'best_validation':best,'seed':seed,
-      'torch_rng':torch.get_rng_state(),'model_sha256':model_hash(model),'ppo_config':asdict(ppo.config),'state_version':model.state_version},tmp)
+      'torch_rng':torch.get_rng_state(),'model_sha256':model_hash(model),'ppo_config':asdict(ppo.config),'state_version':model.state_version,'decision_interval':model.decision_interval,'baseline_mode':model.baseline_mode},tmp)
     tmp.replace(p);atomic_json(p.with_suffix('.identity.json'),{'sha256':digest(p),'model_sha256':model_hash(model),'iteration':iteration,'binding':bind,'checkpoint_schema':CHECKPOINT_SCHEMA,'state_version':model.state_version})
 
 def load_checkpoint(path,model,ppo,expected):
     p=Path(path);identity=json.loads(p.with_suffix('.identity.json').read_text())
     if digest(p)!=identity['sha256']:raise ValueError('Checkpoint digest differs')
     c=torch.load(p,map_location='cpu',weights_only=True)
+    if c.get('decision_interval',1)!=model.decision_interval or c.get('baseline_mode','frozen')!=model.baseline_mode:raise ValueError('Checkpoint decision semantics differ')
     schema=c.get('schema')
     if schema not in (CHECKPOINT_SCHEMA,'vvc-rl-checkpoint/2'):
         raise ValueError('Legacy frozen controls cannot resume a current PPO experiment')
@@ -83,7 +85,7 @@ def resume_progress(output,state):
     output=Path(output);latest=output/'checkpoints/latest.pt'
     progress=json.loads((output/'PROGRESS.json').read_text())
     expected={str(k):state[k] for k in ('iteration','episodes')}
-    if any(progress.get(k)!=v for k,v in expected.items()) or progress.get('checkpoint')!='checkpoints/latest.pt' or progress.get('checkpoint_sha256')!=digest(latest) or progress.get('best_validation_gain')!=state['best_validation']:
+    if any(progress.get(k)!=v for k,v in expected.items()) or progress.get('checkpoint')!='checkpoints/latest.pt' or progress.get('checkpoint_sha256')!=digest(latest) or any(progress.get(k)!=v for k,v in selection_progress(state['best_validation'],state.get('binding',{})).items()):
         raise ValueError('Resume journal/checkpoint mismatch; recover last intact SAFE export')
     if type(progress.get('validation_pending')) is not bool:raise ValueError('Resume validation journal missing')
     expected_ids={f'{i:06}' for i in range(1,state['iteration']+1)}
@@ -94,9 +96,9 @@ def resume_progress(output,state):
         if json.loads(p.read_text()).get('iteration')!=int(p.stem):raise ValueError('Update journal identity mismatch')
     return progress['validation_pending']
 
-def check_update_budget(iteration,episodes,updates,schedule_size,pending):
-    if episodes<0 or iteration<0 or iteration*2!=episodes or updates<0 or (updates==0 and not pending) or episodes+2*updates>schedule_size:
-        raise ValueError('Mini schedule/resume exceeds the unique 40-update train budget or has nothing pending')
+def check_update_budget(iteration,episodes,updates,schedule_size,pending,clips=2):
+    if clips not in (2,4) or episodes<0 or iteration<0 or iteration*clips!=episodes or updates<0 or (updates==0 and not pending) or episodes+clips*updates>schedule_size:
+        raise ValueError('Mini schedule/resume exceeds the unique clip budget or has nothing pending')
 
 def export_training_run(output,invocation,failed=False):
     """A failed attempt must not overwrite the last resumable SAFE export."""
@@ -105,18 +107,36 @@ def export_training_run(output,invocation,failed=False):
     destination=output.parent/(name+(f'_FAILED_{invocation}' if failed else '')+'_SAFE.zip')
     return export_run(output,destination)
 
-def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val_every=5,profile=Profile(),seed=20261120,resume=None,authorized=False,hours=10.,reward_config=RewardConfig(),ppo_config=PPOConfig(),train_schedule='mixed',state_version=LEGACY_STATE):
+def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val_every=5,profile=Profile(),seed=20261120,resume=None,authorized=False,hours=10.,reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE):
     if not authorized:raise RuntimeError('Training disabled: explicitly pass --start-mini-training after reviewing full preflight')
+    ppo_config=resolve_ppo_config(state_version,ppo_config)
+    reward_config=resolve_reward_config(state_version,reward_config)
     root=Path(root);output=Path(output);bind=binding(root,toolchain,profile,2,reward_config,ppo_config,train_schedule,state_version);require_gate(preflight,bind)
     if type(updates) is not int or type(val_every) is not int or type(seed) is not int or updates<0 or (updates==0 and not resume) or val_every<1 or seed<0 or not math.isfinite(hours) or not 0<hours<=11.75:raise ValueError('Invalid update budget, seed, validation cadence or hours')
+    rd_selection='validation_selection' in bind
+    if rd_selection:
+        from .data import validation_ground_truth
+        val_gt=validation_ground_truth(input_root,profile.frames)
+    else:val_gt={}
+    if reward_config.gt_ap:
+        from .data import training_ground_truth
+        train_gt=training_ground_truth(input_root,profile.frames)
+    else:train_gt={}
     run_contract=run_protocol(output,seed,val_every,resume)
     output.mkdir(parents=True,exist_ok=True);protocol=output/'TRAIN_BINDING.json'
     if resume and not protocol.is_file():raise ValueError('Resume training binding missing')
     invocation=uuid.uuid4().hex[:12]
     if protocol.exists() and json.loads(protocol.read_text())!=bind:raise ValueError('Output contains a different experiment')
-    if not resume:atomic_json(protocol,bind);atomic_json(output/'RUN_PROTOCOL.json',run_contract)
+    if not resume:
+        atomic_json(protocol,bind);atomic_json(output/'RUN_PROTOCOL.json',run_contract)
+        if rd_selection:atomic_json(output/'VALIDATION_GT.json',val_gt)
+        if train_gt:atomic_json(output/'TRAINING_GT.json',train_gt)
+    elif rd_selection and json.loads((output/'VALIDATION_GT.json').read_text())!=val_gt:
+        raise ValueError('Resume Validation GT coverage/identity differs')
+    if resume and train_gt and json.loads((output/'TRAINING_GT.json').read_text())!=train_gt:
+        raise ValueError('Resume Training GT coverage/identity differs')
     torch.set_num_threads(1);torch.manual_seed(seed)
-    model=ActorCritic(state_version);ppo=PPO(model,ppo_config);prices=RatePrices();iteration=episodes=0;best=0.;pending=False
+    model=ActorCritic(state_version,ppo_config.decision_interval,ppo_config.baseline_mode);ppo=PPO(model,ppo_config);prices=RatePrices();iteration=episodes=0;best=None if rd_selection else 0.;pending=False
     if resume:
         state=load_checkpoint(resume,model,ppo,bind);iteration=state['iteration'];episodes=state['episodes'];seed=state['seed'];best=state['best_validation']
         if seed!=run_contract['seed']:raise ValueError('Checkpoint seed differs from run protocol')
@@ -124,34 +144,50 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
         if pending and iteration%val_every:raise ValueError('Unexpected pending validation')
     catalog=VideoCatalog(input_root,mode='mini',seed=20261111);catalog.check_available(('train','val'))
     schedule=mixed_train_schedule(catalog.selected['train'],seed=seed) if train_schedule=='mixed' else list(itertools.product(catalog.selected['train'],RATES))
-    check_update_budget(iteration,episodes,updates,len(schedule),pending)
+    check_update_budget(iteration,episodes,updates,len(schedule),pending,ppo_config.clips_per_update)
     deadline=time.monotonic()+hours*3600
-    def specs(items,split,snapshot,tag):
+    def specs(items,split,snapshot,tag,seed_offset=0):
         return [dict(input=str(input_root),output=str(output),tools=str(tools),encoder=str(toolchain['encoder']),decoder=str(toolchain['decoder']),
           snapshot=str(snapshot),model_sha256=model_hash(model),profile=asdict(profile),reward_config=asdict(reward_config),reward_scale=ppo_config.reward_scale,state_version=state_version,video=v,split=split,rate=r,price=prices.values[str(r)],
-          seed=seed+episodes+i,device=f'cuda:{i}',episode_id=f'{invocation}_{tag}_{i}') for i,(v,r) in enumerate(items)]
+          seed=seed+episodes+seed_offset+i,device=f'cuda:{i}',episode_id=f'{invocation}_{tag}_{i}',decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode,validation_gt=val_gt.get(v) if split=='val' else None,
+          training_gt=train_gt.get(v) if split=='train' else None) for i,(v,r) in enumerate(items)]
     latest=output/'checkpoints/latest.pt'
     def publish(pending):
         save_checkpoint(latest,model,ppo,prices,iteration,episodes,bind,best,seed)
-        atomic_json(output/'PROGRESS.json',{'iteration':iteration,'episodes':episodes,'checkpoint':'checkpoints/latest.pt','best_validation_gain':best,'checkpoint_sha256':digest(latest),'validation_pending':pending})
+        atomic_json(output/'PROGRESS.json',{'iteration':iteration,'episodes':episodes,'checkpoint':'checkpoints/latest.pt',**selection_progress(best,bind),'checkpoint_sha256':digest(latest),'validation_pending':pending})
     def finish_validation():
         nonlocal best
         val_snapshot=output/'snapshots'/f'validation_{iteration:06}.pt'
         val_snapshot.parent.mkdir(exist_ok=True)
-        torch.save({'model':model.state_dict(),'state_version':state_version},val_snapshot)
-        val_items=list(itertools.product(catalog.selected['val'],(50,120,200)));validation=[];before=model_hash(model)
+        torch.save({'model':model.state_dict(),'state_version':state_version,'decision_interval':ppo_config.decision_interval,'baseline_mode':ppo_config.baseline_mode},val_snapshot)
+        val_items=list(itertools.product(catalog.selected['val'],RATES if rd_selection else (50,120,200)));validation=[];before=model_hash(model)
         for j in range(0,len(val_items),2):
             if time.monotonic()>deadline-900:break
             validation+=collect(specs(val_items[j:j+2],'val',val_snapshot,f'val_update{iteration:06}_batch{j:03}'))
         if model_hash(model)!=before:raise ValueError('Validation changed model')
-        report=validation_summary(validation,val_items,reward_config)
+        report=(rd_validation_summary if rd_selection else validation_summary)(validation,val_items,reward_config)
         score=report['macro_delta_quality']
+        val_batch=load_batches(validation,expected_split='val',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=before,decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode) if validation else None
         report.update(model_unchanged=True,model_sha256=before,rollout_diagnostics=rollout_summary(validation),
                       ppo_config=asdict(ppo.config),train_schedule=train_schedule,
-                      policy_head_state_diagnostics=policy_state_diagnostics(model,load_batches(validation,expected_split='val',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=before)) if validation else {})
+                      policy_head_state_diagnostics=policy_state_diagnostics(model,val_batch) if validation else {})
+        if state_version in D_STATES and validation:
+            report['state_sensitivity']=validation_policy_diagnostics(model,val_batch,validation,reward_config)
+            if model_hash(model)!=before:raise ValueError('State diagnostics modified policy')
         atomic_json(output/'validations'/f'{iteration:06}.json',report)
         if not report['complete']:return False
-        if report['eligible_checkpoint'] and score>best:
+        if not rd_selection and state_version in D_STATES and report['eligible_utility_checkpoint']:
+            # Secondary diagnostic checkpoint; F1 remains the preregistered
+            # primary criterion and resume always uses latest. Exclude current
+            # iteration so a pending validation can be safely rerun.
+            previous=[json.loads(p.read_text()) for p in (output/'validations').glob('*.json') if int(p.stem)<iteration]
+            prior_best=max([0.]+[r['macro_delta_utility'] for r in previous if r.get('eligible_utility_checkpoint')])
+            if report['macro_delta_utility']>prior_best:
+                save_checkpoint(output/'checkpoints/best_utility.pt',model,ppo,prices,iteration,episodes,bind,best,seed)
+        if rd_selection and better_rd_checkpoint(report,best):
+            best={**report['bd_ap50_95'],'iteration':iteration}
+            save_checkpoint(output/'checkpoints/best_validation.pt',model,ppo,prices,iteration,episodes,bind,best,seed)
+        elif not rd_selection and report['eligible_checkpoint'] and score>best:
             best=score;save_checkpoint(output/'checkpoints/best_validation.pt',model,ppo,prices,iteration,episodes,bind,best,seed)
         publish(False)
         return True
@@ -159,15 +195,21 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
         if pending:
             # Never advance the train schedule past an incomplete selection point.
             pending=not finish_validation()
-            if pending:return {'iteration':iteration,'episodes':episodes,'best_validation_gain':best,'validation_pending':True}
+            if pending:return {'iteration':iteration,'episodes':episodes,**selection_progress(best,bind),'validation_pending':True}
         for _ in range(updates):
             if time.monotonic()>deadline-900:break
             snapshot=output/'snapshots'/f'collector_{iteration:06}.pt';snapshot.parent.mkdir(exist_ok=True)
-            torch.save({'model':model.state_dict(),'state_version':state_version},snapshot)
-            items=schedule[episodes:episodes+2]
-            rows=collect(specs(items,'train',snapshot,f'train_update{iteration:06}'))
-            stats=ppo.update(load_batches(rows,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=model_hash(model)),diagnostics_path=output/'updates'/f'{iteration+1:06}_signals.npz');episodes+=2;iteration+=1
-            prices.update([r['result'] for r in rows],training=True,config=reward_config)
+            torch.save({'model':model.state_dict(),'state_version':state_version,'decision_interval':ppo_config.decision_interval,'baseline_mode':ppo_config.baseline_mode},snapshot)
+            items=schedule[episodes:episodes+ppo_config.clips_per_update];rows=[]
+            # Two physical GPU workers; one frozen model/price state for all waves.
+            for wave in range(0,len(items),2):
+                tag=f'train_update{iteration:06}'+(f'_wave{wave//2}' if len(items)>2 else '')
+                rows+=collect(specs(items[wave:wave+2],'train',snapshot,tag,seed_offset=wave))
+            if len(rows)!=ppo_config.clips_per_update:raise ValueError('Incomplete fresh on-policy clip batch')
+            stats=ppo.update(load_batches(rows,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=model_hash(model),decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode),diagnostics_path=output/'updates'/f'{iteration+1:06}_signals.npz');episodes+=len(rows);iteration+=1
+            # Keep the original price step per pair of complete Train clips.
+            # Apply after collection; never change prices mid-rollout or on Val.
+            for j in range(0,len(rows),2):prices.update([r['result'] for r in rows[j:j+2]],training=True,config=reward_config)
             atomic_json(output/'updates'/f'{iteration:06}.json',{'iteration':iteration,'episodes':episodes,'stats':stats,'prices':prices.state(),'rollout_diagnostics':rollout_summary(rows),
               'schedule_mode':train_schedule,'ppo_config':asdict(ppo_config),'completed':[{'video':r['video'],'rate':r['result']['rate'],'bits':r['result']['bits'],'budget':r['result']['budget'],'quality':r['result']['task_retention_f1_v2'],'task_utility':r['result']['task_utility'],'utility_version':r['result']['utility_version']} for r in rows]})
             pending=iteration%val_every==0
@@ -178,7 +220,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
             export_training_run(output,invocation)
             print('MINI_UPDATE_COMPLETE',iteration,episodes,stats,'validation_pending',pending,flush=True)
             if pending:break
-        return {'iteration':iteration,'episodes':episodes,'best_validation_gain':best,'validation_pending':pending}
+        return {'iteration':iteration,'episodes':episodes,**selection_progress(best,bind),'validation_pending':pending}
     finally:
         if sys.exc_info()[0] is None:export_training_run(output,invocation)
         else:
