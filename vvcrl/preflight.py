@@ -58,7 +58,7 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
             if {r['device'] for r in part}!={'cuda:0','cuda:1'} or len({r['pid'] for r in part})!=2:raise ValueError('Two-GPU collection contract failed')
             train+=part
         checks['two_gpu_collectors']=True;checks['real_train_rollout']=True
-        before=model_hash(model);batch=load_batches(train,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=before);stats=ppo.update(batch,diagnostics_path=output/'MECHANICAL_SIGNALS.npz')
+        before=model_hash(model);batch=load_batches(train,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=before,decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode);stats=ppo.update(batch,diagnostics_path=output/'MECHANICAL_SIGNALS.npz')
         if 'critic_observation' in bind:
             checks['causal_critic_context']=len(train)==ppo_config.clips_per_update and all(r['result']['critic_mode']=='causal-task-prefix' for r in train)
         checks['logprob_value_replay']=stats['replay_logprob_error']<=2e-5 and stats['replay_value_error']<=2e-5
@@ -72,6 +72,15 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
             checks['picture_auxiliary_evidence']=len(batch['picture_x'])==profile.frames*len(train) and len(batch['x'])==sum(r['result']['policy_transitions'] for r in train)
         if 'causal_baseline_contract' in checks:
             checks['causal_baseline_contract']=bool(np.isfinite(batch['critic_prior']).all() and stats['critic_optimizer_steps']==stats['optimizer_steps'])
+        if 'reference_baseline_contract' in checks:
+            reference=100*batch['critic_prior'][:,3]
+            expected=[]
+            for row in train:
+                r=row['result'];c=max(0.,(r['anchor_bits']-r['clip_objective']['budget_cap_bits'])/r['budget'])
+                expected.extend([100*c]*r['policy_transitions'])
+            refdiag=stats['learning_diagnostics']['reference_baseline']
+            checks['reference_baseline_contract']=bool(np.allclose(reference,expected,rtol=0,atol=2e-5) and
+                refdiag['learned_cost_residual_MSE']>=0 and bind['baseline_estimator']['reward_changed'] is False)
         if reward_config.gt_ap:
             from .metrics import coco_ap
             checks['training_gt_ap']=True
@@ -91,7 +100,7 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
         if not checks['checkpoint_reload']:raise ValueError('Production checkpoint reload failed')
         val_before=model_hash(model)
         val=collect(specs(catalog.selected['val'][:1],'val',after,model,'validation_no_update'))
-        load_batches(val,expected_split='val',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=val_before)
+        load_batches(val,expected_split='val',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=val_before,decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode)
         checks['validation_no_update']=model_hash(model)==val_before and all(r['model_sha256']==val_before for r in val) and all(r['result']['reward_identity_error']<1e-10 for r in val)
         if val_gt:
             from .metrics import coco_ap

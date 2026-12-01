@@ -2,7 +2,7 @@ import hashlib,io,copy
 import torch
 from torch import nn
 from torch.distributions import Categorical
-from .config import NY,NX,N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,D2_NEUTRAL_STATE,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE
+from .config import NY,NX,N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,D2_NEUTRAL_STATE,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE,uses_prior,critic_prior_size,REFERENCE_BASELINES,BASELINE_MODES
 
 class ActorCritic(nn.Module):
     def __init__(self,state_version=LEGACY_STATE,decision_interval=1,baseline_mode='frozen'):
@@ -10,7 +10,7 @@ class ActorCritic(nn.Module):
         self.state_version=state_version
         if type(decision_interval) is not int or decision_interval not in (1,8) or (decision_interval!=1 and state_version!=D5_STATE):raise ValueError('Unsupported policy decision semantics')
         self.decision_interval=decision_interval
-        if baseline_mode not in ('frozen','causal') or (baseline_mode!='frozen' and state_version!=D5_STATE):raise ValueError('Unsupported Critic prior')
+        if baseline_mode not in BASELINE_MODES or (baseline_mode!='frozen' and state_version!=D5_STATE):raise ValueError('Unsupported Critic prior')
         self.baseline_mode=baseline_mode
         spatial_channels,global_channels=state_shape(state_version)
         self.spatial=nn.Sequential(nn.Conv2d(8,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
@@ -67,12 +67,13 @@ class ActorCritic(nn.Module):
                 self.critic_cost=nn.Sequential(nn.Linear(context_size,64),nn.Tanh(),nn.Linear(64,1))
                 for head in (self.critic_task_context,self.critic_cost):
                     nn.init.zeros_(head[-1].weight);nn.init.zeros_(head[-1].bias)
-            if baseline_mode=='causal':
+            if uses_prior(baseline_mode):
                 # Preserve all existing coefficients and RNG. The new learner-
                 # only prior/cap inputs start at zero, Actor architecture unchanged.
                 with torch.random.fork_rng(devices=[]):
                     for head in (self.critic_task_context,self.critic_cost):
-                        old=head[0];new=nn.Linear(old.in_features+1,old.out_features)
+                        extra=2 if head is self.critic_cost and baseline_mode in REFERENCE_BASELINES else 1
+                        old=head[0];new=nn.Linear(old.in_features+extra,old.out_features)
                         with torch.no_grad():
                             new.weight.zero_();new.weight[:,:old.in_features].copy_(old.weight);new.bias.copy_(old.bias)
                         head[0]=new
@@ -173,6 +174,7 @@ class ActorCritic(nn.Module):
         aux=self.auxiliary(torch.cat([z,onehot],1)).squeeze(1)
         value_residual=self.critic(pool).squeeze(-1);value_offset=self.value_budget_offset(g)
         value_task=value_residual;value_cost=torch.zeros_like(value_residual)
+        reference_cost=torch.zeros_like(value_residual)
         if self.state_version==D5_STATE:
             if actor_only:
                 # Validation/Test needs only Actor. No GT requirement, and these
@@ -185,20 +187,26 @@ class ActorCritic(nn.Module):
                 context=torch.cat([critic_pool(z[:,:32]).flatten(1),z[:,32:,0,0],critic_pool(x).flatten(1),g,
                     weights.sum(-1)/area.sum(-1,keepdim=True),present.to(z.dtype)],1)
                 task_context=torch.cat([context,critic_context.detach()],1);cost_context=context
-                if self.baseline_mode=='causal':
-                    if critic_prior is None or critic_prior.shape!=(batch,3) or not torch.isfinite(critic_prior).all() or (critic_prior[:,1]<0).any() or (critic_prior[:,2]<=0).any():raise ValueError('Training requires authenticated causal task/cost priors')
+                if uses_prior(self.baseline_mode):
+                    if critic_prior is None or critic_prior.shape!=(batch,critic_prior_size(self.baseline_mode)) or not torch.isfinite(critic_prior).all() or (critic_prior[:,1]<0).any() or (critic_prior[:,2]<=0).any():raise ValueError('Training requires authenticated causal task/cost priors')
                     prior=critic_prior.detach()
                     task_context=torch.cat([task_context,prior[:,0:1]],1)
-                    cost_context=torch.cat([cost_context,prior[:,2:3]],1)
+                    cost_context=torch.cat([cost_context,prior[:,2:]],1)
+                    if self.baseline_mode in REFERENCE_BASELINES:
+                        if (prior[:,3]<0).any():raise ValueError('Negative QPA reference cost')
+                        reference_cost=BUDGET_VALUE_SCALE*prior[:,3]
                 value_task=value_residual+self.critic_task_context(task_context).squeeze(-1)
                 value_cost=self.critic_cost(cost_context).squeeze(-1)
-                if self.baseline_mode=='causal':
-                    value_task=value_task+BUDGET_VALUE_SCALE*prior[:,0]
-                    value_cost=value_cost+BUDGET_VALUE_SCALE*prior[:,1]
+                if uses_prior(self.baseline_mode):
+                    # Prefix AP is not additive over time. The reference arm
+                    # learns its use as a feature; legacy/isolated-cost arms
+                    # retain the old extrapolation for a controlled ablation.
+                    if self.baseline_mode!='reference':value_task=value_task+BUDGET_VALUE_SCALE*prior[:,0]
+                    value_cost=value_cost+(reference_cost if self.baseline_mode in REFERENCE_BASELINES else BUDGET_VALUE_SCALE*prior[:,1])
             value_residual=value_task-(10*g[:,14]).detach()*value_cost
         return {'actions':actions,'log_prob':logp,'value':value_residual+value_offset,
           'value_residual':value_residual,'value_budget_offset':value_offset,
-          'value_task':value_task,'value_cost':value_cost,
+          'value_task':value_task,'value_cost':value_cost,'value_cost_residual':value_cost-reference_cost,'value_reference_cost':reference_cost,
           'entropy_joint':entropy.sum(-1),'entropy_mean':entropy.sum(-1)/active.sum(-1).clamp_min(1),
           'logits':logits,'factor_logits':factor_logits,'base_factor_logits':base_logits,'residual_factor_logits':residual_logits,'factor_actions':factors,'active_factors':active,'aux_logits':aux}
     def act(self,x,g,deterministic=False,*,critic_context=None,actor_only=False,critic_prior=None):

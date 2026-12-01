@@ -1,3 +1,17 @@
+## Current reference-baseline repair (schema /5)
+
+The D5 launchers now select `BASELINE_MODE='reference'`, with the same interval 8, initial Actor, 4 clips/update, 16 Train / 4 Validation / 30 Test lock, rates, reward, cap, and BD validation. Fresh preflight and weights are mandatory; /4 SAFE checkpoints cannot resume this learner.
+
+The on-policy audit completed 12 continuations at four matched Train prefixes. It found useful cap-feasible tails, weak state-dependent action ranking, and task/cost baseline errors; it did not prove a unique cause or a superior estimator. In update 3, QPA already used 178.568 kbps against a 163.2 kbps cap. Reference-centering addresses this known clip-dependent cost; it does not relax the cap.
+
+Let `c0=max(0,(QPA_bits-cap)/target_bits)` and `c=max(0,(RL_bits-cap)/target_bits)`. The new cost head learns the **signed** target `100*(c-c0)` and reconstructs `Vcost=100*c0+Vdelta`. Incurred cost remains available from the existing causal budget/state features; it is not added again. `V=Vtask-price*Vcost+known_budget_offset`, the real reward and PPO ratio are unchanged. `c0` comes only from the already verified QPA reference, never the terminal outcome of the current RL rollout, and never enters Actor inputs.
+
+In `reference`, prefix AP is an input to the task head, not a fixed additive extrapolation of terminal clip AP. AP is non-additive, so the conditional network must learn the prefix-to-terminal relationship. Auxiliary supervision stays per-picture on the isolated Critic branch. No QPA/native/RDO, Actor architecture, sampling/argmax, entropy coefficient or reward coefficient is changed.
+
+Run the same-source arms `causal` (previous baseline), `reference-cost` (cost repair only), and `reference` (also learn task-prior use), holding interval, initial Actor, clip order, seed, picture/optimizer budget and validation cadence fixed. Do not copy the four-root diagnostic LOO estimates to diverged tail states, replace PPO by a fitted action ranker, or force nonzero/diverse actions. Four replicas/root do not establish a better general estimator; LOO is not silently introduced into training.
+
+Diagnostics now include signed cost targets, fixed-reference cost, residual MSE, and the unchanged absolute task/cost and gradient diagnostics. Unit/native mechanics passing is not evidence of improved BD-rate/BD-mAP. Review Stage 1, then the first 5 updates / 20 clips / 5,120 native pictures / 640 grouped decisions before continuing.
+
 > Current D5 experiment: causal task/cost Critic, with the unchanged D4 **Train GT AP50:95 reward**, full-clip credit (gamma=lambda=1), bitrate cap and native QPA integration. Train labels never enter Actor/state. Validation selects by real-GT BD-rate/BD-AP; Test never selects. This is supervised task optimization, not a label-free paper reproduction.
 >
 > Use the newly pinned D-Series Stage 1, then fresh D5 Stage 2 weights. D4 and older gates/checkpoints cannot resume D5. CPU tests establish accounting/learning mechanics, **not that PPO now beats QPA or fixed controls**. Historical D-series evidence remains in [docs/D_SERIES.md](docs/D_SERIES.md).
@@ -6,7 +20,7 @@
 
 This is a new research implementation, not a resume of the earlier Gaussian/PPO or D3QN experiments. QPA and rate control remain active. The learned policy selects an integer residual per CTU to preserve object-detection information under a bitrate budget. Only QP control is implemented; Partition, MTS and other machine tasks are future work.
 
-## Current D5 controlled experiment
+## Previous D5 controlled experiment (preserved ablation context)
 
 On `research/d-series-adaptive-policy`, start with [D-Series Preflight](notebooks/VVC_RL_D_Series_01_Preflight_Kaggle.ipynb), then [the first 5,120 native pictures](notebooks/VVC_RL_D_Series_02_Train10_Kaggle.ipynb). Only after reviewing Validation should [Stage 3](notebooks/VVC_RL_D_Series_03_Resume30_Kaggle.ipynb) complete the 20,480-picture mini budget. Existing filenames are retained; D5 uses four clips/update, so these stages finish at 5 and 20 updates (20 and 80 clips), not the historical D4 10/40 updates. The current two/four-clip launcher configurations both validate at 5,120-picture milestones; this is not the historical D4 five-update cadence. Two GPU workers run in two waves under one frozen policy and price state, with distinct seeds. Prices still receive one original-size update per pair of Train clips after collection.
 

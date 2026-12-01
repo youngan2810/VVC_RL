@@ -167,7 +167,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
         if model_hash(model)!=before:raise ValueError('Validation changed model')
         report=(rd_validation_summary if rd_selection else validation_summary)(validation,val_items,reward_config)
         score=report['macro_delta_quality']
-        val_batch=load_batches(validation,expected_split='val',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=before) if validation else None
+        val_batch=load_batches(validation,expected_split='val',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=before,decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode) if validation else None
         report.update(model_unchanged=True,model_sha256=before,rollout_diagnostics=rollout_summary(validation),
                       ppo_config=asdict(ppo.config),train_schedule=train_schedule,
                       policy_head_state_diagnostics=policy_state_diagnostics(model,val_batch) if validation else {})
@@ -206,7 +206,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
                 tag=f'train_update{iteration:06}'+(f'_wave{wave//2}' if len(items)>2 else '')
                 rows+=collect(specs(items[wave:wave+2],'train',snapshot,tag,seed_offset=wave))
             if len(rows)!=ppo_config.clips_per_update:raise ValueError('Incomplete fresh on-policy clip batch')
-            stats=ppo.update(load_batches(rows,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=model_hash(model)),diagnostics_path=output/'updates'/f'{iteration+1:06}_signals.npz');episodes+=len(rows);iteration+=1
+            stats=ppo.update(load_batches(rows,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=model_hash(model),decision_interval=ppo_config.decision_interval,baseline_mode=ppo_config.baseline_mode),diagnostics_path=output/'updates'/f'{iteration+1:06}_signals.npz');episodes+=len(rows);iteration+=1
             # Keep the original price step per pair of complete Train clips.
             # Apply after collection; never change prices mid-rollout or on Val.
             for j in range(0,len(rows),2):prices.update([r['result'] for r in rows[j:j+2]],training=True,config=reward_config)

@@ -51,8 +51,10 @@ def verify_d_series(root=ROOT):
             raise ValueError('D5 launcher lacks authenticated Train GT precheck: '+name)
         if "'--gae-lambda',str(GAE_LAMBDA)" not in code or "GAE_LAMBDA = 1.0 if CREDIT_MODE == 'full-clip' else 0.95" not in code:
             raise ValueError('D5 preflight/train/resume estimator differs: '+name)
-        if 'PPOConfig(gae_lambda=float(lam),clips_per_update=int(clips))' not in code or 'STATE_VERSION,REWARD_VERSION,FRAMES,GAE_LAMBDA,CLIPS_PER_UPDATE' not in code:
-            raise ValueError('Gate recheck ignores selected estimator/batch: '+name)
+        if 'PPOConfig(gae_lambda=float(lam),clips_per_update=int(clips),decision_interval=int(interval),baseline_mode=baseline)' not in code or 'STATE_VERSION,REWARD_VERSION,FRAMES,GAE_LAMBDA,CLIPS_PER_UPDATE,DECISION_INTERVAL,BASELINE_MODE' not in code:
+            raise ValueError('Gate recheck ignores selected estimator/batch/decision/baseline: '+name)
+        if "'--decision-interval',DECISION_INTERVAL" not in code or "'--baseline-mode',BASELINE_MODE" not in code:
+            raise ValueError('D5 launcher omits decision/baseline CLI binding: '+name)
         if "'--clips-per-update',CLIPS_PER_UPDATE" not in code or 'FIRST_TARGET = 5120 // (FRAMES * CLIPS_PER_UPDATE)' not in code or 'FINAL_TARGET = 80 // CLIPS_PER_UPDATE' not in code:
             raise ValueError('D5 launcher sample budget differs from bound batch size: '+name)
         pins.append(commit)

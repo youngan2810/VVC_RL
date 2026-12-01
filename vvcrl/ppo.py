@@ -2,7 +2,7 @@ from dataclasses import asdict
 from pathlib import Path
 import numpy as np
 import torch
-from .config import PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE,resolve_ppo_config
+from .config import PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE,resolve_ppo_config,uses_prior,critic_prior_size,REFERENCE_BASELINES
 from .rollout import picture_indices
 
 def auxiliary_loss(model,batch,idx,out=None):
@@ -158,7 +158,7 @@ class PPO:
         if done_flags.ndim!=1 or done_flags.size<2 or done_flags.dtype.kind not in 'biu' or not np.isin(done_flags,[0,1]).all() or not done_flags[-1]:raise ValueError('Update requires complete finite clips')
         n=len(done_flags)
         grouped=c.decision_interval>1
-        if c.baseline_mode=='causal' and ('critic_prior' not in batch or batch['critic_prior'].shape!=(n,3) or not np.isfinite(batch['critic_prior']).all()):raise ValueError('Causal baseline evidence missing')
+        if uses_prior(c.baseline_mode) and ('critic_prior' not in batch or batch['critic_prior'].shape!=(n,critic_prior_size(c.baseline_mode)) or not np.isfinite(batch['critic_prior']).all()):raise ValueError('Causal baseline evidence missing')
         if grouped and ('factor_actions' not in batch or batch['factor_actions'].shape!=(n,2)):raise ValueError('Grouped latent decisions missing')
         if grouped:
             from .rollout import validate_group
@@ -207,8 +207,11 @@ class PPO:
             ends=np.flatnonzero(done)+1;starts=np.r_[0,ends[:-1]]
             for start,end in zip(starts,ends):
                 if (task_return[start:end]!=task_return[start]).any() or (cost_return[start:end]!=cost_return[start]).any():raise ValueError('Task/cost targets must be complete-clip constants')
+                if c.baseline_mode in REFERENCE_BASELINES:
+                    fixed=batch['critic_prior'][start:end,3]
+                    if (fixed<0).any() or not np.all(fixed==fixed[0]):raise ValueError('QPA reference cost must be a fixed nonnegative clip baseline')
         with torch.no_grad():
-            replay=m.evaluate(x,g,a,critic_context=context,critic_prior=torch.as_tensor(batch['critic_prior'],dtype=torch.float32) if c.baseline_mode=='causal' else None,factor_actions=torch.as_tensor(batch['factor_actions'],dtype=torch.long) if grouped else None)
+            replay=m.evaluate(x,g,a,critic_context=context,critic_prior=torch.as_tensor(batch['critic_prior'],dtype=torch.float32) if uses_prior(c.baseline_mode) else None,factor_actions=torch.as_tensor(batch['factor_actions'],dtype=torch.long) if grouped else None)
             replay_error=float((replay['log_prob']-old_log).abs().max())
             value_error=float((replay['value']-torch.as_tensor(batch['value'])).abs().max())
             learning['head_behavior_before_update']=head_diagnostics(replay)
@@ -258,16 +261,26 @@ class PPO:
             extra_signals.update(task_return=task_return.numpy(),cost_return=cost_return.numpy(),
                 value_task=replay['value_task'].numpy(),value_cost=replay['value_cost'].numpy())
         if not np.isfinite([replay_error,value_error]).all() or replay_error>2e-5 or value_error>2e-5:raise ValueError('Collector policy/value differs from optimizer before update')
-        if c.baseline_mode=='causal':
+        if uses_prior(c.baseline_mode):
             prior=torch.as_tensor(batch['critic_prior'],dtype=torch.float32)
             learning['causal_baseline']={'scope':'strictly completed paired AP prefix, known incurred cost and learned residual; no future RL outcome inputs',
                 'task_prior_MSE':float((task_return-100*prior[:,0]).square().mean()),
                 'cost_prior_MSE':float((cost_return-100*prior[:,1]).square().mean())}
             extra_signals.update(causal_task_prior=100*batch['critic_prior'][:,0],causal_cost_prior=100*batch['critic_prior'][:,1],constraint_ratio=batch['critic_prior'][:,2])
+            if c.baseline_mode in REFERENCE_BASELINES:
+                reference=100*prior[:,3]
+                residual_target=cost_return-reference
+                learning['reference_baseline']={'schema':'paired-QPA-cost-residual/1','task_prior':'feature-only' if c.baseline_mode=='reference' else 'additive-prefix-ablation',
+                    'reference_cost_mean':float(reference.mean()),'cost_residual_target_mean':float(residual_target.mean()),
+                    'cost_residual_target_min':float(residual_target.min()),'cost_residual_target_max':float(residual_target.max()),
+                    'reference_only_cost_MSE':float(residual_target.square().mean()),
+                    'learned_cost_residual_MSE':float((replay['value_cost_residual']-residual_target).square().mean()),
+                    'scope':'same pre-update on-policy batch; not held-out accuracy or policy improvement'}
+                extra_signals.update(reference_cost=reference.numpy(),cost_residual_target=residual_target.numpy(),value_cost_residual=replay['value_cost_residual'].numpy())
         if m.state_version==D5_STATE:
             # Exact decomposition of the first frozen joint policy gradient.
             # This is a diagnostic, never a per-clip centering transformation.
-            probe=m.evaluate(x,g,a,critic_context=context,critic_prior=torch.as_tensor(batch['critic_prior'],dtype=torch.float32) if c.baseline_mode=='causal' else None,factor_actions=torch.as_tensor(batch['factor_actions'],dtype=torch.long) if grouped else None)
+            probe=m.evaluate(x,g,a,critic_context=context,critic_prior=torch.as_tensor(batch['critic_prior'],dtype=torch.float32) if uses_prior(c.baseline_mode) else None,factor_actions=torch.as_tensor(batch['factor_actions'],dtype=torch.long) if grouped else None)
             ends=np.flatnonzero(done)+1;starts=np.r_[0,ends[:-1]];between=torch.empty_like(adv)
             for start,end in zip(starts,ends):between[start:end]=adv[start:end].mean()
             def vector(weights):
@@ -284,13 +297,17 @@ class PPO:
         policy_params=m.actor_parameters() if groups else list(m.actor.parameters())
         for epoch in range(c.epochs):
             for idx in torch.randperm(len(x)).split(c.minibatch//c.decision_interval):
-                out=m.evaluate(x[idx],g[idx],a[idx],critic_context=None if context is None else context[idx],critic_prior=torch.as_tensor(batch['critic_prior'][idx.numpy()],dtype=torch.float32) if c.baseline_mode=='causal' else None,factor_actions=torch.as_tensor(batch['factor_actions'][idx.numpy()],dtype=torch.long) if grouped else None);log_ratio=out['log_prob']-old_log[idx];ratio=log_ratio.exp()
+                out=m.evaluate(x[idx],g[idx],a[idx],critic_context=None if context is None else context[idx],critic_prior=torch.as_tensor(batch['critic_prior'][idx.numpy()],dtype=torch.float32) if uses_prior(c.baseline_mode) else None,factor_actions=torch.as_tensor(batch['factor_actions'][idx.numpy()],dtype=torch.long) if grouped else None);log_ratio=out['log_prob']-old_log[idx];ratio=log_ratio.exp()
                 kl=((ratio-1)-log_ratio).mean()
                 if not torch.isfinite(kl):raise ValueError('Nonfinite PPO KL')
                 if float(kl.detach())>c.target_kl:stopped=True;break
                 policy=-torch.minimum(ratio*adv[idx],ratio.clamp(1-c.clip,1+c.clip)*adv[idx]).mean()
                 if m.state_version==D5_STATE:
-                    value=.5*((out['value_task']-task_return[idx]).square().mean()+(out['value_cost']-cost_return[idx]).square().mean())
+                    if c.baseline_mode in REFERENCE_BASELINES:
+                        reference=100*torch.as_tensor(batch['critic_prior'][idx.numpy(),3],dtype=torch.float32)
+                        cost_error=out['value_cost_residual']-(cost_return[idx]-reference)
+                    else:cost_error=out['value_cost']-cost_return[idx]
+                    value=.5*((out['value_task']-task_return[idx]).square().mean()+cost_error.square().mean())
                 elif m.state_version==D4_STATE:
                     # Same value error, but make the neural target explicitly
                     # exclude the known refund. Actor uses the SAME selected

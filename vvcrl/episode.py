@@ -2,7 +2,7 @@ from dataclasses import asdict
 from pathlib import Path
 import hashlib,json,time,shutil,gzip
 import numpy as np
-from .config import FB,W,H,DELTAS,TASK,GT_TASK,RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,BUDGET_STATES,BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION
+from .config import FB,W,H,DELTAS,TASK,GT_TASK,RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,BUDGET_STATES,BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION,uses_prior,critic_prior_size,REFERENCE_BASELINES
 from .engine import NativeProcess,verify_decode,audit_trace
 from .state import StateBuilder,CausalTaskContext
 from .metrics import task,summary
@@ -53,7 +53,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     before=model_hash(model) if model is not None else None
     interval=model.decision_interval if model is not None else 1
     decisions=[];held=None
-    learned_prior=model is not None and model.baseline_mode=='causal'
+    learned_prior=model is not None and uses_prior(model.baseline_mode)
     causal=CausalTaskContext(profile.frames,paired_ap=learned_prior) if state_version==D5_STATE and model is not None and split=='train' else None
     if causal and anchor is None:raise ValueError('Causal task critic requires the exact paired Train anchor')
     if causal:
@@ -68,7 +68,9 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
             critic_context=causal.before(k) if causal else np.zeros(CausalTaskContext.size,np.float32)
             if learned_prior:
                 from .reward import bitrate_cap
-                critic_prior=causal.prior(k,state.used,state.budget,bitrate_cap(state.budget,anchor['bits'],reward_config)) if causal else np.zeros(3,np.float32)
+                cap=bitrate_cap(state.budget,anchor['bits'],reward_config) if causal else None
+                reference_cost=max(0.,(anchor['bits']-cap)/state.budget) if causal and model.baseline_mode in REFERENCE_BASELINES else None
+                critic_prior=causal.prior(k,state.used,state.budget,cap,reference_cost=reference_cost) if causal else np.zeros(critic_prior_size(model.baseline_mode),np.float32)
             if fixed is not None:
                 requested=np.asarray(fixed(obs))
                 if requested.size!=12 or requested.dtype.kind not in 'iu' or (requested< -2).any() or (requested>2).any():raise ValueError('Fixed control requires legal integer residuals')

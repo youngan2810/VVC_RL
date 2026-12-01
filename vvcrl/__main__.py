@@ -13,7 +13,7 @@ def main():
     p.add_argument('--gamma',type=float,default=1.0)
     p.add_argument('--clips-per-update',type=int,choices=(2,4),default=None,help='Complete fresh clips per frozen policy; D5 defaults to four, two GPU workers in waves')
     p.add_argument('--decision-interval',type=int,choices=(1,8),default=1,help='Hold two sampled ROI/background factors across coding pictures; one PPO transition per group')
-    p.add_argument('--baseline-mode',choices=('frozen','causal'),default='frozen',help='Action-independent collector value or causal paired-prefix task/incurred-cost plus learned residual')
+    p.add_argument('--baseline-mode',choices=('frozen','causal','reference-cost','reference'),default='frozen',help='Baseline ablation: frozen, causal, reference-cost (QPA cost residual), reference (also learn prefix AP as a feature)')
     p.add_argument('--gae-lambda',type=float,default=None,help='D4 defaults to full-clip credit (1.0); historical states to 0.95. Explicit 0.95 remains a controlled comparison.')
     p.add_argument('--state-version',choices=tuple(STATE_SHAPES),default=LEGACY_STATE)
     p.add_argument('--train-schedule',choices=['blocked','mixed'],default='mixed')

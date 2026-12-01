@@ -2,8 +2,8 @@ from dataclasses import dataclass, asdict
 import hashlib,json,math
 from pathlib import Path
 
-SCHEMA='vvc-rl-qpa-ppo/4'
-CHECKPOINT_SCHEMA='vvc-rl-checkpoint/4'
+SCHEMA='vvc-rl-qpa-ppo/5'
+CHECKPOINT_SCHEMA='vvc-rl-checkpoint/5'
 TASK='task_retention_f1_v2'
 GT_TASK='car_detection_gt_ap50_95'
 UPSTREAM='1a4f83bd9feeb91c6792fb8e0676b1c8f3683d4f'
@@ -25,6 +25,11 @@ D4_STATE='d4-budget-value-v1'
 D5_STATE='d5-causal-task-value-v1'
 BUDGET_STATES=(D4_STATE,D5_STATE)
 CRITIC_CONTEXT_SIZE=14
+BASELINE_MODES=('frozen','causal','reference-cost','reference')
+REFERENCE_BASELINES=('reference-cost','reference')
+
+def uses_prior(mode):return mode in ('causal',*REFERENCE_BASELINES)
+def critic_prior_size(mode):return 4 if mode in REFERENCE_BASELINES else 3
 ONLINE_STATES=(D3_STATE,*BUDGET_STATES)
 D_STATES=(D1_STATE,D1_ISOLATED_STATE,D2_STATE,D2_NEUTRAL_STATE,*ONLINE_STATES)
 REGION_STATES=(D2_STATE,D2_NEUTRAL_STATE,*ONLINE_STATES)
@@ -113,7 +118,7 @@ class PPOConfig:
         if type(self.clips_per_update) is not int or self.clips_per_update not in (2,4):raise ValueError('Choose two or four complete clips per update')
         if type(self.decision_interval) is not int or self.decision_interval not in (1,8):raise ValueError('Decision interval must be 1 or 8 coding pictures')
         if self.minibatch%self.decision_interval:raise ValueError('Picture minibatch must be divisible by decision interval')
-        if self.baseline_mode not in ('frozen','causal'):raise ValueError('Unknown value baseline estimator')
+        if self.baseline_mode not in BASELINE_MODES:raise ValueError('Unknown value baseline estimator')
         return self
 
 def resolve_ppo_config(state_version=LEGACY_STATE,config=None):

@@ -87,7 +87,7 @@ class CausalTaskContext:
         self.sums=np.zeros((2,5),np.float64) # TP, FP, FN, matched IoU, matched confidence
         self.paired_ap=paired_ap;self.ap_gt=[];self.ap_pred=[];self.ap_anchor=[];self.cached_task_prior=0.
 
-    def prior(self,k,used,budget,cap):
+    def prior(self,k,used,budget,cap,*,reference_cost=None):
         """Learner-only state baseline, NOT a reward decomposition.
 
         Prefix AP is non-additive; coverage-scaled paired AP is a value prior
@@ -107,7 +107,11 @@ class CausalTaskContext:
                 # Annotation cadence is locked at 5fps against normalized 30fps.
                 coverage=min(1.,len(self.ap_gt)/math.ceil(self.frames/6))
                 self.cached_task_prior=coverage*(a-b)
-        return np.asarray([self.cached_task_prior,max(0.,(used-cap)/budget),cap/budget],np.float32)
+        values=[self.cached_task_prior,max(0.,(used-cap)/budget),cap/budget]
+        if reference_cost is not None:
+            if not np.isfinite(reference_cost) or reference_cost<0:raise ValueError('Invalid fixed QPA reference cost')
+            values.append(reference_cost)
+        return np.asarray(values,np.float32)
 
     def before(self,k):
         if type(k) is not int or k!=self.k or k>=self.frames:raise ValueError('Noncausal critic context read')

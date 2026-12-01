@@ -3,7 +3,7 @@ from pathlib import Path
 import json,platform
 import numpy as np
 import torch
-from .config import SCHEMA,TASK,GT_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL
+from .config import SCHEMA,TASK,GT_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,D5_STATE,BUDGET_STATES,CRITIC_CONTEXT_SIZE,BUDGET_VALUE_SCALE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,uses_prior,critic_prior_size,REFERENCE_BASELINES
 from .data import DETECTOR_ID
 
 MANDATORY=('unit_contracts','rgb_protocol','native_noop_parity','all_five_integer_bins','spatial_mapping','actor_to_encoder',
@@ -35,15 +35,22 @@ def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,
         'mapping':'current picture source ROI','auxiliary':'per-picture targets and executed CTU map',
         'picture_minibatch':ppo_config.minibatch,'decision_minibatch':ppo_config.minibatch//ppo_config.decision_interval}
     result['baseline_estimator']={'mode':ppo_config.baseline_mode,'conditional_on_current_action':False,
-        'prior_schema':'completed-paired-AP-and-incurred-cost/1' if ppo_config.baseline_mode=='causal' else None,
+        'prior_schema':'completed-paired-AP-and-incurred-cost/1' if uses_prior(ppo_config.baseline_mode) else None,
         'AP_refresh':'every 32 completed coding pictures','critic_optimizer':'persistent Adam; unchanged coefficients'}
+    if ppo_config.baseline_mode in REFERENCE_BASELINES:
+        result['baseline_estimator'].update(prior_schema='completed-prefix-and-fixed-QPA-cost/1',prior_channels=4,
+            cost_target='100*(RL terminal overshoot - fixed QPA terminal overshoot)',
+            task_prior='feature-only' if ppo_config.baseline_mode=='reference' else 'additive-prefix-ablation',
+            cost_reconstruction='Vcost=100*QPA_cost+signed_learned_residual',
+            reward_changed=False,actor_receives_reference=False)
     return result
 def required_checks(bind):
     return (*MANDATORY,*(('validation_gt_ap',) if 'validation_selection' in bind else ()),
             *(('training_gt_ap',) if 'training_reward_protocol' in bind else ()),
             *(('causal_critic_context',) if 'critic_observation' in bind else ()),
             *(('grouped_decision_contract','picture_auxiliary_evidence') if bind.get('ppo',{}).get('decision_interval',1)>1 else ()),
-            *(('causal_baseline_contract',) if bind.get('ppo',{}).get('baseline_mode')=='causal' else ()))
+            *(('causal_baseline_contract',) if uses_prior(bind.get('ppo',{}).get('baseline_mode')) else ()),
+            *(('reference_baseline_contract',) if bind.get('ppo',{}).get('baseline_mode') in REFERENCE_BASELINES else ()))
 
 def write_gate(folder,bind,checks,evidence):
     folder=Path(folder)

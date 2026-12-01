@@ -5,7 +5,7 @@ from dataclasses import replace,asdict
 from unittest.mock import patch
 import numpy as np
 import torch
-from vvcrl.config import D5_STATE,GT_REWARD,TRAINING_REWARD_PROTOCOL,Profile,PPOConfig,RewardConfig,digest,canonical
+from vvcrl.config import D5_STATE,GT_REWARD,TRAINING_REWARD_PROTOCOL,Profile,PPOConfig,RewardConfig,digest,canonical,uses_prior,REFERENCE_BASELINES
 from vvcrl.model import ActorCritic,model_hash
 from vvcrl.ppo import PPO,gae,auxiliary_loss
 from vvcrl.rollout import group_rollout,concatenate,validate_group
@@ -27,11 +27,12 @@ def batch_fixture(interval=8,pictures=32,mode='frozen'):
         g=np.zeros((pictures,20),np.float32);g[:,14]=.1;g[:,1]=np.arange(pictures)/pictures
         ctx=np.zeros((pictures,14),np.float32);ctx[:,0]=np.arange(pictures)/pictures
         priors=np.c_[np.linspace(0,.002,pictures),np.zeros(pictures),np.ones(pictures)].astype(np.float32)
+        if mode in REFERENCE_BASELINES:priors=np.c_[priors,np.full(pictures,.003 if clip%2==0 else .0005,np.float32)]
         actions=[];log=[];value=[];factors=[]
         with torch.no_grad():
             for k in range(pictures):
                 if k%interval==0:
-                    out=m.evaluate(torch.tensor(x[k:k+1]),torch.tensor(g[k:k+1]),critic_context=torch.tensor(ctx[k:k+1]),critic_prior=torch.tensor(priors[k:k+1]) if mode=='causal' else None);held=out['factor_actions'][0].numpy();factors.append(held.copy())
+                    out=m.evaluate(torch.tensor(x[k:k+1]),torch.tensor(g[k:k+1]),critic_context=torch.tensor(ctx[k:k+1]),critic_prior=torch.tensor(priors[k:k+1]) if uses_prior(mode) else None);held=out['factor_actions'][0].numpy();factors.append(held.copy())
                 actions.append(np.where(x[k,0].reshape(-1)>0,held[0],held[1]))
                 log.append(float(out['log_prob']) if k%interval==0 else 0.)
                 value.append(float(out['value']) if k%interval==0 else 0.)
@@ -41,7 +42,7 @@ def batch_fixture(interval=8,pictures=32,mode='frozen'):
             reward=rewards,done=done,aux_target=np.random.default_rng(clip+10).random((pictures,3,4),dtype=np.float32),
             aux_weight=np.ones((pictures,3,4),np.float32),critic_context=ctx,
             task_return=np.full(pictures,task,np.float32),cost_return=np.full(pictures,cost,np.float32))
-        if mode=='causal':r['critic_prior']=priors
+        if uses_prior(mode):r['critic_prior']=priors
         records.append(group_rollout(r,np.asarray(factors),interval) if interval>1 else r)
     return m,concatenate(records),records
 
@@ -211,6 +212,13 @@ class GroupContracts(unittest.TestCase):
 
 class GroupEpisodeIntegration(unittest.TestCase):
     def test_real_episode_journal_and_loader_on_mock_native_boundary(self):
+        self._episode_case('causal')
+
+    def test_reference_episode_journal_and_loader_on_mock_native_boundary(self):
+        for mode in REFERENCE_BASELINES:
+            with self.subTest(mode=mode):self._episode_case(mode)
+
+    def _episode_case(self,mode):
         from vvcrl.config import FB
         from vvcrl.episode import run_episode
         from vvcrl.collect import load_batches
@@ -239,7 +247,7 @@ class GroupEpisodeIntegration(unittest.TestCase):
             import hashlib
             gt=dict(protocol=TRAINING_REWARD_PROTOCOL,gt_sha256=hashlib.sha256(canonical(labels).encode()).hexdigest(),frames=labels)
             kwargs=dict(encoder=encoder,decoder=None,source=source,boxes=boxes,detector=lambda yuv:[[0,0,64,64,.9]],detector_identity={'CPU_FIXTURE':True},profile=Profile(),rate=120,reward_config=RewardConfig(GT_REWARD),training_gt=gt)
-            m=ActorCritic(D5_STATE,8,'causal')
+            m=ActorCritic(D5_STATE,8,mode)
             with torch.no_grad():
                 # Residual context heads also define distributions for regions
                 # absent at the start (their spatial pool is empty).
@@ -252,6 +260,8 @@ class GroupEpisodeIntegration(unittest.TestCase):
             self.assertEqual(len(b['picture_aux_target']),256);self.assertEqual(r['decision_interval'],8)
             result=dict(folder=str(root/'policy'),result=r,video='fixture')
             loaded=load_batches([result],expected_split='train',state_version=D5_STATE,expected_model=model_hash(m),decision_interval=8)
+            with self.assertRaisesRegex(ValueError,'baseline semantics'):
+                load_batches([result],baseline_mode='reference' if mode!='reference' else 'causal')
             np.testing.assert_array_equal(loaded['actions'],b['actions'])
             self.assertAlmostEqual(float(b['reward'].sum()),r['raw_return']*100,places=5)
             frames=json.loads((root/'policy/frames.json').read_text())
@@ -261,5 +271,136 @@ class GroupEpisodeIntegration(unittest.TestCase):
             self.assertEqual(b['factor_actions'][0,0],0) # ROI absent initially, sampled and later used.
             self.assertEqual(b['picture_actions'][4,0],0)
             self.assertEqual(b['picture_actions'][17,1],4) # BG absent at step16 but sampled there.
+
+class ReferenceBaselineContracts(unittest.TestCase):
+    def _out(self,m,r,prior=None):
+        return m.evaluate(torch.tensor(r['x']),torch.tensor(r['g']),torch.tensor(r['actions']),
+            factor_actions=torch.tensor(r['factor_actions']),critic_context=torch.tensor(r['critic_context']),
+            critic_prior=torch.tensor(r['critic_prior'] if prior is None else prior))
+
+    def test_seeded_actor_and_rng_unchanged_in_all_baseline_arms(self):
+        models=[];states=[]
+        for mode in ('causal',*REFERENCE_BASELINES):
+            torch.manual_seed(721);m=ActorCritic(D5_STATE,8,mode);models.append(m);states.append(torch.get_rng_state().clone())
+        for m,rng in zip(models[1:],states[1:]):
+            self.assertTrue(torch.equal(states[0],rng))
+            for p,q in zip(models[0].actor_parameters(),m.actor_parameters()):self.assertTrue(torch.equal(p,q))
+
+    def test_reference_cost_reconstruction_and_prior_never_change_actor(self):
+        for mode in REFERENCE_BASELINES:
+            m,_,rr=batch_fixture(mode=mode);r=rr[0];out=self._out(m,r)
+            changed=r['critic_prior'].copy();changed[:,0]+=1;changed[:,3]+=.02
+            other=self._out(m,r,changed)
+            self.assertTrue(torch.equal(out['log_prob'],other['log_prob']))
+            self.assertTrue(torch.equal(out['factor_logits'],other['factor_logits']))
+            torch.testing.assert_close(other['value_cost']-out['value_cost'],torch.full_like(out['value_cost'],2.))
+            if mode=='reference':torch.testing.assert_close(other['value_task'],out['value_task'])
+            else:torch.testing.assert_close(other['value_task']-out['value_task'],torch.full_like(out['value_task'],100.))
+            torch.testing.assert_close(out['value'],out['value_task']-10*torch.tensor(r['g'][:,14])*out['value_cost']+out['value_budget_offset'])
+
+    def test_cost_target_can_be_negative_and_update_uses_real_reward(self):
+        for mode in REFERENCE_BASELINES:
+            m,b,rr=batch_fixture(mode=mode);before=[p.detach().clone() for p in m.actor_parameters()]
+            target=b['cost_return']-100*b['critic_prior'][:,3]
+            self.assertTrue((target<0).any() and (target>0).any())
+            stats=PPO(m,config(mode=mode)).update(b)
+            self.assertLess(stats['learning_diagnostics']['reference_baseline']['cost_residual_target_min'],0)
+            self.assertGreater(stats['learning_diagnostics']['reference_baseline']['cost_residual_target_max'],0)
+            self.assertLess(stats['replay_logprob_error'],2e-5)
+            self.assertGreater(stats['policy_head_gradient_norm'],0)
+            self.assertTrue(any(not torch.equal(p,q) for p,q in zip(m.actor_parameters(),before)))
+
+    def test_exact_joint_expected_gradient_is_invariant_to_reference_baseline(self):
+        for mode in REFERENCE_BASELINES:
+            m,_,records=batch_fixture(mode=mode);r=records[0]
+            factors=torch.tensor([(i,j) for i in range(5) for j in range(5)],dtype=torch.long)
+            x=torch.tensor(r['x'][:1]).repeat(25,1,1,1);g=torch.tensor(r['g'][:1]).repeat(25,1)
+            roi=x[:,0].reshape(25,12)>0;actions=torch.where(roi,factors[:,0,None],factors[:,1,None])
+            out=m.evaluate(x,g,actions,factor_actions=factors,critic_context=torch.tensor(r['critic_context'][:1]).repeat(25,1),critic_prior=torch.tensor(r['critic_prior'][:1]).repeat(25,1))
+            self.assertLess(float((out['value']-out['value'][0]).abs().max().detach()),1e-6)
+            p=out['log_prob'].detach().exp();utility=torch.sin(torch.arange(25,dtype=torch.float32))
+            def grad(adv):
+                values=torch.autograd.grad((p*adv.detach()*out['log_prob']).sum(),m.actor_parameters(),retain_graph=True,allow_unused=True)
+                return torch.cat([(torch.zeros_like(q) if v is None else v).flatten() for q,v in zip(m.actor_parameters(),values)])
+            torch.testing.assert_close(grad(utility),grad(utility-out['value']),atol=2e-6,rtol=2e-5)
+
+    def test_critic_and_auxiliary_gradient_are_disjoint_from_actor(self):
+        m,_,rr=batch_fixture(mode='reference');out=self._out(m,rr[0])
+        loss=out['value_task'].square().mean()+out['value_cost_residual'].square().mean()+out['aux_logits'].square().mean()
+        grads=torch.autograd.grad(loss,m.actor_parameters(),allow_unused=True)
+        self.assertTrue(all(g is None or not g.any() for g in grads))
+
+    def test_wrong_prior_schema_negative_or_time_varying_reference_rejected(self):
+        m,b,rr=batch_fixture(mode='reference');r=rr[0]
+        with self.assertRaises(ValueError):self._out(m,r,r['critic_prior'][:,:3])
+        bad=r['critic_prior'].copy();bad[:,3]=-.01
+        with self.assertRaises(ValueError):self._out(m,r,bad)
+        b['critic_prior'][1,3]+=.01
+        with self.assertRaisesRegex(ValueError,'fixed nonnegative'):PPO(m,config(mode='reference')).update(b)
+
+    def test_reference_is_fixed_anchor_information_not_future_rl_outcome(self):
+        from vvcrl.state import CausalTaskContext
+        context=CausalTaskContext(256,paired_ap=True)
+        prior=context.prior(0,0,160000,163200,reference_cost=.096)
+        np.testing.assert_array_equal(prior,np.array([0,0,1.02,.096],np.float32))
+        with self.assertRaises(ValueError):context.prior(1,0,160000,163200,reference_cost=.096)
+
+    def test_checkpoint_roundtrip_and_baseline_mode_mismatch_rejected(self):
+        for interval in (1,8):
+            for mode in REFERENCE_BASELINES:
+                m,b,_=batch_fixture(interval=interval,mode=mode);c=config(interval=interval,mode=mode);ppo=PPO(m,c);ppo.update(b)
+                bind={'ppo':asdict(c),'state_version':D5_STATE}
+                with tempfile.TemporaryDirectory() as d:
+                    p=Path(d)/'latest.pt';save_checkpoint(p,m,ppo,RatePrices(),1,4,bind,None,19)
+                    restored=ActorCritic(D5_STATE,interval,mode);load_checkpoint(p,restored,PPO(restored,c),bind)
+                    self.assertEqual(model_hash(m),model_hash(restored))
+                    other=ActorCritic(D5_STATE,interval,'causal')
+                    with self.assertRaises(ValueError):load_checkpoint(p,other,PPO(other,config(interval=interval)),bind)
+
+    def test_cost_centering_does_not_change_objective_or_offset_identity(self):
+        # Exact task/cost decomposition, including QPA above cap and RL recovery.
+        for reference_cost,actual_cost in ((9.6,9.2),(.8,0.),(0.,.4),(0.,0.)):
+            for task,price,offset in ((.1,1.,0.),(-.3,2.,3.)):
+                signed=actual_cost-reference_cost
+                old=task-price*actual_cost+offset
+                centered=task-price*(reference_cost+signed)+offset
+                self.assertAlmostEqual(old,centered,places=12)
+
+    def test_gate_binds_reference_schema_and_requires_reference_contract(self):
+        from vvcrl.gates import binding,required_checks,write_gate,require_gate
+        root=Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);binary=p/'binary';binary.write_bytes(b'CPU_FIXTURE')
+            tools={k:binary for k in ('encoder','vanilla','decoder')}
+            ref=binding(root,tools,Profile(),2,RewardConfig(GT_REWARD),config(mode='reference'),'mixed',D5_STATE)
+            self.assertEqual(ref['baseline_estimator']['prior_channels'],4)
+            self.assertIn('reference_baseline_contract',required_checks(ref))
+            evidence=p/'proof.json';evidence.write_text('{}')
+            checks={k:True for k in required_checks(ref)}
+            write_gate(p,ref,checks,[evidence]);self.assertEqual(require_gate(p,ref)['status'],'PASS_READY_FOR_MINI')
+            old=binding(root,tools,Profile(),2,RewardConfig(GT_REWARD),config(mode='causal'),'mixed',D5_STATE)
+            with self.assertRaises(RuntimeError):require_gate(p,old)
+            checks['reference_baseline_contract']=False
+            write_gate(p,ref,checks,[evidence])
+            with self.assertRaises(RuntimeError):require_gate(p,ref)
+
+    def test_distribution_verifier_checks_interval_and_baseline_not_stale_config(self):
+        import re
+        from scripts.verify_notebook import verify_d_series
+        actual=Path(__file__).resolve().parents[1]/'notebooks'
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);(root/'notebooks').mkdir()
+            paths=list(actual.glob('VVC_RL_D_Series*.ipynb'));self.assertEqual(len(paths),4)
+            for path in paths:
+                nb=json.loads(path.read_text(encoding='utf8'))
+                for c in nb['cells']:
+                    c['source']=re.sub(r"EXPECTED_SOURCE_SHA256 = '[0-9a-f]{64}'","EXPECTED_SOURCE_SHA256 = '"+'0'*64+"'",''.join(c['source']))
+                (root/'notebooks'/path.name).write_text(json.dumps(nb),encoding='utf8')
+            with patch('scripts.verify_notebook.fingerprint',return_value='0'*64):
+                self.assertEqual(verify_d_series(root),'0'*64)
+                p=root/'notebooks'/paths[0].name;nb=json.loads(p.read_text(encoding='utf8'))
+                for c in nb['cells']:c['source']=c['source'].replace("'--baseline-mode',BASELINE_MODE",'')
+                p.write_text(json.dumps(nb),encoding='utf8')
+                with self.assertRaisesRegex(ValueError,'CLI binding'):verify_d_series(root)
 
 if __name__=='__main__':unittest.main()
