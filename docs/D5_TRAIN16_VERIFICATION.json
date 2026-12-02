@@ -1,0 +1,36 @@
+{
+  "schema": "d5-train16-distribution/1",
+  "functional_commit": "20949fdc8b998f74d528828b113357910a3ebeab",
+  "functional_fingerprint": "b0752a3058d2a41bea63b42ec3ca1e59ca3e7aa87914c4b7e5e20fcca61675a9",
+  "source_zip_sha256": "100fbe078fc93886dba3ab325d07f47348ef1b4f51ce4effcb09484f92c1944a",
+  "reference_zip_sha256": "98b347cafb6d1b23778107570c89d251e9c75d9567804d20bdbc2cb9f15a10ff",
+  "notebook": "notebooks/VVC_RL_D5_Train16_BestVal_Kaggle.ipynb",
+  "targeted_tests": {"passed": 36, "seconds": 23.068},
+  "notebook_nbformat_valid": true,
+  "notebook_source_pin_verified": true,
+  "extracted_source_bootstrap_executed_locally": true,
+  "training_updates": 4,
+  "train_videos": 16,
+  "validation_videos": 4,
+  "checkpoints_compared": [1, 2, 3, 4],
+  "encode_ceiling": 137,
+  "cache_distinct_sealed_episodes": 56,
+  "cache_episode_files_verified": 43476,
+  "missing_references": {"fixed_validation": 9},
+  "training_performed": false,
+  "formal_validation_performed": false,
+  "test_used": false,
+  "native_encoder_or_d4_weights_changed": false,
+  "previous_kaggle_preflight": {
+    "functional_commit": "cd9881d32c60170eb66f8b70022b056fa623f9c4",
+    "diagnostic_encodes": 3,
+    "pictures_per_encode": 256,
+    "native_mechanics_passed": true,
+    "is_training_or_gain_evidence": false
+  },
+  "pending": [
+    "Upload the new Train16 source/cache packages and execute the new notebook on Kaggle",
+    "Run the actual four-update training and four-checkpoint deterministic Validation",
+    "Measure actual bitrate-mAP improvements; no gain is claimed by distribution tests"
+  ]
+}
