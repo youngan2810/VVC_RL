@@ -1,5 +1,20 @@
 # D5 Train16 and best checkpoint selection
 
+Launcher IO correction: prefer
+`notebooks/VVC_RL_D5_Train16_BestVal_IOFix_Kaggle.ipynb`. It uses the exact same
+pinned Train16 source, four existing input packages and schedule. Extracted
+Kaggle inputs are used read-only instead of copying 43,534 reference files
+(about 895 MB uncompressed) to Working. Every selected episode seal and native/
+checkpoint identity is still verified by D5 inventory. Current-runtime AP and
+training artifacts are written under OUTPUT, never into input references.
+Inventory emits a 30-second waiting heartbeat; this is elapsed-stage status,
+not proof of encode progress. ZIP inputs still use verified extraction and
+verify existing files when completing a partial extraction. Local checks pass
+for input immutability, binding rejection, partial ZIP completion, corruption/
+path-traversal rejection, identical pins/config and nbformat. This launcher has
+not yet been executed on Kaggle. No input ZIP re-upload is required. It does
+not change or stop an already running Kaggle session.
+
 User-approved extension of the two-update pilot: four updates, four distinct
 Train videos/update, all 16 Train videos used once. The seeded permutation,
 rate cycling and random tapes preserve the original first eight cases. All
