@@ -103,4 +103,11 @@ if __name__=='__main__':
     parser.add_argument('--expected-source-sha256')
     args=parser.parse_args()
     verify_runtime(expected_source_sha256=args.expected_source_sha256)
-    if args.scope=='distribution':verify();verify_d_series()
+    if args.scope=='distribution':
+        if (ROOT/'notebooks/VVC_RL_D5_Temporal_Option_Mini_Kaggle.ipynb').exists():
+            # D4 launchers remain historical artifacts; validate the D5
+            # distribution against its own immutable functional source.
+            from scripts.verify_d5 import verify as verify_d5
+            verify_d5()
+        else:
+            verify();verify_d_series()

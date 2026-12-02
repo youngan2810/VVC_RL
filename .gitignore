@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 _build/
 _deps/
+dist/
 *.pt
 *.yuv
 *.266

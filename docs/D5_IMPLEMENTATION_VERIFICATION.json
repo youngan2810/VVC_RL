@@ -1,0 +1,67 @@
+{
+  "schema": "d5-implementation-verification/1",
+  "method": "approved Temporal-Option RL D5, H8, 33 parameters, mixed on-policy/paired policy gradient",
+  "implementation_status": "implemented; pending final publication pin verification",
+  "training_performed": false,
+  "formal_validation_performed": false,
+  "test30_used": false,
+  "tests": {
+    "full_cpu_suite": {
+      "command": "python -m unittest discover -s tests -v",
+      "passed": 166,
+      "seconds": 365.385,
+      "note": "Full existing suite plus the then-current D5 tests; later additions were verified in the final targeted D5 run."
+    },
+    "final_d5_targeted": {
+      "command": "python -m unittest discover -s tests -p test_d5.py -v",
+      "passed": 34,
+      "seconds": 21.746
+    },
+    "d4_targeted_regression": {
+      "passed": 29
+    }
+  },
+  "native_smoke": {
+    "schema": "d5-native-mechanics/1",
+    "cases": 3,
+    "pictures": 96,
+    "encoder_sha256": "04ea168c2c1b7ff6bfd32113b85945cdd234ec8502e8214af29758520b183205",
+    "decoder_sha256": "587cd7bdddc8c8837f69c9f267134c20661c7a563c6f7be0a62d1389c93e53de",
+    "frozen_d4_sha256": "9be3a90bb07f3975d95d77ebbe82f7d7780c0d5a015464c943a368348722a0c3",
+    "all_o0_bit_exact": true,
+    "independent_decode_all": true,
+    "native_action_audit_all": true,
+    "training_performed": false,
+    "validation_performed": false,
+    "scope": "Synthetic 32-picture native/controller mechanics. No BDD detector/GT/AP, Linux toolchain, or effectiveness claim."
+  },
+  "native_paired_smoke": {
+    "schema": "d5-native-paired-mechanics/1",
+    "cases": 2,
+    "pictures": 64,
+    "prefix_bit_and_state_exact": true,
+    "common_random_tape": true,
+    "suffix_live_state_diverged": true,
+    "independent_decode_all": true,
+    "training_performed": false,
+    "validation_performed": false,
+    "scope": "Synthetic native paired-prefix/controller test, not GT/AP effectiveness."
+  },
+  "native_total_cases": 5,
+  "native_total_pictures": 160,
+  "pending_checks": [
+    "Real BDD videos/labels and source-pixel reconstruction on Kaggle",
+    "Pinned YOLO detector and current-runtime reference AP on Kaggle",
+    "Original Linux binaries execution on Kaggle (member hashes verified locally)",
+    "D5 mini training and actual deterministic bitrate-mAP Validation, not authorized in this phase"
+  ],
+  "budgets": {
+    "mini_train_upper_bound": 24,
+    "candidate_validation_upper_bound": 20,
+    "first_evaluation_with_full_cache": 44,
+    "inventoried_missing_fixed_references": 9,
+    "first_evaluation_with_current_cache_upper_bound": 53,
+    "conditional_unconditional_additional_upper_bound": 20
+  },
+  "d4_core_or_native_modified": false
+}

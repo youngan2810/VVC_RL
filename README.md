@@ -1,3 +1,5 @@
+> D5 Temporal-Option RL implementation: [method, artifact inventory and Kaggle instructions](docs/D5_TEMPORAL_OPTION.md). D5 training and formal Validation have **not** run. The D4 workflow below remains a preserved reference.
+>
 > Current D4 experiment: supervised **Train GT AP50:95 task reward**, with full-clip credit (gamma=lambda=1), unchanged bitrate cap and native QPA integration. Train labels never enter Actor/state. Validation selects by real-GT BD-rate/BD-AP; Test never selects. This changes the training method from the historical teacher-only proxy; it is not a label-free paper reproduction.
 >
 > Use the newly pinned D-Series Stage 1, then fresh Stage 2 weights. Old proxy gates/checkpoints are incompatible. CPU tests establish accounting/learning mechanics, **not that PPO now beats QPA or fixed controls**. See [method, evidence and limits](docs/D_SERIES.md).

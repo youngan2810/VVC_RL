@@ -1,0 +1,507 @@
+{
+  "schema": "d5-local-artifact-inventory/1",
+  "original_archive": "_output_ (5).zip",
+  "original_manifest_sha256": "445b230b794d7f6c4c0e75872d1b2e5fa6f9e81a2001b20bec24776994b17cb8",
+  "frozen_d4_file_sha256": "9be3a90bb07f3975d95d77ebbe82f7d7780c0d5a015464c943a368348722a0c3",
+  "frozen_d4_model_sha256": "f9ef6b4c0af1782e1a8474451387111af46d4da1b01226111179cd070fa8fb54",
+  "prices": {
+    "50": 0.9989934999999999,
+    "80": 0.99121547265625,
+    "120": 0.9930769453124999,
+    "160": 0.9971447265624999,
+    "200": 0.9972028000000002
+  },
+  "binary_sha256": {
+    "encoder": "8257846b0e6c8128f9a52aaa6e7bcd07debb32fcfb678983c91e3c26fa72efc3",
+    "vanilla": "386bec5170683fd46defa56c29c2e5bbf826b76e097bbd51a00b544fca69ab46",
+    "decoder": "6568236fbbbd92f6e0030c22408808e7c798ea881074de6bd97ef4128b8f8801"
+  },
+  "requested": 68,
+  "verified": [
+    {
+      "method": "qpa",
+      "split": "train",
+      "video": "00a2e3ca-5c856cde",
+      "rate": 80,
+      "folder": "anchors/fa52345f55566777656a85fb19cab95aa66be7cae593c2357a51b8a40a8417b0/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "train",
+      "video": "00a395fe-d60c0b47",
+      "rate": 200,
+      "folder": "anchors/51eff693ac6516bb98129132732af7d7fa4385923ece89d2108651eede5a7bdd/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "train",
+      "video": "00c29c52-f9524f1e",
+      "rate": 160,
+      "folder": "anchors/38a1f16bbb98f4175a48d9d02b8edd6573bba32e42254c8e11ef06e221ee0d19/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "train",
+      "video": "00cf8e3d-3d27efb0",
+      "rate": 200,
+      "folder": "anchors/1a5ddd36a34a9b5eaac62ee42298808b5e46c4ec8be8cf7cbfc81521db1a3d0e/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "train",
+      "video": "00d18b13-52d3e4c4",
+      "rate": 50,
+      "folder": "anchors/159e40f64aa6430694162276b8de8cc9b965420d900c20cb55da0f6cf4a52b61/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "train",
+      "video": "00d4b6b7-7d0a60bf",
+      "rate": 160,
+      "folder": "anchors/19edc97f7a62d86170a79305fe959b30ceec66abf0d6f4b5a293997f3c24121b/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "train",
+      "video": "00e5e793-f94de032",
+      "rate": 120,
+      "folder": "anchors/522edb601d4da21932ca20d342e77e543f9bcd0b24ae455b9f2311a993a99f9b/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "train",
+      "video": "00e8c106-e197c4b1",
+      "rate": 120,
+      "folder": "anchors/824bd5a5205d8791095b28a14ba2a98581f76e282a8afbe6064ea8352275c792/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 50,
+      "folder": "anchors/6c9abd9b587caefc3b2f97405b7fd2fb96a4e9e9bdd0294ed783f608c72e2d90/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 80,
+      "folder": "anchors/7fe0fb7bf7ce815752811a36a5f92403bd34bc44901628c7ea172035d1a6212c/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 120,
+      "folder": "anchors/6060dd3b8e2cb1993c2b1f34f0a61c3e9f91b87d1d97a456f7a299f06e7ea72d/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 160,
+      "folder": "anchors/981fedb12ecf952af148beb62a5e2aa47bd2e80f34214c3a62041a3f243ec69e/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 200,
+      "folder": "anchors/930c2c0c1883a55ab1a0a8f225dc76e3c14441c6973e1b851f4f783a7c5c47b8/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 50,
+      "folder": "anchors/895a31f1859c367ccf0e8a7dbbebd663b2d5f3a29f7460e3a46b6025768bac03/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 80,
+      "folder": "anchors/27a680e962990f5a1bb6beab4505a3a3c9ff4295b6a8eb70d9e130bc1e5589d3/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 120,
+      "folder": "anchors/7405d660859cabf30ff9016ace2bce262bfae0bc9b7e544dd18ec0a8569035cb/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 160,
+      "folder": "anchors/2b266703fdaa294dc118b592f487fa1a041c317e14053c3fd143ba571750b37f/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 200,
+      "folder": "anchors/356b81ef758a021f1a18bd5e2e6390b299128edb836eb9060259164dde52650b/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 50,
+      "folder": "anchors/65cdae87f8c890966eeab1eb654e24379b7030ee4eea014d09a688c756d168c5/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 80,
+      "folder": "anchors/6f08d9559d3300073487ec2dcef7ccc904fd075c945bb6199a8ce7746456da1a/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 120,
+      "folder": "anchors/8abe0dc191ed4e26d0799bde5403749e3a0de1ccdd99c5853a7806a13255dbf5/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 160,
+      "folder": "anchors/9b56b160c28096d33bc1b3e23c7d36254f59205cc7ca2126d4a8d61c21525ddd/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 200,
+      "folder": "anchors/eea9a5fa30d3259b0c35cb1db1ac135ae7d15e79581f2622bfd2b5e15ee2dcd5/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 50,
+      "folder": "anchors/e9a11dc198835c423194da8e2d0e8fcac2a23ca2571dce9933945347cd6fa9bc/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 80,
+      "folder": "anchors/10fb9196fc2633f51d433dcce7e30124c493d7a1cb6ed345262f89171efb26bd/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 120,
+      "folder": "anchors/4fff24dcb313d8bc777f2738e104e13b31ef3c70d05d15b98991851b0c9b30bf/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 160,
+      "folder": "anchors/651c2237d842a4574ff7b81dd2f8945d81c28637dcbfee30ad10f386298a0273/attempt000"
+    },
+    {
+      "method": "qpa",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 200,
+      "folder": "anchors/7d323c45a56b75eb875d112d38570cc577ad01231296922bf4534e1bb01ac485/attempt000"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 50,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch000_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 80,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch000_1"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 120,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch002_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 160,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch002_1"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 200,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch004_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 50,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch004_1"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 80,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch006_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 120,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch006_1"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 160,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch008_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 200,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch008_1"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 50,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch010_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 80,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch010_1"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 120,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch012_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 160,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch012_1"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00ce95b0-84be34a3",
+      "rate": 200,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch014_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 50,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch014_1"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 80,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch016_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 120,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch016_1"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 160,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch018_0"
+    },
+    {
+      "method": "d4",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 200,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch018_1"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00a820ef-d655700e",
+      "rate": 50,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch000_0"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 50,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch004_1"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 80,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch006_0"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 120,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch006_1"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 160,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch008_0"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00b04b12-a7d7eb85",
+      "rate": 200,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch008_1"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 50,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch014_1"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 80,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch016_0"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 120,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch016_1"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 160,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch018_0"
+    },
+    {
+      "method": "fixed",
+      "split": "val",
+      "video": "00e02d60-54df99d1",
+      "rate": 200,
+      "folder": "episodes/2dad6f996f50_val_update000030_batch018_1"
+    }
+  ],
+  "missing": [
+    [
+      "fixed",
+      "val",
+      "00a820ef-d655700e",
+      80
+    ],
+    [
+      "fixed",
+      "val",
+      "00a820ef-d655700e",
+      120
+    ],
+    [
+      "fixed",
+      "val",
+      "00a820ef-d655700e",
+      160
+    ],
+    [
+      "fixed",
+      "val",
+      "00a820ef-d655700e",
+      200
+    ],
+    [
+      "fixed",
+      "val",
+      "00ce95b0-84be34a3",
+      50
+    ],
+    [
+      "fixed",
+      "val",
+      "00ce95b0-84be34a3",
+      80
+    ],
+    [
+      "fixed",
+      "val",
+      "00ce95b0-84be34a3",
+      120
+    ],
+    [
+      "fixed",
+      "val",
+      "00ce95b0-84be34a3",
+      160
+    ],
+    [
+      "fixed",
+      "val",
+      "00ce95b0-84be34a3",
+      200
+    ]
+  ],
+  "fixed_equivalence": "Exact 256 executed maps vs ROI0/BG+1, same frozen-native history",
+  "source_pixels_rechecked_against_dataset": false,
+  "test_used": false,
+  "training_performed": false,
+  "verified_episode_files": 37268,
+  "distinct_sealed_episodes": 48,
+  "cache_zip_sha256": "e575f808644bcfc150bdd3949793bc524985d8021696e4732878001bbe983b6f",
+  "checkpoint_zip_sha256": "84e1e63d54003c9145ab73e34b140868b8670e13f9f8c559024190a45ff6911a",
+  "toolchain_zip_sha256": "915be5ed02234d63a1639c31288c403508a00742644cd50742b90872d32f95d0",
+  "budget_upper_bound_to_first_evaluation": 53,
+  "rejected_other_artifacts": "Other inspected historical D5 control packages use different encoder/decoder hashes and were not reused.",
+  "linux_toolchain_member_hashes_verified": {
+    "encoder": "8257846b0e6c8128f9a52aaa6e7bcd07debb32fcfb678983c91e3c26fa72efc3",
+    "decoder": "6568236fbbbd92f6e0030c22408808e7c798ea881074de6bd97ef4128b8f8801",
+    "vanilla": "386bec5170683fd46defa56c29c2e5bbf826b76e097bbd51a00b544fca69ab46"
+  }
+}
