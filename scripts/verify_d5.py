@@ -37,7 +37,9 @@ def fingerprint_at_ref(root,ref):
 
 
 def verify(root=ROOT):
-    root=Path(root);path=root/'notebooks/VVC_RL_D5_Temporal_Option_Mini_Kaggle.ipynb'
+    root=Path(root);path=root/'notebooks/VVC_RL_D5_Train16_BestVal_Kaggle.ipynb'
+    full=path.exists()
+    if not full:path=root/'notebooks/VVC_RL_D5_Temporal_Option_Mini_Kaggle.ipynb'
     notebook=json.loads(path.read_text(encoding='utf-8'));values={}
     for i,cell in enumerate(notebook['cells']):
         if cell['cell_type']!='code':continue
@@ -51,7 +53,9 @@ def verify(root=ROOT):
                         try:values[target.id]=ast.literal_eval(node.value)
                         except (ValueError,TypeError):pass
     for name in ('RUN_TRAINING','RUN_VALIDATION','RUN_UNCONDITIONAL'):
-        if values.get(name) is not False:raise ValueError('D5 launcher must default to inventory only')
+        if values.get(name) is not (full and name!='RUN_UNCONDITIONAL'):
+            raise ValueError('D5 launcher switches differ from the authorized schedule')
+    if full and values.get('MAX_NEW_ENCODES')!=137:raise ValueError('Train16 budget differs')
     commit=values.get('SOURCE_COMMIT','')
     if len(commit)!=40 or any(c not in '0123456789abcdef' for c in commit):raise ValueError('D5 requires immutable functional commit')
     expected=values.get('EXPECTED_SOURCE_FINGERPRINT')

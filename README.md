@@ -87,3 +87,6 @@ See [docs/VERIFICATION.json](docs/VERIFICATION.json) for actual local checks. Lo
 ## D-series research variants
 
 See [D-series design and controlled training protocol](docs/D_SERIES.md). Existing historical notebooks remain pinned; select D-series explicitly via CLI and run a new full preflight.
+
+The [D5 Train16 launcher](docs/D5_TRAIN16.md) trains all 16 videos in four updates,
+then evaluates all four checkpoints on Validation and exports the best eligible checkpoint.

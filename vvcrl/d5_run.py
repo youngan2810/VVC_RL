@@ -71,8 +71,8 @@ def read_config(path):
         raise ValueError('D5 config fields differ: '+repr(sorted(set(cfg)^required)))
     if cfg['d4_checkpoint_sha256'] != BEST30_FILE_SHA256:
         raise ValueError('Expected the verified original D4 best30 file')
-    if type(cfg['max_new_encodes']) is not int or not 0 <= cfg['max_new_encodes'] <= 112:
-        raise ValueError('Explicit first-evaluation native encode ceiling required (0..112)')
+    if type(cfg['max_new_encodes']) is not int or not 0 <= cfg['max_new_encodes'] <= 205:
+        raise ValueError('Explicit Train16/best-Validation encode ceiling required (0..205)')
     if not isinstance(cfg['reference_roots'], list):
         raise ValueError('reference_roots must be a list of unpacked manifest roots')
     return cfg
@@ -87,8 +87,10 @@ def locked_plan():
             'train_pool': train, 'schedule': schedule,
             'validation': [{'video': v, 'rate': r} for v in val for r in RATES],
             'unconditional_selection': method_contract()['unconditional_selection'],
-            'test_used': False, 'maximum_train_encodes': 24,
-            'maximum_candidate_validation_encodes': 20,
+            'test_used': False, 'maximum_train_encodes': 48,
+            'maximum_candidate_validation_encodes': 80,
+            'checkpoint_selection': 'all-caps-pass; min-QPA-BD-rate-AP50:95; max-BD-mAP; earlier-update',
+            'validation_timing': 'after-all-four-training-updates; frozen-checkpoints-1-2-3-4',
             'maximum_unconditional_encodes': 20}
 
 
@@ -261,6 +263,29 @@ def report_rd(method_rows, expected_pairs):
             'test_used': False, 'interpretation': 'Mini Validation screening; not independent generalization or final research acceptance.'}
 
 
+def select_checkpoint(reports):
+    """Preregistered cap-feasible Validation ranking; no Train/Test metric selection."""
+    if len(reports) != 4 or {r['update'] for r in reports} != {1, 2, 3, 4}:
+        raise ValueError('Checkpoint selection requires all four Validation reports')
+    ranked = []
+    for r in reports:
+        bd = r['comparisons']['qpa']['ap50_95']
+        rate, ap = bd['bd_rate_percent'], bd['bd_ap_pp']
+        eligible = (r['methods']['d5']['all_caps_pass'] and rate is not None and ap is not None
+                    and np.isfinite(rate) and np.isfinite(ap))
+        ranked.append({'update': r['update'], 'eligible': bool(eligible),
+                       'bd_rate_percent': rate, 'bd_ap_pp': ap,
+                       'checkpoint': r['checkpoint'], 'policy_sha256': r['policy_sha256']})
+    valid = [r for r in ranked if r['eligible']]
+    best = min(valid, key=lambda r: (r['bd_rate_percent'], -r['bd_ap_pp'], r['update'])) if valid else None
+    return {'schema': 'd5-best-validation/1', 'rule': locked_plan()['checkpoint_selection'],
+            'selected_update': best['update'] if best else None,
+            'selected_checkpoint': best['checkpoint'] if best else None,
+            'selected_policy_sha256': best['policy_sha256'] if best else None,
+            'candidates': ranked, 'test_used': False,
+            'improvement_over_qpa': bool(best and best['bd_rate_percent'] < 0 and best['bd_ap_pp'] > 0)}
+
+
 class Run:
     def __init__(self, cfg, *, resume=False):
         D5Config().validate()
@@ -337,10 +362,10 @@ class Run:
         ceiling = self.cfg['max_new_encodes'] + (20 if category == 'unconditional' else 0)
         if len(ledger) >= ceiling:
             raise RuntimeError('Native encode ceiling exhausted, including references/failed attempts')
-        if category == 'train' and sum(e['category'] == 'train' for e in ledger) >= 24:
-            raise RuntimeError('D5 mini training ceiling is 24 native attempts')
-        if category in ('d5', 'unconditional') and sum(e['category'] == category for e in ledger) >= 20:
-            raise RuntimeError('D5 evaluation ceiling is 20 per candidate/control')
+        if category == 'train' and sum(e['category'] == 'train' for e in ledger) >= 48:
+            raise RuntimeError('D5 Train16 ceiling is 48 native attempts')
+        if category in ('d5', 'unconditional') and sum(e['category'] == category for e in ledger) >= (80 if category == 'd5' else 20):
+            raise RuntimeError('D5 evaluation ceiling exhausted')
         ledger.append({'key': key, 'category': category, 'status': 'started'})
         atomic_json(ledger_path, ledger)
 
@@ -432,7 +457,7 @@ class Run:
         anchor = self.reference('qpa', video, rate, split, context)
         option = 0 if method == 'd4' else 1
         return self.episode(key, 'reference', video, rate, split, context, anchor,
-                            Controller(self.policy, self.d4, deterministic=True, constant=option))
+                            Controller(OptionPolicy(), self.d4, deterministic=True, constant=option))
 
     def episode(self, key, category, video, rate, split, context, anchor, controller):
         source, boxes, gt, _ = context
@@ -459,7 +484,7 @@ class Run:
     def train(self):
         if self.progress['trained']:
             return
-        for iteration in range(self.progress['updates'], 2):
+        for iteration in range(self.progress['updates'], D5Config().updates):
             bases, branch_records = [], []
             incumbent = policy_hash(self.policy)
             for i, item in enumerate(self.plan['schedule'][iteration*4:(iteration+1)*4]):
@@ -489,8 +514,13 @@ class Run:
             if policy_hash(self.policy) != incumbent: raise ValueError('Incumbent changed during collection')
             report = self.learner.update(bases, branch_records)
             atomic_json(self.output/f'UPDATE_{iteration+1}.json', {'report': report, 'branches': branch_records})
-            self.progress.update(updates=iteration+1, trained=iteration+1 == 2,
+            self.progress.update(updates=iteration+1, trained=iteration+1 == D5Config().updates,
                                  unconditional_option=report['last_train_unconditional_option'])
+            snapshot = save_checkpoint(self.output/'snapshots'/f'update_{iteration+1}',
+                                       self.learner, self.binding, self.progress, self.rng)
+            self.progress.setdefault('snapshots', {})[str(iteration+1)] = {
+                'file': snapshot.relative_to(self.output).as_posix(), 'sha256': digest(snapshot),
+                'policy_sha256': policy_hash(self.policy)}
             self.save()
             print('D5_UPDATE_COMPLETE', iteration+1, report, flush=True)
 
@@ -509,7 +539,65 @@ class Run:
         return bool((self.policy.probabilities(phi).argmax(-1) == 0).all())
 
     def evaluate(self, unconditional=False):
-        if not self.progress['trained']: raise ValueError('Complete both mini updates before Validation')
+        """Evaluate immutable checkpoints only after training; never alter training state."""
+        if not self.progress['trained']: raise ValueError('Complete all four Train16 updates before Validation')
+        snapshots = self.progress.get('snapshots', {})
+        if set(snapshots) != {'1', '2', '3', '4'}:
+            raise ValueError('Missing one or more immutable update checkpoints')
+        training_policy = self.policy
+        reports = []
+        try:
+            for update in range(1, 5):
+                snapshot = snapshots[str(update)]
+                path = (self.output/snapshot['file']).resolve()
+                if not path.is_relative_to(self.output.resolve()) or digest(path) != snapshot['sha256']:
+                    raise ValueError('Validation checkpoint file/hash mismatch')
+                checkpoint = torch.load(path, map_location='cpu', weights_only=True)
+                if checkpoint['binding'] != self.binding or checkpoint['contract'] != method_contract():
+                    raise ValueError('Validation checkpoint source/method binding differs')
+                candidate = OptionPolicy(); candidate.load_state_dict(checkpoint['policy'])
+                candidate.validate_contract()
+                if policy_hash(candidate) != snapshot['policy_sha256'] or checkpoint['progress']['updates'] != update:
+                    raise ValueError('Validation checkpoint update/policy mismatch')
+                self.policy = candidate
+                report_path = self.output/'validations'/f'update_{update}.json'
+                if report_path.exists():
+                    report = json.loads(report_path.read_text())
+                    if (report['checkpoint'] != snapshot or report['source'] != self.source
+                            or report['policy_sha256'] != policy_hash(candidate)):
+                        raise ValueError('Cached Validation checkpoint/source differs')
+                else:
+                    report = self._evaluate_policy()
+                    report.update(update=update, checkpoint=snapshot, source=self.source)
+                    atomic_json(report_path, report)
+                    self.save()
+                reports.append(report)
+                print('D5_CHECKPOINT_VALIDATED', update, report['comparisons']['qpa']['ap50_95'], flush=True)
+            selection = select_checkpoint(reports)
+            atomic_json(self.output/'CHECKPOINT_SELECTION.json', selection)
+            if selection['selected_update'] is None:
+                print('D5_NO_CAP_FEASIBLE_CHECKPOINT', flush=True)
+                return selection
+            best = next(r for r in reports if r['update'] == selection['selected_update'])
+            # Explicit best pointer; training LATEST remains the final training state.
+            best_file = self.output/'checkpoints/best_validation.pt'
+            temporary = best_file.with_suffix('.tmp')
+            temporary.write_bytes((self.output/best['checkpoint']['file']).read_bytes())
+            temporary.replace(best_file)
+            if digest(best_file) != best['checkpoint']['sha256']:
+                raise ValueError('Selected checkpoint export hash differs')
+            atomic_json(self.output/'BEST_VALIDATION.json', selection)
+            atomic_json(self.output/'VALIDATION.json', best)
+            if unconditional:
+                self.policy.load_state_dict(torch.load(self.output/best['checkpoint']['file'],
+                                                      map_location='cpu', weights_only=True)['policy'])
+                return self._evaluate_policy(unconditional=True)
+            return selection
+        finally:
+            self.policy = training_policy
+            self.save()
+
+    def _evaluate_policy(self, unconditional=False):
         if unconditional:
             path = self.output/'VALIDATION.json'
             if not path.exists() or not json.loads(path.read_text())['eligible_for_unconditional']:
@@ -529,7 +617,7 @@ class Run:
                              'all_32_argmax_options_o0': True, 'native_encode_performed': False})
                 print('D5_O0_EQUIVALENT_REUSED', video, rate, flush=True)
             else:
-                candidate = self.episode(f'val_{video}_{rate}_d5', 'd5', video, rate, 'val', context, refs['qpa'],
+                candidate = self.episode(f'val_{policy_hash(self.policy)}_{video}_{rate}_d5', 'd5', video, rate, 'val', context, refs['qpa'],
                                          Controller(self.policy, self.d4, deterministic=True))
             rows['d5'].append({'video': video, 'result': candidate['result']})
             if unconditional:
@@ -541,7 +629,7 @@ class Run:
                 rows['unconditional'].append({'video': video, 'result': control['result']})
         report = report_rd(rows, [(i['video'], i['rate']) for i in self.plan['validation']])
         report.update(policy_sha256=policy_hash(self.policy), unconditional_option=self.progress['unconditional_option'])
-        atomic_json(self.output/('UNCONDITIONAL.json' if unconditional else 'VALIDATION.json'), report)
+        if unconditional: atomic_json(self.output/'UNCONDITIONAL.json', report)
         self.save()
         return report
 
@@ -607,8 +695,8 @@ def inventory(cfg):
               'plan': plan, 'cache_metadata_candidates': [list(x) for x in requested if x in available],
               'missing_reference_candidates': [list(x) for x in requested if x not in available],
               'cache_status': 'Episode files/seals, GT protocol and cached action equivalence verified; recreated source pixels checked on actual reuse',
-              'train_native_upper_bound': 24, 'candidate_native_upper_bound': 20,
+              'train_native_upper_bound': 48, 'candidate_native_upper_bound': 80,
               'missing_reference_upper_bound': sum(x not in available for x in requested),
-              'total_upper_bound_to_first_evaluation': 44 + sum(x not in available for x in requested),
+              'total_upper_bound_to_first_evaluation': 128 + sum(x not in available for x in requested),
               'max_new_encodes': cfg['max_new_encodes'], 'experiment_executed': False}
     print(json.dumps(report, indent=2)); return report

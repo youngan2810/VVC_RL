@@ -105,7 +105,7 @@ class FeaturesPolicyTests(unittest.TestCase):
         self.assertEqual(p, random_plan(20261202, 1))
         self.assertEqual(len(set(p['contexts'])), 2)
         self.assertNotEqual(p['proposal_uniforms'], p['tape'][:2])
-        plan = locked_plan(); self.assertEqual(len({x['video'] for x in plan['schedule']}), 8)
+        plan = locked_plan(); self.assertEqual(len({x['video'] for x in plan['schedule']}), 16)
         self.assertEqual(len({x['rate'] for x in plan['schedule']}), 5)
         self.assertEqual(len(plan['validation']), 20)
         self.assertFalse(plan['test_used'])
@@ -319,16 +319,18 @@ class PersistenceAccountingTests(unittest.TestCase):
 
     def test_encode_ledger_counts_failed_attempts_and_conditional_budget(self):
         with tempfile.TemporaryDirectory() as td:
-            run=Run.__new__(Run);run.output=Path(td);run.cfg={'max_new_encodes':44}
-            for i in range(24):run.begin_encode('train'+str(i),'train')
-            with self.assertRaises(RuntimeError):run.begin_encode('train24','train')
+            run=Run.__new__(Run);run.output=Path(td);run.cfg={'max_new_encodes':145}
+            for i in range(48):run.begin_encode('train'+str(i),'train')
+            with self.assertRaises(RuntimeError):run.begin_encode('train48','train')
             with self.assertRaises(RuntimeError):run.begin_encode('train0','train')
-            for i in range(20):run.begin_encode('val'+str(i),'d5')
+            for i in range(80):run.begin_encode('val'+str(i),'d5')
+            with self.assertRaises(RuntimeError):run.begin_encode('val80','d5')
+            for i in range(17):run.begin_encode('ref'+str(i),'reference')
             with self.assertRaises(RuntimeError):run.begin_encode('reference','reference')
             for i in range(20):run.begin_encode('constant'+str(i),'unconditional')
             with self.assertRaises(RuntimeError):run.begin_encode('constant20','unconditional')
             ledger=json.loads((run.output/'ENCODES.json').read_text())
-            self.assertEqual(len(ledger),64)
+            self.assertEqual(len(ledger),165)
             self.assertTrue(all(r['status']=='started' for r in ledger))
 
     def test_bundle_source_identity_and_notebook_dry_run(self):
@@ -355,12 +357,25 @@ class PersistenceAccountingTests(unittest.TestCase):
                             if isinstance(target,ast.Name):
                                 try:constants[target.id]=ast.literal_eval(node.value)
                                 except (ValueError,TypeError):pass
-            for key in ('RUN_TRAINING','RUN_VALIDATION','RUN_UNCONDITIONAL'):self.assertIs(constants[key],False)
+            for key in ('RUN_TRAINING','RUN_VALIDATION'):self.assertIs(constants[key],True)
+            self.assertIs(constants['RUN_UNCONDITIONAL'],False)
+            self.assertEqual(constants['MAX_NEW_ENCODES'],137)
             self.assertEqual(constants['EXPECTED_BUNDLE_SHA256'],digest(archive))
             dest=Path(td)/'runtime';extract(archive,dest,digest(archive))
             source_binding(dest,dest/'D5_SOURCE.json',archive,digest(archive))
+            # Execute actual launcher staging (stop before dependency/network setup).
+            bootstrap=data['cells'][2]['source'].split('# Preserve the Kaggle')[0]
+            bootstrap=bootstrap.replace('/kaggle/working',Path(td).as_posix()+'/kaggle')
+            (Path(td)/'kaggle').mkdir()
+            env={**constants,'SOURCE_BUNDLE':str(dest)}
+            exec(bootstrap,env)
+            self.assertFalse(env['SOURCE_ORIGINAL_SHA_VERIFIED'])
+            first=env['RUNTIME_BUNDLE_SHA256'];exec(bootstrap,{**constants,'SOURCE_BUNDLE':str(dest)})
+            self.assertEqual(digest(Path(td)/'kaggle/VVC_RL_D5_TRAIN16_SOURCE_REPACKED.zip'),first)
+            source_binding(env['runtime'],env['runtime']/'D5_SOURCE.json',env['archive'],first)
             (dest/'vvcrl/fixture.py').write_text('value=2\n')
             with self.assertRaises(ValueError):source_binding(dest,dest/'D5_SOURCE.json',archive,digest(archive))
+            with self.assertRaises(AssertionError):exec(bootstrap,{**constants,'SOURCE_BUNDLE':str(dest)})
 
     def test_git_fingerprint_exact_raw_bytes(self):
         from scripts.verify_d5 import fingerprint_at_ref
@@ -464,11 +479,12 @@ class PersistenceAccountingTests(unittest.TestCase):
             self.assertAlmostEqual(updated['result']['validation_ap']['metrics']['ap50_95'],1.)
             self.assertEqual(updated,again)
 
-    def test_two_updates_collect_fresh_incumbent_without_extra_native_schedule(self):
+    def test_four_updates_collect_fresh_incumbent_and_immutable_snapshots(self):
         run=Run.__new__(Run);run.policy=OptionPolicy();run.learner=Learner(run.policy)
         run.d4=ActorCritic(D4_STATE).eval().requires_grad_(False)
         run.plan=locked_plan();run.progress={'updates':0,'trained':False,'unconditional_option':None}
         run.context=lambda *a:None;run.reference=lambda *a:{};run.save=lambda *a,**k:None
+        run.binding={'fixture':True};run.rng=np.random.default_rng(3)
         collected=[]
         with tempfile.TemporaryDirectory() as td:
             run.output=Path(td)
@@ -489,9 +505,15 @@ class PersistenceAccountingTests(unittest.TestCase):
                 return {'folder':key,'frames':[],'result':result}
             run.episode=episode
             with patch('builtins.print'):run.train()
-        self.assertEqual(len(collected),8);self.assertTrue(run.progress['trained'])
+            self.assertEqual(set(run.progress['snapshots']),{'1','2','3','4'})
+            for update,entry in run.progress['snapshots'].items():
+                from vvcrl.config import digest
+                path=run.output/entry['file'];self.assertEqual(digest(path),entry['sha256'])
+                c=torch.load(path,weights_only=True)
+                self.assertEqual(c['progress']['updates'],int(update))
+        self.assertEqual(len(collected),16);self.assertTrue(run.progress['trained'])
         self.assertEqual(len({p for _,p in collected[:4]}),1)
-        self.assertEqual(len({p for _,p in collected[4:]}),1)
+        for start in range(0,16,4):self.assertEqual(len({p for _,p in collected[start:start+4]}),1)
         self.assertNotEqual(collected[0][1],collected[4][1])
 
     def test_run_initialization_resume_and_fixed_binding_without_encoder(self):
@@ -528,6 +550,62 @@ class PersistenceAccountingTests(unittest.TestCase):
                 self.assertFalse((td/'run/ENCODES.json').exists())
                 bad={**cfg,'max_new_encodes':53}
                 with self.assertRaises(ValueError):Run(bad,resume=True)
+
+
+class Train16SelectionTests(unittest.TestCase):
+    @staticmethod
+    def report(update, rate=-10., ap=1., cap=True):
+        return {'update':update,'checkpoint':{'file':str(update)},'policy_sha256':str(update),
+                'methods':{'d5':{'all_caps_pass':cap}},
+                'comparisons':{'qpa':{'ap50_95':{'bd_rate_percent':rate,'bd_ap_pp':ap}}}}
+
+    def test_selection_cap_domains_ties_and_no_eligible(self):
+        from vvcrl.d5_run import select_checkpoint
+        reports=[self.report(1),self.report(2,-12.),self.report(3,-50.,cap=False),self.report(4,None)]
+        self.assertEqual(select_checkpoint(reports)['selected_update'],2)
+        reports=[self.report(i) for i in range(1,5)]
+        self.assertEqual(select_checkpoint(reports)['selected_update'],1)
+        reports[2]['comparisons']['qpa']['ap50_95']['bd_ap_pp']=2.
+        self.assertEqual(select_checkpoint(reports)['selected_update'],3)
+        for r in reports:r['methods']['d5']['all_caps_pass']=False
+        self.assertIsNone(select_checkpoint(reports)['selected_update'])
+        with self.assertRaises(ValueError):select_checkpoint(reports[:-1])
+
+    def test_evaluation_all_checkpoints_resume_and_training_latest_is_preserved(self):
+        from vvcrl.config import digest
+        with tempfile.TemporaryDirectory() as td:
+            run=Run.__new__(Run);run.output=Path(td);run.source={'pin':'fixture'}
+            run.binding={'fixture':True};run.rng=np.random.default_rng(2)
+            run.policy=OptionPolicy();run.learner=Learner(run.policy)
+            run.progress={'updates':4,'trained':True,'snapshots':{},'unconditional_option':1}
+            for update in range(1,5):
+                with torch.no_grad():run.policy.bias[0]=update
+                progress={'updates':update,'trained':update==4}
+                path=save_checkpoint(run.output/'snapshots'/str(update),run.learner,run.binding,progress,run.rng)
+                run.progress['snapshots'][str(update)]={'file':path.relative_to(run.output).as_posix(),
+                    'sha256':digest(path),'policy_sha256':policy_hash(run.policy)}
+            final_hash=policy_hash(run.policy);calls=[]
+            def save():save_checkpoint(run.output/'checkpoints',run.learner,run.binding,run.progress,run.rng)
+            run.save=save
+            def evaluate(unconditional=False):
+                update=int(run.policy.bias[0].item());calls.append(update)
+                self.assertEqual(policy_hash(run.learner.policy),final_hash)
+                save()
+                restored=Learner(OptionPolicy())
+                load_checkpoint(run.output/'checkpoints',restored,run.binding,np.random.default_rng())
+                self.assertEqual(policy_hash(restored.policy),final_hash)
+                return {**self.report(update,[-8.,-12.,-9.,-7.][update-1]),
+                        'policy_sha256':policy_hash(run.policy)}
+            run._evaluate_policy=evaluate
+            with patch('builtins.print'):
+                selected=run.evaluate();again=run.evaluate()
+            self.assertEqual(selected['selected_update'],2);self.assertEqual(again,selected)
+            self.assertEqual(calls,[1,2,3,4])
+            self.assertEqual(policy_hash(run.policy),final_hash)
+            self.assertEqual(json.loads((run.output/'VALIDATION.json').read_text())['update'],2)
+            snapshot=run.output/run.progress['snapshots']['2']['file']
+            snapshot.write_bytes(b'corrupt')
+            with self.assertRaises(ValueError):run.evaluate()
 
 
 class EpisodeFixtureTests(unittest.TestCase):

@@ -34,7 +34,7 @@ FEATURES = ('log_rate', 'roi_ctu_area', 'roi_confidence', 'small_object_scale',
 class D5Config:
     horizon: int = 8
     decisions: int = 32
-    updates: int = 2
+    updates: int = 4
     batch_clips: int = 4
     interventions: int = 2
     learning_rate: float = .03
@@ -154,7 +154,7 @@ def make_schedule(train_ids, seed=D5Config().seed):
     if len(train_ids) != 16 or len(set(train_ids)) != 16:
         raise ValueError('D5 uses the locked 16-video Train pool')
     rng = np.random.default_rng(seed)
-    ids = [str(train_ids[i]) for i in rng.permutation(16)[:8]]
+    ids = [str(train_ids[i]) for i in rng.permutation(16)]
     offset = int(rng.integers(5))
     return [{'video': v, 'rate': RATES[(offset + i) % 5],
              'plan': random_plan(seed, i)} for i, v in enumerate(ids)]
