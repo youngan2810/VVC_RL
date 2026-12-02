@@ -1,7 +1,7 @@
 {
   "schema": "d5-implementation-verification/1",
   "method": "approved Temporal-Option RL D5, H8, 33 parameters, mixed on-policy/paired policy gradient",
-  "implementation_status": "implemented; pending final publication pin verification",
+  "implementation_status": "implemented_and_locally_verified; Kaggle real-data execution pending",
   "training_performed": false,
   "formal_validation_performed": false,
   "test30_used": false,
@@ -19,6 +19,10 @@
     },
     "d4_targeted_regression": {
       "passed": 29
+    },
+    "notebook_cell_id_followup": {
+      "passed": 1,
+      "seconds": 0.279
     }
   },
   "native_smoke": {
@@ -63,5 +67,14 @@
     "first_evaluation_with_current_cache_upper_bound": 53,
     "conditional_unconditional_additional_upper_bound": 20
   },
-  "d4_core_or_native_modified": false
+  "d4_core_or_native_modified": false,
+  "publication": {
+    "sha256": "1d167a279db9429114ef9e2df213c66936cd96dd4bf7eb794c22e3efa9899871",
+    "functional_commit": "cd9881d32c60170eb66f8b70022b056fa623f9c4",
+    "functional_fingerprint": "05e479588ac4ce62a450be0e5063a37a1029f4b9c041b6cadfab93ff8075fbf3",
+    "notebook": "notebooks/VVC_RL_D5_Temporal_Option_Mini_Kaggle.ipynb",
+    "notebook_source_pin_verified": true,
+    "nbformat_valid": true,
+    "default_experiment_flags": false
+  }
 }
