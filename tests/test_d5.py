@@ -345,6 +345,7 @@ class PersistenceAccountingTests(unittest.TestCase):
             for name in ('requirements.txt','AGENTS.md','PROBLEM.md','EVIDENCE.md'):(root/name).write_text('test fixture\n')
             archive=Path(td)/'source.zip';notebook=make(root,archive,'1'*40)
             data=json.loads(notebook.read_text());constants={}
+            self.assertEqual(len({c['id'] for c in data['cells']}),len(data['cells']))
             for cell in data['cells']:
                 if cell['cell_type']!='code':continue
                 tree=ast.parse(cell['source']);compile(tree,'D5 notebook cell','exec')

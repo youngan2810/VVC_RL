@@ -146,6 +146,8 @@ else:
               'A failed/interrupted native attempt is recorded and never silently retried.\n'},
              *[{'cell_type': 'code', 'metadata': {}, 'execution_count': None, 'outputs': [], 'source': s}
                for s in (config, bootstrap, run)]]
+    for index, cell in enumerate(cells):
+        cell['id'] = f'd5-{index:02d}'
     notebook = {'nbformat': 4, 'nbformat_minor': 5,
                 'metadata': {'kernelspec': {'display_name': 'Python 3', 'language': 'python', 'name': 'python3'}},
                 'cells': cells}
