@@ -1,5 +1,24 @@
 # EVIDENCE.md — Bằng chứng lịch sử VVC_RL
 
+## D5.1 implementation — 03/12/2026
+
+D5.1 được triển khai độc lập theo `docs/D51_FINAL_DESIGN.md`: QPA control-variate
+và residual LOO, conditional proposal bỏ baseline label với importance denominator
+đúng, stateless diagonal-Fisher với Armijo và actual forward KL. Source D5/D4 và
+native encoder/decoder gốc được giữ nguyên.
+
+Kiểm tra tập trung: 19 test D5.1 và 36 regression D5 đã pass. Offline replay tại
+cả bốn incumbent D5 cũ, giữ denominator q0 thực sự đã sampling, khớp thiết kế:
+KL 0,043558 / 0,013116 / 0,042345 / 0,045208; cả bốn nhận bước Armijo. Đây không
+phải training D5.1 nối tiếp và không chứng minh RD gain. Chín fixed01 donor đã
+được đối chiếu seal và toàn bộ 256 requested maps với source cues QPA tương ứng.
+
+Chưa chạy training/Validation D5.1, native encode mới hoặc Test30. Full native
+D5.1 trên Kaggle, replay Train donor với source pixels BDD tái tạo và interrupted
+Kaggle resume còn phải xác minh. Chi tiết trạng thái và artifact nằm trong
+`docs/D51_VERIFICATION.json`, `docs/D51_ARTIFACT_INVENTORY.json` và
+`docs/D51_IMPLEMENTATION.md`; không dùng unit test thay cho native evidence.
+
 ## 1. Trạng thái và nguồn
 
 Tổng hợp từ bản bàn giao của Codex cũ do người dùng cung cấp ngày 02/12/2026. Các số liệu dưới đây được phiên cũ báo cáo là đã kiểm tra; lần biên soạn tài liệu này chưa truy cập trực tiếp repository, artifact, cache hoặc log gốc để xác minh độc lập. Các tên file là định danh nguồn cần tìm, không đảm bảo chúng đã có trong repository hoặc môi trường mới. Không đưa đường dẫn máy cá nhân vào repo. Không coi các nhận định lịch sử là nguyên nhân đã được chứng minh.

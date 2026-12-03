@@ -1,0 +1,90 @@
+{
+  "schema": "d51-implementation-verification/1",
+  "date": "2026-12-03",
+  "implementation_status": "implemented; local targeted checks passed; native/Kaggle execution pending",
+  "tests": {
+    "command": "python -m unittest discover -s tests -p 'test_d5*.py' -q",
+    "passed": 55,
+    "d51": 19,
+    "d5_regression": 36
+  },
+  "offline_replay": {
+    "scope": "four independent historical D5 incumbents; original q0 denominators; no chained D51 training or RD inference",
+    "payload_sha256": "0c21c4490039cfbe9c39bc588217eaa61444bb86dea2b13ce9c5769e96c9b927",
+    "results": [
+      {
+        "update": 1,
+        "status": "accepted",
+        "fraction": 1.0,
+        "mean_kl": 0.04355806183397086,
+        "surrogate_gain": 1.657887756759754,
+        "ascent": 153.91148329365268,
+        "curvature": 543.38655954258,
+        "fallback": false
+      },
+      {
+        "update": 2,
+        "status": "accepted",
+        "fraction": 0.5,
+        "mean_kl": 0.013115677504261743,
+        "surrogate_gain": 0.17357272270532498,
+        "ascent": 7.637532154303976,
+        "curvature": 56.12477883115429,
+        "fallback": false
+      },
+      {
+        "update": 3,
+        "status": "accepted",
+        "fraction": 1.0,
+        "mean_kl": 0.04234508487366426,
+        "surrogate_gain": 0.5853794377947049,
+        "ascent": 37.44190841672079,
+        "curvature": 339.4279909057915,
+        "fallback": false
+      },
+      {
+        "update": 4,
+        "status": "accepted",
+        "fraction": 1.0,
+        "mean_kl": 0.04520843515128428,
+        "surrogate_gain": 0.12744311966918523,
+        "ascent": 1.9432142667397032,
+        "curvature": 18.182407809861246,
+        "fallback": false
+      }
+    ]
+  },
+  "donor_staging": {
+    "selected_files": 13975,
+    "episodes": 18,
+    "outer_and_payload_sha256_verified": true
+  },
+  "fixed_donor_controls_verified": 9,
+  "native_encodes_executed": 0,
+  "full_training_executed": false,
+  "validation_executed": false,
+  "test30_executed": false,
+  "pending": [
+    "D51 Linux native smoke and full BDD native/decoder/AP episode",
+    "full Train donor replay on recreated source pixels and matching detector/runtime",
+    "Kaggle interrupted resume and SAFE export under actual runtime",
+    "actual deterministic Val4 bitrate/AP50/AP50:95/BD-rate/BD-mAP and cap outcomes"
+  ],
+  "budget": {
+    "train_with_verified_donors_and_two_exact_aliases": 39,
+    "train_cold": 48,
+    "all_four_checkpoint_validation": 80,
+    "core_conditional_upper_bound": 119,
+    "core_conservative_upper_bound": 128,
+    "missing_reference_encodes": "add only inventory-confirmed missing roles",
+    "conditional_unconditional_controls": 40,
+    "optional_native_smoke": {
+      "short_encodes": 5,
+      "pictures": 160,
+      "default_enabled": false
+    },
+    "future_test_candidate": 150,
+    "future_test_references": 450,
+    "test_currently_authorized": false
+  }
+}

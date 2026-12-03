@@ -1,0 +1,98 @@
+{
+  "schema": "d51-artifact-inventory/1",
+  "artifacts": [
+    {
+      "role": "frozen_d4",
+      "upload_filename": "D5_FROZEN_D4_BEST30.zip",
+      "bytes": 629333,
+      "sha256": "84e1e63d54003c9145ab73e34b140868b8670e13f9f8c559024190a45ff6911a",
+      "status": "available-package-bytes-verified"
+    },
+    {
+      "role": "reference_cache",
+      "upload_filename": "D5_TRAIN16_REFERENCE_CACHE.zip",
+      "bytes": 157866560,
+      "sha256": "98b347cafb6d1b23778107570c89d251e9c75d9567804d20bdbc2cb9f15a10ff",
+      "status": "available-package-bytes-verified"
+    },
+    {
+      "role": "linux_toolchain",
+      "upload_filename": "D4_TOOLCHAIN.zip",
+      "bytes": 6264540,
+      "sha256": "915be5ed02234d63a1639c31288c403508a00742644cd50742b90872d32f95d0",
+      "status": "available-package-bytes-verified"
+    },
+    {
+      "role": "d5_donor",
+      "upload_filename": "d5_train16_SAFE.zip",
+      "bytes": 143398006,
+      "sha256": "cf06a7fa8df519d789b9f53471ff144ec1d65c685ed7e5b256647d82b05358a0",
+      "status": "available-package-bytes-verified"
+    }
+  ],
+  "original_reference_roles": 67,
+  "original_reference_status": "previously-verified-package; current-package-SHA-verified; runtime-reuse-checks-still-enforced",
+  "fixed_donor_roles_verified": 9,
+  "fixed_donor_proofs": [
+    {
+      "video": "00a820ef-d655700e",
+      "rate": 120,
+      "seal_sha256": "e1a61a48e2d4c96adc613769df5e420678d329bd8f3ec3d2aa1a920677de69eb",
+      "proof": "all256-native-control-maps-fixed01; immutable-D5-donor"
+    },
+    {
+      "video": "00a820ef-d655700e",
+      "rate": 160,
+      "seal_sha256": "bc37d1aa737b8aa792428f644a2a4248c0b9b4dfe7c30a05644fef666479b248",
+      "proof": "all256-native-control-maps-fixed01; immutable-D5-donor"
+    },
+    {
+      "video": "00a820ef-d655700e",
+      "rate": 200,
+      "seal_sha256": "98e56750165b12edfba6b02bcd5f04dff9785df5a63a343865e43bbc24e83979",
+      "proof": "all256-native-control-maps-fixed01; immutable-D5-donor"
+    },
+    {
+      "video": "00a820ef-d655700e",
+      "rate": 80,
+      "seal_sha256": "3f239ce2be5a8aab8f8c6c6dbea24f056e6d44aba7b01fb30755c1e59c3d2d38",
+      "proof": "all256-native-control-maps-fixed01; immutable-D5-donor"
+    },
+    {
+      "video": "00ce95b0-84be34a3",
+      "rate": 120,
+      "seal_sha256": "1f88bdcfa9b9c900ffd0470de3dbedefe85b699543584d111d43d9ed3f3c533e",
+      "proof": "all256-native-control-maps-fixed01; immutable-D5-donor"
+    },
+    {
+      "video": "00ce95b0-84be34a3",
+      "rate": 160,
+      "seal_sha256": "ee81ac78dd4ad0a5ad27451198dcb939f5b3f3d3431da6b05b17d817863fc26e",
+      "proof": "all256-native-control-maps-fixed01; immutable-D5-donor"
+    },
+    {
+      "video": "00ce95b0-84be34a3",
+      "rate": 200,
+      "seal_sha256": "75865660ea493becf7e25ce4bca74d2df647d85c8e672eea9c84023cdd9d05d0",
+      "proof": "all256-native-control-maps-fixed01; immutable-D5-donor"
+    },
+    {
+      "video": "00ce95b0-84be34a3",
+      "rate": 50,
+      "seal_sha256": "7be2b3d4cd3732a9eaa088563f5de92294e1662fc9b8ad22ac36d3ac158495eb",
+      "proof": "all256-native-control-maps-fixed01; immutable-D5-donor"
+    },
+    {
+      "video": "00ce95b0-84be34a3",
+      "rate": 80,
+      "seal_sha256": "9950dea6a6fd431b5211967cd959be784f8dafc1a8144c92f57360aca6e7e8bd",
+      "proof": "all256-native-control-maps-fixed01; immutable-D5-donor"
+    }
+  ],
+  "total_reference_roles_represented": 76,
+  "train_donor_status": "18 candidate episodes staged from original authenticated SAFE; full on-policy Train replay requires genuine BDD pixels and compatible runtime",
+  "source_bundle": "VVC_RL_D51_SOURCE.zip",
+  "source_bundle_status": "generated-and-pinned-separately",
+  "dataset_status": "authentic BDD input needed on Kaggle; not locally available for full donor replay",
+  "no_test_artifact_opened": true
+}
