@@ -1,0 +1,152 @@
+{
+  "archive_sha256": "e173a20f1e59bd7405bf8e60b74ac7f64e80b46cf94821791757f313083c3a9a",
+  "summary": {
+    "schema": "d51-preflight-summary/1",
+    "status": "PASS_PREFLIGHT",
+    "training_performed": false,
+    "validation_performed": false,
+    "test30_performed": false,
+    "new_native_cases_planned": 5,
+    "reference_integrity": "deferred until first actual use; not waived",
+    "scope": "metadata inventory + five synthetic native/decoder mechanics cases",
+    "not_verified": [
+      "full Train donor replay on real BDD pixels",
+      "full BDD/detector/GT/AP episode",
+      "actual training/Validation bitrate-mAP performance",
+      "Kaggle interrupted training resume"
+    ],
+    "inventory": {
+      "status": "PASS_METADATA",
+      "roles": 76,
+      "missing": [],
+      "core_budget": 128,
+      "budget_provisional": true
+    },
+    "source": {
+      "bundle_sha256": "026fe0718d5ad1824fdabfc8452dcd339bae61ba1510e2e8525e104f1778d756",
+      "manifest_sha256": "45f1c9d0be919ade8b980cfd3131b8eb1c641f4e91bad3aec9e38fb59929d388",
+      "functional_fingerprint": "367a8f4c768294ff23ef1f236eec0d88d3c80b57d50889cdc1885f58882f376e",
+      "functional_commit": "7b50b2a36a7cb97f39a74aef1141b8343a962be7",
+      "io_overlay": {
+        "schema": "d51-session-io/1",
+        "sha256": "d23a95d96d6eb61771c347dab25c6edc5adcea093f6c7a4a558c98886cf7dd0f"
+      }
+    },
+    "method": {
+      "schema": "temporal-option-d51/1",
+      "feature_schema": "d5-phi15/1",
+      "features": [
+        "log_rate",
+        "roi_ctu_area",
+        "roi_confidence",
+        "small_object_scale",
+        "roi_motion",
+        "bg_motion",
+        "roi_qpa_qp",
+        "bg_qpa_qp",
+        "activity_contrast",
+        "temporal_layer",
+        "reference",
+        "remaining",
+        "budget_pressure",
+        "headroom",
+        "previous_winning_qp_gap"
+      ],
+      "config": {
+        "horizon": 8,
+        "decisions": 32,
+        "updates": 4,
+        "batch_clips": 4,
+        "interventions": 2,
+        "max_kl": 0.05,
+        "fisher_floor": 0.1,
+        "armijo": 0.0001,
+        "backtracks": 20,
+        "on_policy_weight": 0.5,
+        "paired_weight": 0.5,
+        "reward_scale": 100.0,
+        "seed": 20261202
+      },
+      "options": [
+        null,
+        [
+          0,
+          1
+        ],
+        [
+          -1,
+          1
+        ],
+        [
+          1,
+          2
+        ]
+      ],
+      "observation_schema": "d4-budget-value-v1",
+      "reward_version": "task-budget-v5-online-gt-ap50-95",
+      "initial_probabilities": [
+        0.4,
+        0.2,
+        0.2,
+        0.2
+      ],
+      "baseline": "QPA-objective-control-variate+leave-one-clip-out-residual",
+      "sampling": "two-uniform-distinct-option-indices-per-clip",
+      "suffix": "incumbent-on-live-branch-state; indexed-common-uniforms",
+      "normalization": "clip-average; on=sum32; pair=32/m; scale100-once",
+      "regularization": "incumbent-forward-KL-only",
+      "unconditional_selection": "O2-and-O3-only-after-incremental-RD-gate; O0/O1-cached",
+      "approved_design_sha256": "ac6b9afbd96284953218ab8ba59f724f155eedf29fffb4b9f10222a3d7e0633c",
+      "proposal": "q0=.5*pi+.125; qminus=q0/(1-q0[A]) on a!=A",
+      "optimizer": "stateless-diagonal-Fisher-floor-.1; one-Armijo-step; actual-forward-KL",
+      "alias": "exact-sequential-full-control-input-certificate-only",
+      "donor": "immutable-original-record; independent-new-draw; exact-controller-replay"
+    },
+    "native_reused": false,
+    "native": {
+      "status": "PASS",
+      "cases": 5,
+      "pictures": 160,
+      "o0_d4_bit_exact": true,
+      "option_h8_and_roi_mapping": true,
+      "independent_decode_all": true,
+      "paired_prefix_tape_and_live_suffix": true,
+      "scope": "synthetic 32-picture native mechanics; not full BDD/GT/AP or RD validation"
+    },
+    "native_cases_started_or_reused": 5,
+    "native_pictures_observed": 160,
+    "new_native_cases_started": 5,
+    "completed_at_utc": "2026-12-03T13:09:22Z"
+  },
+  "provenance": {
+    "source": {
+      "bundle_sha256": "026fe0718d5ad1824fdabfc8452dcd339bae61ba1510e2e8525e104f1778d756",
+      "manifest_sha256": "45f1c9d0be919ade8b980cfd3131b8eb1c641f4e91bad3aec9e38fb59929d388",
+      "functional_fingerprint": "367a8f4c768294ff23ef1f236eec0d88d3c80b57d50889cdc1885f58882f376e",
+      "functional_commit": "7b50b2a36a7cb97f39a74aef1141b8343a962be7",
+      "io_overlay": {
+        "schema": "d51-session-io/1",
+        "sha256": "d23a95d96d6eb61771c347dab25c6edc5adcea093f6c7a4a558c98886cf7dd0f"
+      }
+    },
+    "io_overlay_sha256": "d23a95d96d6eb61771c347dab25c6edc5adcea093f6c7a4a558c98886cf7dd0f",
+    "preflight_runner_sha256": "25f8faf73b50a34724dfbdfcd840ec92e532628345e771e81857450fde431e85",
+    "native_script_sha256": "36309ec95a1b7bfc15b48da6ccb7efc0c5f3c5147556668efb6d97794add4916",
+    "native_binaries": {
+      "encoder": "8257846b0e6c8128f9a52aaa6e7bcd07debb32fcfb678983c91e3c26fa72efc3",
+      "decoder": "6568236fbbbd92f6e0030c22408808e7c798ea881074de6bd97ef4128b8f8801"
+    },
+    "frozen_d4_sha256": "9be3a90bb07f3975d95d77ebbe82f7d7780c0d5a015464c943a368348722a0c3",
+    "detector_tools": {
+      "source": "915bbf294bb74c859f0b41f1c23bc395014ea679",
+      "weights_sha256": "4f180cf23ba0717ada0badd6c685026d73d48f184d00fc159c2641284b2ac0a3"
+    },
+    "python": "3.13.16",
+    "torch": "2.11.0+cu130",
+    "numpy": "2.1.3",
+    "device": "cuda:0",
+    "gpu": "Tesla T4",
+    "platform": "Linux-6.18.55+-x86_64-with-glibc2.39"
+  },
+  "reviewed_manifest_members": 522
+}
