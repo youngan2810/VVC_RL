@@ -28,6 +28,13 @@
       "bytes": 143398006,
       "sha256": "cf06a7fa8df519d789b9f53471ff144ec1d65c685ed7e5b256647d82b05358a0",
       "status": "available-package-bytes-verified"
+    },
+    {
+      "role": "d51_source",
+      "upload_filename": "VVC_RL_D51_SOURCE.zip",
+      "bytes": 4159360,
+      "sha256": "bc77551cba7f32d8f153b415db820d58b4a591b79213c8e800522d91cdb3f518",
+      "status": "extracted-source-binding-and-runtime-tests-verified"
     }
   ],
   "original_reference_roles": 67,
@@ -92,7 +99,7 @@
   "total_reference_roles_represented": 76,
   "train_donor_status": "18 candidate episodes staged from original authenticated SAFE; full on-policy Train replay requires genuine BDD pixels and compatible runtime",
   "source_bundle": "VVC_RL_D51_SOURCE.zip",
-  "source_bundle_status": "generated-and-pinned-separately",
+  "source_bundle_status": "immutable functional source verified; see D51_VERIFICATION.json release binding",
   "dataset_status": "authentic BDD input needed on Kaggle; not locally available for full donor replay",
   "no_test_artifact_opened": true
 }

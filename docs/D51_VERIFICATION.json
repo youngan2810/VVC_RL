@@ -86,5 +86,17 @@
     "future_test_candidate": 150,
     "future_test_references": 450,
     "test_currently_authorized": false
+  },
+  "release": {
+    "functional_commit": "7b50b2a36a7cb97f39a74aef1141b8343a962be7",
+    "functional_fingerprint": "367a8f4c768294ff23ef1f236eec0d88d3c80b57d50889cdc1885f58882f376e",
+    "source_bundle_sha256": "bc77551cba7f32d8f153b415db820d58b4a591b79213c8e800522d91cdb3f518",
+    "source_manifest_sha256": "45f1c9d0be919ade8b980cfd3131b8eb1c641f4e91bad3aec9e38fb59929d388",
+    "source_bundle_bytes": 4159360,
+    "notebook": "notebooks/VVC_RL_D51_Train16_Kaggle.ipynb",
+    "notebook_sha256": "9733edac855b1580460fbbb3f7d65d6d08bb84b977db5b064fd2601faee7ff15",
+    "source_binding_from_extracted_release_verified": true,
+    "d51_tests_from_release_runtime_passed": 19,
+    "kaggle_execution_verified": false
   }
 }
