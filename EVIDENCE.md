@@ -1,5 +1,31 @@
 # EVIDENCE.md — Bằng chứng lịch sử VVC_RL
 
+## Deterministic Headroom28 — implementation 04/12/2026
+
+Triển khai độc lập phép thử preregistered bốn Train video, hai context/video,
+đủ O0–O3 với prefix và full suffix deterministic frozen D4. Trần 28 native
+attempts gồm cả lỗi/uncertain; QPA phải lấy từ cache tương thích, không encode
+thêm reference. Mẫu chọn bằng seed, không đọc gain cũ; đây là diagnostic phân
+tầng rate50/80/120/200, không đại diện toàn bộ video/rate. Chi tiết và khóa mẫu:
+`docs/HEADROOM28.md`, `docs/HEADROOM28_PLAN.json`.
+
+18 kiểm tra tập trung đã pass. Offline O0 với checkpoint D4 thật khớp 256/256
+observation/action đã lưu; metadata chỉ mở bốn QPA reference, zero full episode
+verification ở giai đoạn đó. Metadata-only checkpoint/resume/recovery đã kiểm
+tra với dataset/detector fixture, không phải native resume. Chưa chạy native
+Headroom, thu outcome mới, full training, Validation hoặc Test. Xem
+`docs/HEADROOM28_VERIFICATION.json`; không dùng các test này làm bằng chứng RD.
+
+## D5.1 Train16–Val4 đã hoàn tất — artifact nhận 04/12/2026
+
+SAFE kết quả gốc xác nhận đủ bốn update và Validation cả bốn checkpoint trên
+Val4×5 rate. Mỗi checkpoint chọn O0 tại 640/640 context; đường cong RD giống D4,
+cap20/20; update1 được chọn do hòa. Cả bốn optimizer update được nhận, P(O0)
+trung bình Val cuối 67,65%. Có 31 native encode mới thuộc Train; Validation dùng
+80 chứng cứ O0 equivalence. Chưa chứng minh gain RL mới hoặc adaptation; không
+chạy unconditional controls/Test. Các mục implementation trước training dưới
+đây là trạng thái lịch sử, không thay thế kết quả này.
+
 ## D5.1 implementation — 03/12/2026
 
 D5.1 được triển khai độc lập theo `docs/D51_FINAL_DESIGN.md`: QPA control-variate

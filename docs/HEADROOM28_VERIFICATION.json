@@ -1,0 +1,20 @@
+{
+  "immutable_base_pin": {
+    "bundle_sha256": "bc77551cba7f32d8f153b415db820d58b4a591b79213c8e800522d91cdb3f518",
+    "manifest_sha256": "45f1c9d0be919ade8b980cfd3131b8eb1c641f4e91bad3aec9e38fb59929d388",
+    "functional_fingerprint": "367a8f4c768294ff23ef1f236eec0d88d3c80b57d50889cdc1885f58882f376e",
+    "functional_commit": "7b50b2a36a7cb97f39a74aef1141b8343a962be7",
+    "io_overlay": {
+      "schema": "d51-session-io/1",
+      "sha256": "d23a95d96d6eb61771c347dab25c6edc5adcea093f6c7a4a558c98886cf7dd0f"
+    }
+  },
+  "selected_qpa_metadata": 4,
+  "full_reference_verifications_during_metadata": 0,
+  "O0_actual_D4_checkpoint_stored_state_matches": 256,
+  "native_encodes": 0,
+  "new_outcomes_collected": 0,
+  "native_headroom_end_to_end": "NOT_RUN; first Kaggle experiment will verify each episode and prefix",
+  "tests": "18 focused tests passed; fixtures do not establish native outcomes",
+  "metadata_only_run_resume_recovery": "PASS, dataset/detector were fixtures, no episodes or new outcomes"
+}

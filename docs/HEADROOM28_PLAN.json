@@ -1,0 +1,77 @@
+{
+  "schema": "deterministic-headroom/1",
+  "seed": 20261204,
+  "method": {
+    "schema": "deterministic-headroom/1",
+    "H": 8,
+    "pictures": 256,
+    "options": [
+      null,
+      [
+        0,
+        1
+      ],
+      [
+        -1,
+        1
+      ],
+      [
+        1,
+        2
+      ]
+    ],
+    "base": "original-best30-deterministic-D4",
+    "suffix": "deterministic-D4-on-live-full-state",
+    "reward": "task-budget-v5-online-gt-ap50-95",
+    "scale": 100.0,
+    "split": "train-only",
+    "maximum_new_native_attempts": 28,
+    "sampling": "prelocked-seeded-rate-stratified-videos-and-half-clip-contexts",
+    "analysis": "complete-Q; reward-and-Pareto; nested-training-only-LOVO-regret"
+  },
+  "cases": [
+    {
+      "video": "00ca8821-db8033d5",
+      "rate": 50,
+      "contexts": [
+        5,
+        23
+      ]
+    },
+    {
+      "video": "00de601c-cfa2404b",
+      "rate": 80,
+      "contexts": [
+        13,
+        19
+      ]
+    },
+    {
+      "video": "00e8c106-e197c4b1",
+      "rate": 120,
+      "contexts": [
+        3,
+        17
+      ]
+    },
+    {
+      "video": "00a395fe-d60c0b47",
+      "rate": 200,
+      "contexts": [
+        0,
+        29
+      ]
+    }
+  ],
+  "sampling_frame_sha256": "ea251a8b6e2b9bb41ef8caeaf09adf8c2b1df25909739db29a1159a9d821cb43",
+  "sampling": "seeded-uniform-video-within-50/80/120/200-strata; uniform context in each half",
+  "interpretation": "diagnostic stratified sample; excludes rate160; not representative of all videos/rates",
+  "outcome_selection": false,
+  "base_encodes": 4,
+  "maximum_branches": 24,
+  "maximum_new_native_attempts": 28,
+  "qpa_missing": "fail; never spend an extra reference encode",
+  "training": false,
+  "validation": false,
+  "test": false
+}
