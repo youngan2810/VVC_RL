@@ -174,6 +174,10 @@ class Tests(unittest.TestCase):
     def test_launcher_requires_explicit_experiment_flag(self):
         with self.assertRaises(PermissionError):execute({},None,{})
 
+    def test_another_frozen_checkpoint_is_not_an_allowed_override(self):
+        with self.assertRaisesRegex(ValueError,'original frozen D4 best30'):
+            Run({'max_new_encodes':28,'donor_roots':[],'d4_checkpoint_sha256':'other'},None,{})
+
     def test_collector_covers_exact_four_bases_and_24_alternatives(self):
         with tempfile.TemporaryDirectory() as temp:
             run=object.__new__(Run);run.output=Path(temp);run.plan=locked_plan();run.d4=D4()

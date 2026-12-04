@@ -9,7 +9,7 @@ thêm reference. Mẫu chọn bằng seed, không đọc gain cũ; đây là dia
 tầng rate50/80/120/200, không đại diện toàn bộ video/rate. Chi tiết và khóa mẫu:
 `docs/HEADROOM28.md`, `docs/HEADROOM28_PLAN.json`.
 
-18 kiểm tra tập trung đã pass. Offline O0 với checkpoint D4 thật khớp 256/256
+19 kiểm tra tập trung đã pass. Offline O0 với checkpoint D4 thật khớp 256/256
 observation/action đã lưu; metadata chỉ mở bốn QPA reference, zero full episode
 verification ở giai đoạn đó. Metadata-only checkpoint/resume/recovery đã kiểm
 tra với dataset/detector fixture, không phải native resume. Chưa chạy native

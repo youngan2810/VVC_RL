@@ -105,6 +105,8 @@ class Run:
     def __init__(self,cfg,io_layer,extension,*,resume=False):
         if cfg['max_new_encodes']!=28 or cfg.get('donor_roots'):
             raise ValueError('Headroom requires ceiling28 and no stochastic donor imports')
+        if cfg.get('d4_checkpoint_sha256')!=core.BEST30_FILE_SHA256:
+            raise ValueError('Headroom requires the original frozen D4 best30 file, not another checkpoint')
         if set(extension['files'])!={'d51_launch.py','headroom.py','headroom_episode.py','headroom_analysis.py','headroom_inputs.py'}:
             raise ValueError('Incomplete extension source contract')
         extension_paths={name:Path(sys.modules['vvcrl.'+Path(name).stem].__file__) for name in extension['files']}

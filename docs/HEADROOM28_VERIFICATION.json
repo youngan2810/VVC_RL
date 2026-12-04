@@ -15,6 +15,6 @@
   "native_encodes": 0,
   "new_outcomes_collected": 0,
   "native_headroom_end_to_end": "NOT_RUN; first Kaggle experiment will verify each episode and prefix",
-  "tests": "18 focused tests passed; fixtures do not establish native outcomes",
+  "tests": "19 focused tests passed; fixtures do not establish native outcomes",
   "metadata_only_run_resume_recovery": "PASS, dataset/detector were fixtures, no episodes or new outcomes"
 }
