@@ -1,0 +1,289 @@
+"""Paper-aligned car reproduction. Fixed global horizon, update-boundary saves.
+
+Unknown author choices are declared in README, not silently called exact.
+No VVC modules, GT labels, Test selection, observation normalization or LR schedule.
+"""
+import argparse
+import json
+import os
+os.environ["MPLBACKEND"]="Agg"
+os.environ["YOLOv5_AUTOINSTALL"]="false"
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT=Path(__file__).resolve().parent.parent
+sys.path.insert(0,str(ROOT/"src"))
+from protocol import SCHEMA, X264, RATES, sha, atomic, source_binding, runtime_binding, data_binding, checkpoint_binding, pixel_binding
+from env import RLRCEncoderEnv
+from policy import StatsCNNExtractor
+from ppo_aux import AuxPPO, BlockRewardVecWrapper
+from video import StreamWindowSampler
+from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor, VecNormalize
+from stable_baselines3.common.callbacks import BaseCallback
+
+
+class RolloutDiagnostics(BaseCallback):
+    """Observe existing transition metrics; never change rewards or actions."""
+    KEYS=("precision","recall","r_bitrate","r_task","bitrate_error",
+          "action_abs_mean","action_sat_frac","raw_cache_hit")
+
+    def _on_rollout_start(self):
+        self.sums={k:0. for k in self.KEYS};self.counts={k:0 for k in self.KEYS}
+
+    def _on_step(self):
+        for info in self.locals.get("infos",[]):
+            for key in self.KEYS:
+                if key in info:self.sums[key]+=float(info[key]);self.counts[key]+=1
+        return True
+
+    def _on_rollout_end(self):
+        import numpy as np
+        for key in self.KEYS:
+            if self.counts[key]:self.logger.record("rollout/"+key,self.sums[key]/self.counts[key])
+        states=self.model.rollout_buffer.observations["global"].reshape(-1,16)
+        for i in range(16):
+            column=states[:,i]
+            self.logger.record(f"state/g{i}_min",float(column.min()))
+            self.logger.record(f"state/g{i}_max",float(column.max()))
+            self.logger.record(f"state/g{i}_std",float(column.std()))
+        mb_states=self.model.rollout_buffer.observations["mb"]
+        for c in range(mb_states.shape[-3]):
+            ch=mb_states[...,c,:,:]
+            self.logger.record(f"state/mb{c}_std",float(ch.std()))
+
+
+def parser():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--data",required=True,help="Root containing paper train/ and val/ MOV files")
+    ap.add_argument("--detector-repo",required=True)
+    ap.add_argument("--detector-weights",required=True)
+    ap.add_argument("--preflight",required=True)
+    ap.add_argument("--ffmpeg",default="ffmpeg")
+    ap.add_argument("--out",required=True)
+    ap.add_argument("--resume",default="",help="Matching run's latest.zip; full run directory required")
+    ap.add_argument("--timesteps",type=int,default=20_000_000,help="Fixed TOTAL horizon, including resumed steps")
+    ap.add_argument("--n-envs",type=int,default=8)
+    ap.add_argument("--env-devices",nargs="+",default=["cuda:0"])
+    ap.add_argument("--device",default="cuda:0")
+    ap.add_argument("--seed",type=int,default=0)
+    ap.add_argument("--act-h",type=int,default=5)
+    ap.add_argument("--act-w",type=int,default=7)
+    ap.add_argument("--allow-incomplete-val",action="store_true")
+    ap.add_argument("--val-every",type=int,default=200_000)
+    ap.add_argument("--checkpoint-every-updates",type=int,default=25)
+    ap.add_argument("--session-updates",type=int,default=0,help="Bound session to complete PPO updates; 0=global horizon")
+    ap.add_argument("--session-hours",type=float,default=0,help="Soft limit between COMPLETE updates, excluding current validation")
+    ap.add_argument("--yuv-cache-dir",default="",help="Optional directory to cache decoded I420 .yuv streams across episodes")
+    return ap
+
+
+def make_env(args,rank,raw_cache_dir=""):
+    sampler=StreamWindowSampler(args.data,split="train",width=480,height=320,
+        seed=args.seed*1000+rank,mode="full",yuv_cache_dir=args.yuv_cache_dir)
+    device=args.env_devices[rank%len(args.env_devices)]
+    def create():
+        return RLRCEncoderEnv(None,480,320,target_bitrate_kbps=120,task="car",
+            lambda_task=20,act_res=(args.act_h,args.act_w),frames_provider=sampler.sample,
+            bitrate_range=(50,200),device=device,reward_mode="paper",
+            raw_cache_dir=raw_cache_dir)
+    return create
+
+
+def _find_vecnorm(venv):
+    cur = venv
+    while cur is not None:
+        if isinstance(cur, VecNormalize):
+            return cur
+        cur = getattr(cur, "venv", None)
+    return None
+
+
+def _export_vecnorm(venv):
+    vn = _find_vecnorm(venv)
+    if vn is None or vn.ret_rms is None:
+        return None
+    return {
+        "mean": float(vn.ret_rms.mean),
+        "var": float(vn.ret_rms.var),
+        "count": float(vn.ret_rms.count),
+        "clip_reward": float(vn.clip_reward),
+        "gamma": float(vn.gamma),
+        "epsilon": float(vn.epsilon),
+    }
+
+
+def _restore_vecnorm(venv, state):
+    vn = _find_vecnorm(venv)
+    if vn is None or not state:
+        return
+    vn.ret_rms.mean = float(state["mean"])
+    vn.ret_rms.var = float(state["var"])
+    vn.ret_rms.count = float(state["count"])
+
+
+def save_model(model,path):
+    path=Path(path);tmp=path.with_name(path.stem+".tmp.zip")
+    model.paper_vecnorm=_export_vecnorm(model.get_env())
+    model.save(tmp);tmp.replace(path)
+    atomic(path.with_suffix(".identity.json"),{"schema":SCHEMA,"model_sha256":sha(path),
+        "timesteps":model.num_timesteps,"updates":model.paper_iterations,
+        "binding":model.paper_binding,"at_update_boundary":True})
+
+
+def load_model(path,**kwargs):
+    b=checkpoint_binding(path)
+    ident=Path(path).with_suffix(".identity.json")
+    if not ident.is_file(): raise ValueError("Missing checkpoint identity")
+    ident=json.loads(ident.read_text())
+    if ident["model_sha256"]!=sha(path) or ident["binding"]!=b or not ident["at_update_boundary"]:
+        raise ValueError("Checkpoint hash/binding/boundary mismatch")
+    model=AuxPPO.load(path,**kwargs)
+    if model.num_timesteps!=ident["timesteps"]: raise ValueError("Checkpoint step identity mismatch")
+    return model
+
+
+def validation(model,args,out):
+    from evaluate import encode_collect,load_frames,EvalCache
+    from tasks import CarDetector
+    from bdrate import bd_rate,nanmean_sem
+    import numpy as np
+    detector=CarDetector(device=args.device)
+    import hashlib
+    cache_key=hashlib.sha256(json.dumps(model.paper_binding,sort_keys=True).encode()).hexdigest()
+    cache=EvalCache(str(out/"eval_cache"/cache_key))
+    points=[];per_video=[]
+    for record in model.paper_binding["dataset"]["videos"]["val"]:
+        video=record["video"]
+        matches=[Path(args.data)/"val"/(video+ext) for ext in (".mov",".mp4")]
+        path=next(p for p in matches if p.is_file())
+        frames=load_frames(str(path),480,320,None)
+        rows={"x264":[],"h264_rl":[]}
+        for rate in RATES:
+            for name,policy in (("x264",None),("h264_rl",model)):
+                r=encode_collect(frames,480,320,rate,"car",detector,model=policy,
+                    act_res=(args.act_h,args.act_w),device=args.device,cache=cache,
+                    stream_path=str(path),max_frames=None)
+                if r["n_frames"]!=len(frames): raise RuntimeError("Validation picture coverage differs")
+                rows[name].append(r);points.append({"video":video,"target_kbps":rate,"method":name,**r})
+        per_video.append({"video":video,**{metric:bd_rate(
+            [r["kbps"] for r in rows["x264"]],[r[metric] for r in rows["x264"]],
+            [r["kbps"] for r in rows["h264_rl"]],[r[metric] for r in rows["h264_rl"]])
+            for metric in ("precision","recall","psnr")}})
+    summary={m:dict(zip(("mean","sem","valid","NA"),nanmean_sem([r[m] for r in per_video]))) for m in ("precision","recall","psnr")}
+    # Selection is explicitly a reproduction choice: finite mean Precision BD
+    # and a computable curve for EVERY declared available validation video.
+    score=summary["precision"]["mean"]
+    eligible=summary["precision"]["valid"]==len(per_video) and np.isfinite(score)
+    report={"timesteps":model.num_timesteps,"updates":model.paper_iterations,
+        "metrics":summary,"eligible":bool(eligible),"selection":"minimum mean Validation Precision BD-rate; no Test",
+        "points":points,"per_video":per_video}
+    # Preserve NA as JSON null, never silently discard it in selection.
+    def clean(x):
+        if isinstance(x,dict):return {k:clean(v) for k,v in x.items()}
+        if isinstance(x,list):return [clean(v) for v in x]
+        if isinstance(x,float) and not np.isfinite(x):return None
+        return x
+    atomic(out/f"validation_{model.num_timesteps:09}.json",clean(report))
+    return score,bool(eligible)
+
+
+def main():
+    args=parser().parse_args();out=Path(args.out)
+    if min(args.timesteps,args.n_envs,args.act_h,args.act_w,args.val_every,args.checkpoint_every_updates)<=0:
+        raise ValueError("Invalid positive configuration")
+    if args.session_updates<0 or args.session_hours<0:raise ValueError("Negative session limit")
+    os.environ["RLRC_YOLO_REPO"]=str(Path(args.detector_repo).resolve())
+    os.environ["RLRC_YOLO_WEIGHTS"]=str(Path(args.detector_weights).resolve())
+    os.environ["RLRC_FFMPEG"]=args.ffmpeg
+    source=source_binding();runtime=runtime_binding();binary=ROOT/"src/librlxd.so"
+    gate=json.loads(Path(args.preflight).read_text())
+    if gate.get("status")!="PASS_NATIVE_AND_DETECTOR" or gate["source"]!=source or gate["binary_sha256"]!=sha(binary) or gate["runtime"]!=runtime:
+        raise ValueError("Native/detector preflight is missing or incompatible")
+    if gate["detector_weights_sha256"]!=sha(args.detector_weights):raise ValueError("Detector identity differs")
+    if gate["pixel_tools"]!=pixel_binding():raise ValueError("FFmpeg differs from preflight")
+    dataset=data_binding(args.data)
+    if dataset["missing"]["val"] and not args.allow_incomplete_val:
+        raise ValueError("Missing paper Validation IDs: "+repr(dataset["missing"]["val"])+"; explicitly declare --allow-incomplete-val")
+    if not dataset["videos"]["val"]:raise ValueError("No validation data")
+    settings={k:v for k,v in vars(args).items() if k in ("timesteps","n_envs","seed","act_h","act_w","allow_incomplete_val","val_every")}
+    binding={"schema":SCHEMA,"source":source,"runtime":runtime,"binary_sha256":sha(binary),
+        "pixel_tools":pixel_binding(),
+        "state_transform":"ordinal-log1p-div8;bits-log1p-relative-clip-budget;SATD-log1p-per-MB-div8/1",
+        "detector_weights_sha256":sha(args.detector_weights),"dataset":dataset,"settings":settings,
+        "reward":"-|log(cumulative_average_kbps/target)|+20*Precision",
+        "reward_normalization":"VecNormalize(norm_obs=False,norm_reward=True,clip_reward=10.0,gamma=0.99)",
+        "architecture":"Figure7-CNN-16-32-16-LN-spatialFC128-concat-global-LN-FC64-Tanh-SB3-default-pi64x64-vf64x64",
+        "x264_commit":X264,
+        "horizon_rounding":"SB3 complete rollouts may exceed requested horizon by < n_envs*2048",
+        "resume":"post-update model/optimizer/vecnorm, fresh encoder episodes; not bit-exact uninterrupted trajectory"}
+    if args.resume:
+        previous=out/"RUN_BINDING.json"
+        if not previous.is_file() or json.loads(previous.read_text())!=binding or checkpoint_binding(args.resume)!=binding:
+            raise ValueError("Resume requires exact source/runtime/config/data and complete original run directory")
+    elif out.exists() and any(out.iterdir()):raise ValueError("New run output must be empty")
+    out.mkdir(parents=True,exist_ok=True);atomic(out/"RUN_BINDING.json",binding)
+    import hashlib
+    raw_cache_key=hashlib.sha256(json.dumps({"weights":binding["detector_weights_sha256"],
+        "pixel_tools":binding["pixel_tools"]},sort_keys=True).encode()).hexdigest()[:16]
+    raw_cache_dir=str(out/"raw_det_cache"/raw_cache_key)
+    envs=[make_env(args,i,raw_cache_dir=raw_cache_dir) for i in range(args.n_envs)]
+    base=SubprocVecEnv(envs,start_method="spawn") if args.n_envs>1 else DummyVecEnv(envs)
+    monitored=VecMonitor(base)
+    normalized=VecNormalize(monitored,norm_obs=False,norm_reward=True,clip_reward=10.0,gamma=0.99)
+    venv=BlockRewardVecWrapper(normalized,(20,30))
+    try:
+        if args.resume:
+            model=load_model(args.resume,env=venv,device=args.device)
+            _restore_vecnorm(venv,getattr(model,"paper_vecnorm",None))
+            if model.num_timesteps>=args.timesteps:raise ValueError("Fixed global horizon already reached")
+        else:
+            # Paper Appendix 7.1.2 + 7.7: SB3 default PPO with three distinct FC
+            # networks on the 64-dim latent (pi=[64,64], vf=[64,64], reward_head).
+            model=AuxPPO("MultiInputPolicy",venv,device=args.device,seed=args.seed,verbose=1,
+                policy_kwargs={"features_extractor_class":StatsCNNExtractor,
+                    "features_extractor_kwargs":{"latent_dim":64},
+                    "net_arch":{"pi":[64,64],"vf":[64,64]}},
+                aux_loss_coef=.1,mb_shape=(20,30))
+            model.paper_iterations=0;model.paper_binding=binding
+        state_path=out/"SELECTION.json"
+        selection=json.loads(state_path.read_text()) if state_path.is_file() else {"best_score":None,"last_validation":0}
+        # Selection state is inside latest checkpoint too: stale external state
+        # after a crash must not change future model selection.
+        selection=getattr(model,"paper_selection",selection)
+        if (out/"best_validation.zip").is_file():
+            best=out/"best_validation.zip"
+            if checkpoint_binding(best)!=binding:raise ValueError("Existing best has a different binding")
+            identity=json.loads(best.with_suffix(".identity.json").read_text())
+            if identity["model_sha256"]!=sha(best):raise ValueError("Existing best checkpoint is corrupt")
+            import zipfile
+            with zipfile.ZipFile(best) as z: best_state=json.loads(z.read("data"))["paper_selection"]
+            if selection["best_score"] is None or best_state["best_score"]<selection["best_score"]:
+                selection["best_score"]=best_state["best_score"]
+        if args.session_updates:model.session_stop_iteration=model.paper_iterations+args.session_updates
+        if args.session_hours:model.session_deadline=time.monotonic()+args.session_hours*3600
+        def after_update(m):
+            if m.num_timesteps-selection["last_validation"]>=args.val_every:
+                score,eligible=validation(m,args,out);selection["last_validation"]=m.num_timesteps
+                if eligible and (selection["best_score"] is None or score<selection["best_score"]):
+                    selection["best_score"]=float(score);m.paper_selection=dict(selection)
+                    save_model(m,out/"best_validation.zip")
+                atomic(state_path,selection)
+            m.paper_selection=dict(selection)
+            save_model(m,out/"latest.zip")
+            if m.paper_iterations%args.checkpoint_every_updates==0:
+                save_model(m,out/f"update_{m.paper_iterations:06}.zip")
+            atomic(out/"PROGRESS.json",{"updates":m.paper_iterations,"timesteps":m.num_timesteps,
+                "global_horizon":args.timesteps,"latest_sha256":sha(out/"latest.zip")})
+            m.logger.dump(m.num_timesteps)
+        from stable_baselines3.common.logger import configure
+        metrics=out/"metrics"/f"session_{time.time_ns()}"
+        model.set_logger(configure(str(metrics),["stdout","csv","json"]))
+        model.on_update=after_update
+        remaining=args.timesteps-(model.num_timesteps if args.resume else 0)
+        model.learn(total_timesteps=remaining,reset_num_timesteps=not bool(args.resume),callback=RolloutDiagnostics())
+        print("SESSION_COMPLETE",model.num_timesteps,"GLOBAL_HORIZON",args.timesteps,flush=True)
+    finally:venv.close()
+
+if __name__=="__main__":main()
