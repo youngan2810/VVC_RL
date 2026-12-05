@@ -21,7 +21,7 @@
 @@ -304,1 +304,16 @@
 +/* Reuse x264's native AC-energy function without changing encoder statistics.
 + * Energy interpretation and this observation hook are reproduction choices. */
-+void x264_rl_energy_map( x264_t *h, x264_frame_t *frame, float *out )
++REALIGN_STACK void x264_rl_energy_map( x264_t *h, x264_frame_t *frame, float *out )
 +{
 +    uint32_t sums[3];
 +    uint64_t ssds[3];

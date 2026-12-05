@@ -18,7 +18,7 @@
     "src/x264_rl.py": "60e9744edab76fb6d99c36459c1781b6dc9de5525d3ff6a1359e66d3af129883",
     "src/yuv.py": "448e33c9a145687ca8bccfff472625990a213c19a909882c2098cf59d5ef8f70",
     "src/x264_rl.c": "dfcb79d959c877c75a4b5cef5d8f2fd20009921eec3eeeacf57ce1b390857cbb",
-    "patches/x264_hook.patch": "ee7834b8dc6151efa21c84e0e06983921866fffaef0a5f27385fa9f59ff8ff93"
+    "patches/x264_hook.patch": "1485c0c32144f81f5cb010d323bf5cddade24e52ba4f55f106e68560d368a482"
   },
   "native_x264_pin": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee",
   "native_platform": "Windows MinGW static x264; Linux/Kaggle preflight still required",
@@ -47,7 +47,7 @@
     "errors": 0,
     "success": true,
     "scope": "real local Git transport: fresh exact-SHA fetch, missing commit in shallow clone, dirty-work preservation, idempotent rerun and tree mismatch rejection",
-    "builder_sha256": "b9ac956fcf1753829b14b0201ac72938cbb3b76e01c9133bb36604cbad360b51",
+    "builder_sha256": "15e0d7049b4648cc063cf4bae3b113f87a6a00976a8250fb4410e96f2f100ae6",
     "github_x264_commit_and_tree_verified_via_api": true,
     "github_git_transport_executed_locally": false
   }

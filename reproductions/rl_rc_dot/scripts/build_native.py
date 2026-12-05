@@ -77,7 +77,7 @@ def main():
     run("make", "-j", args.jobs, cwd=source)
     binary = ROOT / "src/librlxd.so"
     run("gcc", "-shared", "-fPIC", "-O2", "-DHIGH_BIT_DEPTH=0", "-DBIT_DEPTH=8",
-        "-I" + str(source), ROOT / "src/x264_rl.c", source / "libx264.a",
+        "-Wl,-Bsymbolic", "-I" + str(source), ROOT / "src/x264_rl.c", source / "libx264.a",
         "-lpthread", "-lm", "-o", binary)
     atomic(ROOT / "third_party/TOOLCHAIN.json", {"x264_commit": X264,
         "patch_sha256": sha(patch), "wrapper_sha256": sha(ROOT / "src/x264_rl.c"),
