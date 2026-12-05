@@ -42,6 +42,51 @@ def model():
     m.paper_binding={"schema":SCHEMA,"source":source_binding(),"test_fixture":True}
     return m
 
+
+class BuilderCheckoutContracts(unittest.TestCase):
+    def fixture(self, root):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location("pinned_builder",ROOT/"scripts/build_native.py")
+        builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
+        remote=root/"remote";remote.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git",*args],cwd=remote,text=True,stderr=subprocess.DEVNULL).strip()
+        git("init");git("config","user.name","Fixture");git("config","user.email","fixture@example.invalid")
+        git("config","core.autocrlf","false")
+        # Reproduce Linux byte semantics even under a Windows core.autocrlf setting.
+        (remote/".gitattributes").write_bytes(b"* -text\n")
+        (remote/"file.txt").write_bytes(b"first\n");git("add","file.txt",".gitattributes");git("commit","-m","first")
+        pin=git("rev-parse","HEAD");tree=git("rev-parse","HEAD^{tree}")
+        (remote/"file.txt").write_bytes(b"second\n");git("commit","-am","second")
+        return builder,remote,pin,tree
+
+    def test_exact_pin_fetched_into_fresh_directory_and_rerun_preserves_patch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);builder,remote,pin,tree=self.fixture(root);source=root/"source"
+            builder.prepare_source(source,pin,remote.as_uri(),tree)
+            self.assertEqual((source/"file.txt").read_bytes(),b"first\n")
+            (source/"file.txt").write_bytes(b"local patch\n")
+            builder.prepare_source(source,pin,remote.as_uri(),tree)
+            self.assertEqual((source/"file.txt").read_bytes(),b"local patch\n")
+
+    def test_missing_pin_in_shallow_clone_is_fetched_but_dirty_checkout_is_blocked(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);builder,remote,pin,tree=self.fixture(root);source=root/"source"
+            subprocess.run(["git","clone","--depth=1",remote.as_uri(),str(source)],check=True,capture_output=True)
+            self.assertNotEqual(subprocess.run(["git","cat-file","-e",pin+"^{commit}"],cwd=source,capture_output=True).returncode,0)
+            (source/"file.txt").write_bytes(b"keep my work\n")
+            with self.assertRaises(ValueError):builder.prepare_source(source,pin,remote.as_uri(),tree)
+            self.assertEqual((source/"file.txt").read_bytes(),b"keep my work\n")
+            (source/"file.txt").write_bytes(b"second\n")
+            builder.prepare_source(source,pin,remote.as_uri(),tree)
+            self.assertEqual((source/"file.txt").read_bytes(),b"first\n")
+
+    def test_wrong_tree_identity_is_rejected_before_checkout(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);builder,remote,pin,tree=self.fixture(root);source=root/"source"
+            with self.assertRaises(ValueError):builder.prepare_source(source,pin,remote.as_uri(),"0"*40)
+            self.assertFalse((source/"file.txt").exists())
+
 class LearningContracts(unittest.TestCase):
     def test_gradient_diagnostics_do_not_modify_gradients(self):
         from ppo_aux import gradient_diagnostics

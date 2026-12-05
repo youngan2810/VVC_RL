@@ -10,8 +10,37 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 from protocol import X264, atomic, sha
 
+X264_REMOTE = "https://github.com/mirror/x264.git"
+X264_TREE = "0b8e15dd14ad8d2fb8905df7785003b475236315"
+
 def run(*cmd, cwd=None):
     subprocess.run(list(map(str, cmd)), cwd=cwd, check=True)
+
+
+def prepare_source(source, pin=X264, remote=X264_REMOTE, expected_tree=X264_TREE):
+    """Fetch the exact pinned object, which a default-branch clone may omit.
+
+    A detached/unadvertised commit can be available on the server without being
+    reachable from advertised branches. Never replace the pin with remote HEAD.
+    """
+    source=Path(source)
+    if not source.exists() or not any(source.iterdir()):
+        source.mkdir(parents=True,exist_ok=True)
+        run("git","init",source)
+    if not (source/".git").exists():raise ValueError("Refusing non-Git x264 source directory")
+    current=subprocess.run(["git","rev-parse","--verify","HEAD"],cwd=source,
+                           capture_output=True,text=True)
+    head=current.stdout.strip() if current.returncode==0 else None
+    dirty=subprocess.check_output(["git","status","--porcelain","--untracked-files=no"],cwd=source,text=True).strip()
+    if head!=pin and dirty:raise ValueError("Dirty x264 checkout; refusing checkout")
+    available=subprocess.run(["git","cat-file","-e",pin+"^{commit}"],cwd=source,capture_output=True)
+    if available.returncode:
+        run("git","fetch","--no-tags","--depth=1",remote,pin,cwd=source)
+    tree=subprocess.check_output(["git","rev-parse",pin+"^{tree}"],cwd=source,text=True).strip()
+    if tree!=expected_tree:raise ValueError("Pinned x264 tree identity differs")
+    if head!=pin:run("git","checkout","--detach",pin,cwd=source)
+    actual=subprocess.check_output(["git","rev-parse","HEAD"],cwd=source,text=True).strip()
+    if actual!=pin:raise ValueError("x264 checkout did not reach the exact pin")
 
 def main():
     ap = argparse.ArgumentParser()
@@ -19,16 +48,8 @@ def main():
     args = ap.parse_args()
     if not sys.platform.startswith("linux"): raise RuntimeError("Production build requires Linux")
     source = ROOT / "third_party/x264"
-    if not source.exists():
-        source.parent.mkdir(parents=True, exist_ok=True)
-        run("git", "clone", "https://github.com/mirror/x264.git", source)
-    head = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
-    # Never discard an existing checkout's work.
-    dirty = subprocess.check_output(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=no"], text=True).strip()
+    prepare_source(source)
     patch = ROOT / "patches/x264_hook.patch"
-    if head != X264:
-        if dirty: raise ValueError("Dirty x264 checkout; refusing checkout")
-        run("git", "checkout", "--detach", X264, cwd=source)
     if subprocess.run(["git", "apply", "--reverse", "--check", str(patch)], cwd=source, capture_output=True).returncode:
         run("git", "apply", "--check", patch, cwd=source)
         run("git", "apply", patch, cwd=source)

@@ -39,5 +39,15 @@
     "cache entry/payload bounds enforced",
     "gradient diagnostics leave .grad untouched; real CPU PPO update and rollout logging pass",
     "native impulse/flush picture mapping, independent decode, replay, update-boundary checkpoint and resume"
-  ]
+  ],
+  "build_checkout_tests": {
+    "tests": 3,
+    "failures": 0,
+    "errors": 0,
+    "success": true,
+    "scope": "real local Git transport: fresh exact-SHA fetch, missing commit in shallow clone, dirty-work preservation, idempotent rerun and tree mismatch rejection",
+    "builder_sha256": "76971eea5fa62beb12bf30db20432ec0660b33a3a35586ab079aabe33c8e0f99",
+    "github_x264_commit_and_tree_verified_via_api": true,
+    "github_git_transport_executed_locally": false
+  }
 }
