@@ -1,0 +1,32 @@
+{
+  "tests": 23,
+  "failures": 0,
+  "errors": 0,
+  "skipped": 0,
+  "success": true,
+  "source": {
+    "src/bdrate.py": "a9cbc178495302d6665765d7ccb1fa656fe7a8367e1c4a3cf7065d77f52422fb",
+    "src/env.py": "b1478e70a3f9fece419af3d75f024c13d9caaecd216a1d9102fcc96901859949",
+    "src/evaluate.py": "918dfaa6f5f755c1c07556cec4d67def595ccb892863eba2307925af136f3aae",
+    "src/policy.py": "6375168570d00032eb2bad5b9bfbdbf4a09a3ccf7ba083adefd656c44efe1812",
+    "src/ppo_aux.py": "289d8192f11f9e19525d29a3d28a847910201d62734b0164eed01d0deefdd315",
+    "src/protocol.py": "419f26f7a8fb5be96af68053ce25f902acb1fb0b03d1be0bd1a59051c2c903c8",
+    "src/tasks.py": "3c7ad467ed5e6d2ab656c8f8424b2a90775e84cb42002f1fb877a3faa4434d6f",
+    "src/train.py": "e05378397e305a7953afd68d56895e8bd46e3479e3b180381e4ebfbcd1e8372d",
+    "src/video.py": "f271f6eaac63b3c0ebea0fd72d842095ee953604e25ad0f82220726c86c21787",
+    "src/x264_rl.py": "60e9744edab76fb6d99c36459c1781b6dc9de5525d3ff6a1359e66d3af129883",
+    "src/yuv.py": "db795b200f2c1886b4b7610446b50096db53b92ed47d18fc0abf859d6b49dd85",
+    "src/x264_rl.c": "184a28aa9420ffd9bb426f4afea0fd5502e877e279615bb15185dbaae19f646c",
+    "patches/x264_hook.patch": "ee7834b8dc6151efa21c84e0e06983921866fffaef0a5f27385fa9f59ff8ff93"
+  },
+  "native_x264_pin": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee",
+  "native_platform": "Windows MinGW static x264; Linux/Kaggle preflight still required",
+  "torch": "2.9.1+cpu",
+  "sb3": "2.7.1",
+  "numpy": "2.4.6",
+  "scipy": "1.17.1",
+  "actual_detector_inference": false,
+  "GPU_used": false,
+  "video_RL_training": false,
+  "synthetic_optimizer_fixtures": true
+}

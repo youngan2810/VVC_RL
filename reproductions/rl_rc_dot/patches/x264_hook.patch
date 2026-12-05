@@ -1,0 +1,37 @@
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -3856,4 +3856,7 @@
+     /* FIXME: Include slice header bit cost. */
+     x264_ratecontrol_start( h, h->fenc->i_qpplus1, overhead*8 );
+     i_global_qp = x264_ratecontrol_qp( h );
++    /* Causal decision: analysed picture and selected frame QP are available. */
++    extern void rlxd_pre_encode_hook( x264_t *h );
++    rlxd_pre_encode_hook( h );
+ 
+@@ -4132,5 +4135,7 @@
+         int msg_len = strlen(psz_message);
+         snprintf( psz_message + msg_len, 80 - msg_len, " SSIM Y:%.5f", pic_out->prop.f_ssim );
+     }
+     psz_message[79] = '\0';
++    extern void rlxd_post_encode_hook( x264_t *h );
++    rlxd_post_encode_hook( h );
+ 
+--- a/encoder/ratecontrol.c
++++ b/encoder/ratecontrol.c
+@@ -304,1 +304,16 @@
++/* Reuse x264's native AC-energy function without changing encoder statistics.
++ * Energy interpretation and this observation hook are reproduction choices. */
++void x264_rl_energy_map( x264_t *h, x264_frame_t *frame, float *out )
++{
++    uint32_t sums[3];
++    uint64_t ssds[3];
++    memcpy( sums, frame->i_pixel_sum, sizeof(sums) );
++    memcpy( ssds, frame->i_pixel_ssd, sizeof(ssds) );
++    for( int y = 0; y < h->mb.i_mb_height; y++ )
++        for( int x = 0; x < h->mb.i_mb_width; x++ )
++            out[x + y*h->mb.i_mb_width] = (float)ac_energy_mb(h, x, y, frame);
++    memcpy( frame->i_pixel_sum, sums, sizeof(sums) );
++    memcpy( frame->i_pixel_ssd, ssds, sizeof(ssds) );
++}
++
+ void x264_adaptive_quant_frame( x264_t *h, x264_frame_t *frame, float *quant_offsets )
