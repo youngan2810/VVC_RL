@@ -1,22 +1,23 @@
 {
-  "tests": 23,
+  "schema": "rl-rc-dot-paper-aligned/2",
+  "tests": 30,
   "failures": 0,
   "errors": 0,
   "skipped": 0,
   "success": true,
   "source": {
     "src/bdrate.py": "a9cbc178495302d6665765d7ccb1fa656fe7a8367e1c4a3cf7065d77f52422fb",
-    "src/env.py": "b1478e70a3f9fece419af3d75f024c13d9caaecd216a1d9102fcc96901859949",
-    "src/evaluate.py": "918dfaa6f5f755c1c07556cec4d67def595ccb892863eba2307925af136f3aae",
+    "src/env.py": "a7e9c1ff44db3e712679139225733cde717fe096efff99d4438168cff4cb5170",
+    "src/evaluate.py": "00e5b16768ddfd49d6bc48d8d7035e67a0eb0031624dc30ac63cf4ea3f392f8b",
     "src/policy.py": "6375168570d00032eb2bad5b9bfbdbf4a09a3ccf7ba083adefd656c44efe1812",
-    "src/ppo_aux.py": "289d8192f11f9e19525d29a3d28a847910201d62734b0164eed01d0deefdd315",
-    "src/protocol.py": "419f26f7a8fb5be96af68053ce25f902acb1fb0b03d1be0bd1a59051c2c903c8",
+    "src/ppo_aux.py": "3e8ecf7ede77b4def3d7978c29cfedb2490a545df614e65664c092b83b40e205",
+    "src/protocol.py": "370ab30dc2283c37bcfa47628e0c5944bd5e516fa180f59a2b741a0ba00c995f",
     "src/tasks.py": "3c7ad467ed5e6d2ab656c8f8424b2a90775e84cb42002f1fb877a3faa4434d6f",
-    "src/train.py": "e05378397e305a7953afd68d56895e8bd46e3479e3b180381e4ebfbcd1e8372d",
-    "src/video.py": "f271f6eaac63b3c0ebea0fd72d842095ee953604e25ad0f82220726c86c21787",
+    "src/train.py": "c991951f32f370234f412be629d36cad85b7bcabd38630ee519519e92ccd41ef",
+    "src/video.py": "4e7f69dc98dc57b636bd2bd517af6a1637be9d077fc41986032cb34c6ee06309",
     "src/x264_rl.py": "60e9744edab76fb6d99c36459c1781b6dc9de5525d3ff6a1359e66d3af129883",
-    "src/yuv.py": "db795b200f2c1886b4b7610446b50096db53b92ed47d18fc0abf859d6b49dd85",
-    "src/x264_rl.c": "184a28aa9420ffd9bb426f4afea0fd5502e877e279615bb15185dbaae19f646c",
+    "src/yuv.py": "448e33c9a145687ca8bccfff472625990a213c19a909882c2098cf59d5ef8f70",
+    "src/x264_rl.c": "b496dee79298f13369de5bbbc65c22bb2a431b44b09eac4d5e5a132c0410393d",
     "patches/x264_hook.patch": "ee7834b8dc6151efa21c84e0e06983921866fffaef0a5f27385fa9f59ff8ff93"
   },
   "native_x264_pin": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee",
@@ -28,5 +29,15 @@
   "actual_detector_inference": false,
   "GPU_used": false,
   "video_RL_training": false,
-  "synthetic_optimizer_fixtures": true
+  "synthetic_optimizer_fixtures": true,
+  "audit_contracts": [
+    "selected native SATD informative for all 24 procedural pictures",
+    "post-picture bitrate error matches Python accounting",
+    "BT.709 metadata conversion checked against FFmpeg; limited black/white and RGB roundtrip",
+    "evaluation detector calls reduced from four to two per picture",
+    "raw cache preserves exact reward and bitstream bits across repeated episodes",
+    "cache entry/payload bounds enforced",
+    "gradient diagnostics leave .grad untouched; real CPU PPO update and rollout logging pass",
+    "native impulse/flush picture mapping, independent decode, replay, update-boundary checkpoint and resume"
+  ]
 }

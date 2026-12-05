@@ -21,6 +21,33 @@ from policy import StatsCNNExtractor
 from ppo_aux import AuxPPO, BlockRewardVecWrapper
 from video import StreamWindowSampler
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor
+from stable_baselines3.common.callbacks import BaseCallback
+
+
+class RolloutDiagnostics(BaseCallback):
+    """Observe existing transition metrics; never change rewards or actions."""
+    KEYS=("precision","recall","r_bitrate","r_task","bitrate_error",
+          "action_abs_mean","action_sat_frac","raw_cache_hit")
+
+    def _on_rollout_start(self):
+        self.sums={k:0. for k in self.KEYS};self.counts={k:0 for k in self.KEYS}
+
+    def _on_step(self):
+        for info in self.locals.get("infos",[]):
+            for key in self.KEYS:
+                if key in info:self.sums[key]+=float(info[key]);self.counts[key]+=1
+        return True
+
+    def _on_rollout_end(self):
+        import numpy as np
+        for key in self.KEYS:
+            if self.counts[key]:self.logger.record("rollout/"+key,self.sums[key]/self.counts[key])
+        states=self.model.rollout_buffer.observations["global"].reshape(-1,16)
+        for i in range(16):
+            column=states[:,i]
+            self.logger.record(f"state/g{i}_min",float(column.min()))
+            self.logger.record(f"state/g{i}_max",float(column.max()))
+            self.logger.record(f"state/g{i}_std",float(column.std()))
 
 
 def parser():
@@ -144,6 +171,7 @@ def main():
     settings={k:v for k,v in vars(args).items() if k in ("timesteps","n_envs","seed","act_h","act_w","allow_incomplete_val","val_every")}
     binding={"schema":SCHEMA,"source":source,"runtime":runtime,"binary_sha256":sha(binary),
         "pixel_tools":pixel_binding(),
+        "state_transform":"ordinal-log1p;bits-log1p-relative-clip-budget;SATD-log1p-per-MB/1",
         "detector_weights_sha256":sha(args.detector_weights),"dataset":dataset,"settings":settings,
         "reward":"-|log(cumulative_average_kbps/target)|+20*Precision", "reward_normalization":False,
         "architecture":"Figure7-spatial-FC-ReLU-concat-global-FC64-Tanh", "x264_commit":X264,
@@ -203,7 +231,7 @@ def main():
         model.set_logger(configure(str(metrics),["stdout","csv","json"]))
         model.on_update=after_update
         remaining=args.timesteps-(model.num_timesteps if args.resume else 0)
-        model.learn(total_timesteps=remaining,reset_num_timesteps=not bool(args.resume))
+        model.learn(total_timesteps=remaining,reset_num_timesteps=not bool(args.resume),callback=RolloutDiagnostics())
         print("SESSION_COMPLETE",model.num_timesteps,"GLOBAL_HORIZON",args.timesteps,flush=True)
     finally:venv.close()
 

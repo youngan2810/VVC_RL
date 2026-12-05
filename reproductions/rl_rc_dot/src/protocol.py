@@ -5,7 +5,7 @@ import platform
 from pathlib import Path
 import zipfile
 
-SCHEMA = "rl-rc-dot-paper-aligned/1"
+SCHEMA = "rl-rc-dot-paper-aligned/2"
 UPSTREAM = "04b4f5acc264a78e8abbc1dd622edcf67ae8636d"
 X264 = "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee"
 YOLO = "915bbf294bb74c859f0b41f1c23bc395014ea679"
@@ -64,7 +64,8 @@ def runtime_binding():
 
 def pixel_binding():
     import os, shutil, subprocess
+    from video import COLOR_PROTOCOL
     name=os.environ.get("RLRC_FFMPEG","ffmpeg")
     path=Path(shutil.which(name) or name)
-    return {"ffmpeg_sha256":sha(path),
+    return {"ffmpeg_sha256":sha(path),"color_protocol":COLOR_PROTOCOL,
         "version":subprocess.check_output([str(path),"-version"],text=True).splitlines()[0]}

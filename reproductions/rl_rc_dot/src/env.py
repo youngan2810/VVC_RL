@@ -20,6 +20,8 @@ import gymnasium as gym
 import numpy as np
 import queue
 import threading
+import hashlib
+from collections import OrderedDict
 from gymnasium import spaces
 
 from x264_rl import X264RLEncoder
@@ -68,7 +70,10 @@ class RLRCEncoderEnv(gym.Env):
                  recall_weight=0.5,     # robust: mix precision/recall
                  action_l2_coef=0.0,    # robust: penalise |delta-QP|
                  action_smooth_coef=0.0,# robust: penalise spatial QP roughness
-                 normalize_progress=True):  # progress/frame_no in [0,1] of episode
+                 normalize_progress=True,
+                 compute_reward=True,
+                 raw_cache_max_frames=100000,
+                 raw_cache_max_bytes=32*1024*1024):
         super().__init__()
         assert frames is not None or frames_provider is not None
         assert reward_mode in ("paper", "robust")
@@ -93,6 +98,15 @@ class RLRCEncoderEnv(gym.Env):
         self.action_l2_coef = float(action_l2_coef)
         self.action_smooth_coef = float(action_smooth_coef)
         self.normalize_progress = bool(normalize_progress)
+        self.compute_reward = bool(compute_reward)
+        if raw_cache_max_frames < 0 or raw_cache_max_bytes < 0:
+            raise ValueError("Negative raw detector cache limit")
+        self.raw_cache_max_frames = int(raw_cache_max_frames)
+        self.raw_cache_max_bytes = int(raw_cache_max_bytes)
+        # Process-local, bound to this detector instance and pixel protocol.
+        # Survives episode resets; reconstructions are NEVER cached as raw labels.
+        self._raw_cache = OrderedDict()
+        self._raw_cache_bytes = 0
 
         self.mb_w = (width + 15) // 16
         self.mb_h = (height + 15) // 16
@@ -142,21 +156,20 @@ class RLRCEncoderEnv(gym.Env):
         """Build the 16-dim global-statistics vector (paper Table 4)."""
         ft = st["next_frame_type"]
         is_i = 1.0 if ft in (X264_TYPE_I, X264_TYPE_IDR, X264_TYPE_KEYFRAME) else 0.0
-        # Episode-relative progress/frame number: avoid absolute counters that
-        # OOD when train windows are short but eval streams are full-length.
-        # Decision is now at the actual analysed picture, including flush.
-        # Fractional progress remains an explicit reproduction assumption.
+        # Actual analysed picture ordinal and fractional progress are distinct.
+        # log1p preserves magnitude without an arbitrary dataset-fitted scale.
+        # These transforms are declared reproduction choices, not author settings.
         if self.normalize_progress:
             prog = st["i_frame_count"] / float(self._ep_len)
-            frame_no = prog
+            frame_no = np.log1p(st["i_frame_count"])  # absolute ordinal, distinct from progress
         else:
             prog = self.t / max(len(self.frames), 1)
             frame_no = self.t / 1000.0
         avg_qp = self.qp_sum / max(self.coded, 1)
         g = np.array([
             st["next_qp"] / 51.0,                       # next frame QP
-            frame_no,                                   # next frame number
-            self.total_bits / 1e5,                     # cumulative bitstream size (declared interpretation)
+            frame_no,                                   # log1p next picture ordinal
+            np.log1p(self.total_bits / max(self.target_bitrate*1000*self._ep_len/self.fps,1.0)), # clip-budget ratio
             st["qp_current"] / 51.0,                    # current frame QP
             avg_qp / 51.0,                              # average QP (running)
             st["pct_i"],                                # % I MB
@@ -169,7 +182,7 @@ class RLRCEncoderEnv(gym.Env):
             prog,                                       # progress
             np.tanh(st["bitrate_error"]),               # bit-rate error
             is_i,                                       # next frame is I
-            np.tanh(st["next_complexity"] / 1500.0),    # next frame complexity
+            np.log1p(max(st["next_complexity"],0.0) / (self.mb_w*self.mb_h)),
         ], dtype=np.float32)
         return g
 
@@ -295,8 +308,12 @@ class RLRCEncoderEnv(gym.Env):
         self.total_bits += st["frame_size"]
         self.qp_sum += st["qp_current"]; self.coded += 1
         self.bitrate_err = np.log((self.total_bits / 1000) / (self.coded / self.fps) / self.target_bitrate)
-        reward, block_reward, extra = self._compute_reward(self.frames[idx], recon, st)
-        if self.reward_mode == "robust": reward += self._action_regulariser()
+        if self.compute_reward:
+            reward, block_reward, extra = self._compute_reward(self.frames[idx], recon, st)
+        else:
+            # Evaluation computes metrics once from recon_history; no discarded YOLO work.
+            reward, block_reward, extra = 0.0, np.zeros_like(self.last_block_reward), {}
+        if self.compute_reward and self.reward_mode == "robust": reward += self._action_regulariser()
         self.last_block_reward = block_reward
         self.episode_reward += reward
         if self.keep_recons: self.recon_history[idx] = (st, recon)
@@ -328,9 +345,20 @@ class RLRCEncoderEnv(gym.Env):
 
         if self.task == "car":
             det = self._get_detector()
-            rgb_raw = i420_to_rgb(raw_yuv, self.width, self.height)
             rgb_rec = i420_to_rgb(recon_yuv, self.width, self.height)
-            b_raw = det.detect(rgb_raw)
+            key = hashlib.sha256(np.ascontiguousarray(raw_yuv).tobytes()).digest()
+            b_raw = self._raw_cache.get(key)
+            info["raw_cache_hit"] = float(b_raw is not None)
+            if b_raw is None:
+                b_raw = np.asarray(det.detect(i420_to_rgb(raw_yuv,self.width,self.height)),np.float32).copy()
+                if self.raw_cache_max_frames and b_raw.nbytes <= self.raw_cache_max_bytes:
+                    b_raw.setflags(write=False)
+                    self._raw_cache[key] = b_raw
+                    self._raw_cache_bytes += b_raw.nbytes
+                    while (len(self._raw_cache)>self.raw_cache_max_frames or
+                           self._raw_cache_bytes>self.raw_cache_max_bytes):
+                        _,old=self._raw_cache.popitem(last=False);self._raw_cache_bytes-=old.nbytes
+            else:self._raw_cache.move_to_end(key)
             b_rec = det.detect(rgb_rec)
             precision, recall = precision_recall(b_raw, b_rec, 0.5)
             info["precision"] = float(precision)

@@ -5,13 +5,22 @@ import os
 import subprocess
 import numpy as np
 
+COLOR_PROTOCOL = "ffmpeg-source-metadata-to-bt601-limited-I420/1"
+
+
+def pixel_filter(width, height, fps):
+    # Auto input matrix/range uses decoder metadata (including BT.709 HD).
+    # Unspecified input metadata retains FFmpeg's fallback; not author-confirmed.
+    return (f"scale={width}:{height}:in_color_matrix=auto:out_color_matrix=bt601:"
+            f"in_range=auto:out_range=tv,fps={fps}")
+
 
 def load_video_i420(path, width=480, height=320, max_frames=None, fps=30):
     """Decode `path` with ffmpeg, scale to (width, height), return list of
     flat I420 uint8 arrays."""
     cmd = [
         os.environ.get("RLRC_FFMPEG","ffmpeg"), "-v", "error", "-i", path,
-        "-vf", f"scale={width}:{height},fps={fps}",
+        "-vf", pixel_filter(width, height, fps),
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
     ]
     raw = subprocess.run(cmd, capture_output=True, check=True).stdout
@@ -29,7 +38,7 @@ def load_window_i420(path, start_sec, n_frames, width=480, height=320, fps=30):
     seek before -i; exact frame alignment is not required for training)."""
     cmd = [
         os.environ.get("RLRC_FFMPEG","ffmpeg"), "-v", "error", "-ss", f"{start_sec:.3f}", "-i", path,
-        "-vf", f"scale={width}:{height},fps={fps}",
+        "-vf", pixel_filter(width, height, fps),
         "-frames:v", str(n_frames),
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
     ]
@@ -139,18 +148,8 @@ def load_image_dir_i420(directory, width=480, height=320, max_frames=None,
 
 
 def load_video_frames_rgb(path, width=480, height=320, max_frames=None, fps=30):
-    """Decode to RGB frames (H,W,3) uint8."""
-    cmd = [
-        os.environ.get("RLRC_FFMPEG","ffmpeg"), "-v", "error", "-i", path,
-        "-vf", f"scale={width}:{height},fps={fps}",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-    ]
-    raw = subprocess.run(cmd, capture_output=True, check=True).stdout
-    fsz = width * height * 3
-    n = len(raw) // fsz
-    if max_frames:
-        n = min(n, max_frames)
-    frames = [np.frombuffer(raw[i * fsz:(i + 1) * fsz], dtype=np.uint8)
-              .reshape(height, width, 3) for i in range(n)]
-    return frames
+    """Use exactly the same colour path as detector training/evaluation."""
+    from yuv import i420_to_rgb
+    return [i420_to_rgb(f,width,height) for f in
+            load_video_i420(path,width,height,max_frames,fps)]
 

@@ -156,7 +156,9 @@ void rlxd_pre_encode_hook( x264_t *h )
     s->mb_width = r->mb_width; s->mb_height = r->mb_height;
     s->next_frame_type = fenc->i_type;
     s->next_qp = (float)x264_ratecontrol_qp(h);
-    s->next_complexity = (float)fenc->i_satd;
+    /* ratecontrol_start -> rc_analyse_slice stores the selected SATD on fdec,
+     * not fenc. Read the already computed value; never rerun RC analysis. */
+    s->next_complexity = h->fdec ? (float)h->fdec->i_satd : 0.f;
     s->i_frame_count = r->frame_count;
     s->bitrate_error = (r->frame_count && r->param.rc.i_bitrate) ?
         logf(rlxd_avg_bitrate(r) / r->param.rc.i_bitrate) : 0.f;
@@ -275,7 +277,7 @@ void rlxd_post_encode_hook( x264_t *h )
         uint8_t *du = r->recon + w * hh;
         uint8_t *dv = du + w * hh / 4;
         int ls = h->fdec->i_stride[0];
-        if( h->fdec->i_plane >= 2 && h->fdec->plane[1] )
+        if( h->fdec->i_plane == 2 && h->fdec->plane[1] )
         {
             int cs = h->fdec->i_stride[1];
             if( ls >= w && ls < 8192 && cs >= w && cs < 8192 )
@@ -436,6 +438,7 @@ int rlxd_encode( rlxd_t *r, const uint8_t *yuv, uint8_t *out_bs, int out_cap,
         r->frame_count++;
         r->total_bits += (int64_t)sz * 8;
         r->stats.frame_size = sz * 8;   /* bits of this coded frame */
+        r->stats.bitrate_error = logf(rlxd_avg_bitrate(r) / r->param.rc.i_bitrate);
     }
 
     /* stats (encoded frame + next-frame lookahead) were captured by the
@@ -472,6 +475,7 @@ int rlxd_flush( rlxd_t *r, uint8_t *out_bs, int out_cap, rlxd_stats_t *stats_out
         r->frame_count++;
         r->total_bits += (int64_t)sz * 8;
         r->stats.frame_size = sz * 8;
+        r->stats.bitrate_error = logf(rlxd_avg_bitrate(r) / r->param.rc.i_bitrate);
         if( stats_out )
             *stats_out = r->stats;
     }

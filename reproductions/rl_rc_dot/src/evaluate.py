@@ -96,7 +96,7 @@ def encode_collect(frames, w, h, bitrate, task, detector, model=None,
     env = RLRCEncoderEnv(frames, w, h, target_bitrate_kbps=bitrate, task=task,
                          act_res=act_res, detector=detector, device=device,
                          use_baseline=False, bypass_hook=vanilla,
-                         reward_mode="paper")
+                         reward_mode="paper", compute_reward=False)
     env.keep_recons = True
     obs, _ = env.reset()
     total_bits = 0
@@ -193,6 +193,8 @@ def encode_collect(frames, w, h, bitrate, task, detector, model=None,
         "independent_decode_verified": True,
         "stream_sha256": hashlib.sha256(stream).hexdigest(),
         "bits": total_bits,
+        "relative_bitrate_error": float(abs(kbps/bitrate-1)),
+        "relative_bitrate_error_x1e3": float(1000*abs(kbps/bitrate-1)),
         "tp": tp_total, "n_pred": n_pred_total, "n_reference": n_gt_total,
         "metric_aggregation": "per-video micro TP/count; declared reproduction choice",
         "empty_pred_frac": float(
@@ -207,7 +209,7 @@ def encode_collect(frames, w, h, bitrate, task, detector, model=None,
 def eval_stream(frames, args, detector, model, act_res, cache=None,
                 stream_path=None):
     """RD curves (baseline vs policy) for one stream; returns dict of lists."""
-    keys = ["kbps", "psnr", "task", "precision", "recall"]
+    keys = ["kbps", "psnr", "task", "precision", "recall", "relative_bitrate_error_x1e3"]
     base = {k: [] for k in keys}
     ours = {k: [] for k in keys}
     max_frames = args.max_frames or None

@@ -43,6 +43,42 @@ def model():
     return m
 
 class LearningContracts(unittest.TestCase):
+    def test_gradient_diagnostics_do_not_modify_gradients(self):
+        from ppo_aux import gradient_diagnostics
+        shared=torch.nn.Linear(2,3);actor=torch.nn.Linear(3,1)
+        hidden=shared(torch.ones(4,2));policy=actor(hidden).square().mean()
+        losses={"policy":policy,"weighted_value":hidden.square().mean(),
+                "weighted_auxiliary":hidden.abs().mean()}
+        params=list(shared.parameters())+list(actor.parameters())
+        result=gradient_diagnostics(losses,list(shared.parameters()),list(actor.parameters()))
+        self.assertTrue(all(p.grad is None for p in params))
+        self.assertGreater(result["policy_actor_norm"],0)
+        self.assertEqual(result["weighted_value_actor_norm"],0)
+        self.assertEqual(result["weighted_auxiliary_actor_norm"],0)
+        policy.backward();self.assertTrue(all(p.grad is not None for p in params))
+
+    def test_state_semantics_without_arbitrary_clip_saturation(self):
+        env=RLRCEncoderEnv([np.zeros(480*320*3//2,np.uint8)]*1200,480,320,
+                            target_bitrate_kbps=200,task="roi")
+        env.total_bits=8_000_000
+        st=dict(next_frame_type=3,i_frame_count=600,next_qp=30,qp_current=30,
+            pct_i=0,pct_p=1,pct_skip=0,psnr=30,ssim=.9,pct_bits_mv=.1,
+            pct_bits_coef=.9,bitrate_error=0,next_complexity=6000)
+        a=env._global_vec(st);st["next_complexity"]=60000;b=env._global_vec(st)
+        self.assertAlmostEqual(float(a[2]),np.log(2),places=6)
+        self.assertAlmostEqual(float(a[15]),np.log(11),places=6)
+        self.assertGreater(b[15],a[15]);self.assertNotEqual(a[1],a[12])
+        self.assertTrue(np.isfinite(b).all())
+
+    def test_limited_range_color_endpoints_and_roundtrip(self):
+        from yuv import i420_to_rgb,rgb_to_i420
+        for level,expected in ((16,0),(235,255)):
+            raw=np.concatenate([np.full(16,level,np.uint8),np.full(8,128,np.uint8)])
+            np.testing.assert_array_equal(i420_to_rgb(raw,4,4),np.full((4,4,3),expected,np.uint8))
+        for color in ((0,0,0),(255,255,255),(255,0,0),(0,255,0),(0,0,255)):
+            rgb=np.full((4,4,3),color,np.uint8)
+            np.testing.assert_allclose(i420_to_rgb(rgb_to_i420(rgb),4,4),rgb,atol=2)
+
     def test_architecture_and_global_path(self):
         m=model();fe=m.policy.features_extractor
         self.assertIsInstance(fe.fc[-1],torch.nn.Tanh)
@@ -68,10 +104,19 @@ class LearningContracts(unittest.TestCase):
 
     def test_real_short_ppo_updates_actor_and_auxiliary(self):
         m=model();actor=m.policy.action_net.weight.detach().clone();aux=m.policy.reward_head[0].weight.detach().clone()
-        m.learn(16)  # CPU unit fixture: 16 transitions, not video training.
+        from train import RolloutDiagnostics
+        class LoggedRollout(RolloutDiagnostics):
+            def _on_rollout_end(self):
+                super()._on_rollout_end()
+                self.recorded=dict(self.logger.name_to_value)
+        callback=LoggedRollout()
+        m.learn(16,callback=callback)  # CPU fixture, not video training.
         self.assertFalse(torch.equal(actor,m.policy.action_net.weight))
         self.assertFalse(torch.equal(aux,m.policy.reward_head[0].weight))
         self.assertTrue(all(torch.isfinite(p).all() for p in m.policy.parameters()))
+        self.assertIn("gradient/policy_shared_norm",m.logger.name_to_value)
+        # SB3 dumps/clears rollout metrics BEFORE train(); inspect at that boundary.
+        self.assertIn("state/g15_std",callback.recorded)
         m.env.close()
 
     def test_old_checkpoint_rejected(self):
@@ -116,6 +161,81 @@ class LearningContracts(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/"src/librlxd.so").is_file(),"Native x264 not built")
 class CausalNativeContracts(unittest.TestCase):
+    def test_raw_cache_preserves_rewards_bits_and_does_not_cache_recons(self):
+        class Detector:
+            def __init__(self):self.calls=0
+            def detect(self,rgb):
+                self.calls+=1;return np.array([[5,5,20,20,.9,2]],np.float32)
+        frames=[np.concatenate([np.full(480*320,64+i%3,np.uint8),np.full(480*320//2,128,np.uint8)]) for i in range(12)]
+        outputs=[]
+        for cache_size in (0,100):
+            det=Detector();env=RLRCEncoderEnv(frames,480,320,task="car",detector=det,
+                act_res=(5,7),lambda_task=20,raw_cache_max_frames=cache_size)
+            episodes=[]
+            try:
+                for repeat in range(2):
+                    env.reset();done=False;rewards=[]
+                    while not done:
+                        _,r,done,_,info=env.step(np.zeros(35,np.float32));rewards.append(r)
+                    episodes.append((rewards,env.total_bits))
+                self.assertEqual(det.calls,48 if cache_size==0 else 27)
+                self.assertLessEqual(len(env._raw_cache),cache_size)
+                outputs.append(episodes)
+            finally:env.close()
+        self.assertEqual(outputs[0],outputs[1])
+
+    def test_raw_cache_limits_are_enforced(self):
+        class Detector:
+            def detect(self,rgb):return np.array([[5,5,20,20,.9,2]],np.float32)
+        frames=[np.concatenate([np.full(480*320,64+i,np.uint8),np.full(480*320//2,128,np.uint8)]) for i in range(12)]
+        env=RLRCEncoderEnv(frames,480,320,task="car",detector=Detector(),act_res=(5,7),
+            raw_cache_max_frames=2,raw_cache_max_bytes=24)
+        try:
+            env.reset();done=False
+            while not done:_,_,done,_,_=env.step(np.zeros(35,np.float32))
+            self.assertLessEqual(len(env._raw_cache),1);self.assertLessEqual(env._raw_cache_bytes,24)
+        finally:env.close()
+
+    def test_actual_selected_complexity_and_post_picture_budget(self):
+        rng=np.random.default_rng(73);base=rng.integers(16,236,(320,480),dtype=np.uint8)
+        frames=[np.concatenate([np.roll(base,i,axis=1).ravel(),np.full(480*320//2,128,np.uint8)]) for i in range(24)]
+        env=RLRCEncoderEnv(frames,480,320,task="roi",act_res=(5,7));env.keep_recons=True
+        values=[];original=env._observe_decision
+        def observe(st):values.append(st["next_complexity"]);return original(st)
+        env._observe_decision=observe
+        try:
+            obs,_=env.reset();done=False
+            while not done:
+                obs,_,done,_,info=env.step(np.zeros(35,np.float32))
+                st=env.recon_history[info["picture"]][0]
+                self.assertAlmostEqual(st["bitrate_error"],info["bitrate_error"],places=5)
+            self.assertEqual(len(values),24);self.assertTrue(all(x>0 for x in values))
+            self.assertGreater(np.std(values),1)
+        finally:env.close()
+
+    def test_video_conversion_honours_bt709_metadata(self):
+        import shutil
+        from video import load_video_i420,pixel_filter
+        from yuv import i420_to_rgb
+        ffmpeg=os.environ.get("RLRC_FFMPEG") or shutil.which("ffmpeg")
+        if ffmpeg is None:
+            import imageio_ffmpeg
+            ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
+        os.environ["RLRC_FFMPEG"]=ffmpeg
+        w,h=16,16
+        raw=np.concatenate([np.full(w*h,100,np.uint8),np.full(w*h//4,90,np.uint8),np.full(w*h//4,200,np.uint8)])
+        with tempfile.TemporaryDirectory() as td:
+            video=Path(td)/"color.mkv"
+            subprocess.run([ffmpeg,"-v","error","-f","rawvideo","-pix_fmt","yuv420p","-s",f"{w}x{h}",
+                "-r","30","-i","-","-frames:v","4","-c:v","ffv1","-colorspace","bt709","-color_range","tv",str(video)],input=raw.tobytes()*4,check=True)
+            frames=load_video_i420(str(video),w,h)
+            reference=subprocess.check_output([ffmpeg,"-v","error","-i",str(video),"-vf",pixel_filter(w,h,30),
+                "-pix_fmt","rgb24","-f","rawvideo","-"])
+            expected=np.frombuffer(reference,np.uint8).reshape(-1,h,w,3)
+            self.assertGreater(len(frames),0);self.assertEqual(len(frames),len(expected))
+            np.testing.assert_allclose(i420_to_rgb(frames[0],w,h),expected[0],atol=2)
+            self.assertFalse(np.array_equal(frames[0],raw))
+
     def test_two_paused_encoder_owners_are_isolated(self):
         frames=[np.full(480*320*3//2,128,np.uint8) for _ in range(12)]
         a=RLRCEncoderEnv(frames,480,320,task="roi",act_res=(5,7))
@@ -136,12 +256,15 @@ class CausalNativeContracts(unittest.TestCase):
             ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
         os.environ["RLRC_FFMPEG"]=ffmpeg
         class Detector:
-            def detect(self,rgb):return np.array([[5,5,20,20,.9,2]],np.float32)
+            def __init__(self):self.calls=0
+            def detect(self,rgb):self.calls+=1;return np.array([[5,5,20,20,.9,2]],np.float32)
         class Policy:
             def predict(self,obs,deterministic=True):return np.zeros(35,np.float32),None
         frames=[np.concatenate([np.full(480*320,64+i,np.uint8),np.full(480*320//2,128,np.uint8)]) for i in range(16)]
         for policy in (None,Policy()):
-            r=evaluate.encode_collect(frames,480,320,120,"car",Detector(),model=policy,device="cpu")
+            det=Detector()
+            r=evaluate.encode_collect(frames,480,320,120,"car",det,model=policy,device="cpu")
+            self.assertEqual(det.calls,32)  # raw + recon once; no discarded env reward
             self.assertTrue(r["independent_decode_verified"])
             self.assertEqual(r["n_frames"],16)
             self.assertEqual((r["precision"],r["recall"]),(1.,1.))
@@ -157,7 +280,8 @@ class CausalNativeContracts(unittest.TestCase):
         try:
             obs,_=env.reset()
             for i in range(n):
-                self.assertAlmostEqual(float(obs["global"][1]),i/n,places=6)
+                self.assertAlmostEqual(float(obs["global"][1]),np.log1p(i),places=6)
+                self.assertAlmostEqual(float(obs["global"][12]),i/n,places=6)
                 action=np.full(35,np.arctanh(.5) if i in targets else 0,np.float32)
                 obs,r,done,_,info=env.step(action)
                 self.assertEqual(info["picture"],i);self.assertEqual(done,i==n-1)

@@ -37,6 +37,8 @@ Raw future GT/detection/outcomes never enter the decision state. Normal encoder
 lookahead remains available. The bridge is our implementation, not an author patch.
 
 `next_qp` now reads x264's actual selected frame QP, not last-QP-by-type.
+Selected complexity now reads `fdec->i_satd`, populated by x264 RC analysis;
+`fenc->i_satd` was never populated on the tested path. No extra RC analysis is run.
 `intra_cost` reads true intra cost, not inter cost. Energy calls x264's native
 AC-energy routine and restores the frame pixel statistics it temporarily touches.
 The energy interpretation is declared; the paper does not identify its exact C field.
@@ -63,17 +65,44 @@ These are NOT claimed to match unpublished settings:
 | x264 `0480cb0`, no B frames, one encoder thread, ABR, 8-bit I420, 30 fps | Revision, full parameter dump, threading and reordering |
 | Action 5x7, tanh x12, bilinear interpolation; conv widths 16/32/32, spatial FC128 | Exact action range/resolution/transformation and all hidden dimensions |
 | Legacy YOLOv5 v7.0 `915bbf2`, public yolov5n.pt SHA `4f180cf23ba0717ada0badd6c685026d73d48f184d00fc159c2641284b2ac0a3`, conf .25, NMS .45, input640/maxDet300 | Exact detector revision/weights/thresholds/preprocessing |
-| Upstream YUV->RGB arithmetic and FFmpeg resize retained | Exact colour matrix/range/scaling; the helper's old limited-range comment was not proof of a correct limited-range conversion |
-| Native AC energy, source feature normalizers; progress=picture_index/stream_length, cumulative bitstream-size interpretation | Feature definitions, normalization and time convention |
+| FFmpeg converts from input matrix/range metadata to BT.601 limited I420; detector RGB expands limited range consistently | Exact author colour/scaling settings; unspecified input metadata still uses FFmpeg's fallback |
+| Native AC energy; per-MB z-score; log1p picture ordinal, cumulative bits/whole-clip target budget, SATD/MB; fractional progress retained separately | Feature definitions, normalization and time convention |
 | IoU .5 greedy one-to-one box matching; assign local precision by prediction centre; empty block=0, empty/empty frame Precision=1 | Block attribution and empty-case conventions |
 | Per-video micro P/R, mean frame PSNR; upstream linear log-rate BD helper, report valid/NA counts | Exact aggregation/interpolator and treatment of nonmonotonic curves |
-| Evaluation Gaussian mean/mode (`deterministic=True`); minimum finite mean Val Precision BD over every available Val video | Inference and checkpoint-selection protocol |
+| Linear actor/critic heads on the shared latent, two-FC auxiliary head; evaluation Gaussian mean/mode (`deterministic=True`); minimum finite mean Val Precision BD over every available Val video | Head depth/width, inference and checkpoint-selection protocol |
 | Full streams, uniform per-episode integer bitrate50..200, seed0, five evaluation targets50/80/120/160/200 | Frame windows, sampling, exact rate knots and seeds |
 
 The primary metric is Precision BD-rate vs native x264, accompanied by Recall,
 PSNR and actual bitrate. A paper-like saving is an observed outcome, never an
 acceptance rule or tuning target. NA cases and nonmonotonic curves are disclosed.
 Do not change these choices based on Test outcomes.
+
+## Audit corrections before training
+
+Schema `/2` intentionally rejects checkpoints/preflight from `/1`; changed
+observation and colour semantics require a fresh training run. Reward, PPO,
+Gaussian action mapping, auxiliary targets/coefficient and BD interpolation/
+selection rules are unchanged. No claim is made that deeper heads or a changed
+critic coefficient would be closer to unpublished author settings.
+
+Evaluation disables the environment's discarded reward computation: raw and
+reconstructed images are detected once each, or only recon is detected when
+the raw cache is available. Training retains both required inputs but memoizes
+raw detections by exact I420-content SHA per fixed detector instance. The cache
+survives resets and is bounded by 100,000 entries and 32 MiB of array payload
+per worker (Python key/container overhead is additional); eviction changes
+runtime only. Reconstruction detections are never reused as raw labels.
+
+Each rollout logs task/budget/action/cache statistics and the min/max/std of
+all global features. Each update records weighted policy/value/auxiliary shared
+gradient norms and cosine alignment on its FIRST minibatch, before clipping.
+These frozen diagnostics do not describe every executed Adam step and are not
+proof of gradient domination or successful learning. They use autograd.grad
+without changing optimizer state or the usual PPO backward/clip/step.
+
+Evaluation points additionally expose `abs(actual_kbps/target_kbps - 1)` and
+that quantity times 1000. This definition is explicit; identical aggregation
+to the paper's bit-rate error tables is not asserted.
 
 ## Dataset identity
 

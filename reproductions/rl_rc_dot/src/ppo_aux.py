@@ -22,6 +22,27 @@ from stable_baselines3.common.utils import explained_variance
 from stable_baselines3.common.vec_env.base_vec_env import VecEnvWrapper
 
 
+def gradient_diagnostics(losses, shared_parameters, actor_parameters):
+    """Frozen pre-clip first-minibatch pressure, not a convergence conclusion.
+
+    autograd.grad leaves .grad and optimizer state untouched. Only diagnostics;
+    the usual backward/clip/step below still executes the unmodified PPO loss.
+    """
+    parameters=list(shared_parameters)+list(actor_parameters)
+    n_shared=sum(p.numel() for p in shared_parameters);vectors={};metrics={}
+    for name,loss in losses.items():
+        gradients=th.autograd.grad(loss,parameters,retain_graph=True,allow_unused=True)
+        vector=th.cat([(th.zeros_like(p) if g is None else g).detach().flatten()
+                       for p,g in zip(parameters,gradients)])
+        vectors[name]=vector[:n_shared]
+        metrics[name+"_shared_norm"]=float(vector[:n_shared].norm())
+        metrics[name+"_actor_norm"]=float(vector[n_shared:].norm())
+    for name in ("weighted_value","weighted_auxiliary"):
+        metrics[name+"_shared_cosine_with_policy"]=float(F.cosine_similarity(
+            vectors[name],vectors["policy"],dim=0))
+    return metrics
+
+
 class BlockRewardVecWrapper(VecEnvWrapper):
     """Captures ``info['block_reward']`` of the most recent step per env."""
 
@@ -159,6 +180,7 @@ class AuxPPO(PPO):
         entropy_losses, pg_losses, value_losses, aux_losses = [], [], [], []
         clip_fractions = []
         continue_training = True
+        measured_gradients = False
 
         for epoch in range(self.n_epochs):
             approx_kl_divs = []
@@ -203,6 +225,17 @@ class AuxPPO(PPO):
                 loss = (policy_loss + self.ent_coef * entropy_loss
                         + self.vf_coef * value_loss
                         + self.aux_loss_coef * aux_loss)
+
+                if not measured_gradients:
+                    diagnostics=gradient_diagnostics(
+                        {"policy":policy_loss,"weighted_value":self.vf_coef*value_loss,
+                         "weighted_auxiliary":self.aux_loss_coef*aux_loss},
+                        list(self.policy.features_extractor.parameters()),
+                        list(self.policy.action_net.parameters()))
+                    for key,value in diagnostics.items():self.logger.record("gradient/"+key,value)
+                    self.logger.record("train/aux_target_nonzero_fraction",float((block_rewards!=0).float().mean()))
+                    self.logger.record("train/aux_prediction_abs_mean",float(pred.detach().abs().mean()))
+                    measured_gradients = True
 
                 with th.no_grad():
                     log_ratio = log_prob - rollout_data.old_log_prob
