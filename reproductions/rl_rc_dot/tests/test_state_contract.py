@@ -41,23 +41,29 @@ class TestEncoderStateContract(unittest.TestCase):
         frames = _frames(32)
         enc = X264RLEncoder(W, H, 30, 1, 120, "medium", hook=True)
         zero = np.zeros((enc.mb_height, enc.mb_width), np.float32)
-        psnrs, types, energies, intras = [], [], [], []
+        psnrs, ssims, types, energies, intras, props, invqs = [], [], [], [], [], [], []
         for f in frames:
             enc.set_delta_qp(zero)
             out, st, recon = enc.encode(f)
             if st is None:
                 continue
             psnrs.append(st["psnr"])
+            ssims.append(st["ssim"])
             types.append(st["next_frame_type"])
             energies.append(st["energy"].ravel().copy())
             intras.append(st["intra_cost"].ravel().copy())
+            props.append(st["propagate_cost"].ravel().copy())
+            invqs.append(st["inv_qscale"].ravel().copy())
         for out, st, recon in enc.flush():
             if st is None:
                 continue
             psnrs.append(st["psnr"])
+            ssims.append(st["ssim"])
             types.append(st["next_frame_type"])
             energies.append(st["energy"].ravel().copy())
             intras.append(st["intra_cost"].ravel().copy())
+            props.append(st["propagate_cost"].ravel().copy())
+            invqs.append(st["inv_qscale"].ravel().copy())
         enc.close()
 
         self.assertGreater(len(psnrs), 8)
@@ -66,6 +72,16 @@ class TestEncoderStateContract(unittest.TestCase):
         self.assertTrue(np.all(p > 5.0), f"PSNR still degenerate: {p[:5]}")
         self.assertTrue(np.all(p < 60.0), f"PSNR implausible: {p[:5]}")
         self.assertGreater(p.std(), 0.01)
+
+        # Native SSIM must be computed (previously zeroed when i_log_level < LOG_INFO).
+        s = np.asarray(ssims, float)
+        self.assertTrue(np.all(s > 0.1), f"SSIM still degenerate: {s[:5]}")
+        self.assertTrue(np.all(s <= 1.0), f"SSIM out of range: {s[:5]}")
+        self.assertGreater(s.std(), 1e-4)
+
+        # propagate_cost and inv_qscale must also be populated across the sequence.
+        self.assertGreater(np.stack(props).std(), 1e-3, "propagate_cost degenerate")
+        self.assertGreater(np.stack(invqs).std(), 1e-4, "inv_qscale degenerate")
 
         # next_frame_type must not be stuck on AUTO (0)
         tset = set(int(x) for x in types if x is not None)

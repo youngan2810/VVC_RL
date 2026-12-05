@@ -38,7 +38,8 @@ class Tiny(gym.Env):
 def model():
     e=BlockRewardVecWrapper(DummyVecEnv([Tiny]),(20,30))
     m=AuxPPO("MultiInputPolicy",e,n_steps=8,batch_size=4,n_epochs=1,device="cpu",seed=19,
-        policy_kwargs={"features_extractor_class":StatsCNNExtractor,"net_arch":[]})
+        policy_kwargs={"features_extractor_class":StatsCNNExtractor,
+            "net_arch":{"pi":[64,64],"vf":[64,64]}})
     m.paper_binding={"schema":SCHEMA,"source":source_binding(),"test_fixture":True}
     return m
 
@@ -111,8 +112,10 @@ class LearningContracts(unittest.TestCase):
             pct_bits_coef=.9,bitrate_error=0,next_complexity=6000)
         a=env._global_vec(st);st["next_complexity"]=60000;b=env._global_vec(st)
         self.assertAlmostEqual(float(a[2]),np.log(2),places=6)
-        self.assertAlmostEqual(float(a[15]),np.log(11),places=6)
+        self.assertAlmostEqual(float(a[15]),np.log(11)/8.0,places=6)
+        self.assertAlmostEqual(float(a[1]),np.log1p(600)/8.0,places=6)
         self.assertGreater(b[15],a[15]);self.assertNotEqual(a[1],a[12])
+        self.assertLessEqual(float(np.abs(a).max()),1.5)
         self.assertTrue(np.isfinite(b).all())
 
     def test_limited_range_color_endpoints_and_roundtrip(self):
@@ -127,11 +130,57 @@ class LearningContracts(unittest.TestCase):
     def test_architecture_and_global_path(self):
         m=model();fe=m.policy.features_extractor
         self.assertIsInstance(fe.fc[-1],torch.nn.Tanh)
-        self.assertEqual(fe.spatial_fc[0].in_features,32*19*29)
+        self.assertIsInstance(fe.fc[-2],torch.nn.LayerNorm)
+        self.assertIsInstance(fe.spatial_fc[-2],torch.nn.LayerNorm)
+        self.assertEqual(fe.spatial_fc[0].in_features,16*19*29)
         x={"mb":torch.zeros(2,4,20,30),"global":torch.zeros(2,16)}
         a=fe(x);x["global"][1]=1;b=fe(x)
         self.assertFalse(torch.equal(b[0],b[1]));self.assertTrue(torch.all(b.abs()<=1))
         m.env.close()
+
+    def test_high_return_scale_preserves_tanh_gradients_across_updates(self):
+        """Regression guard for the Kaggle V2 Update-2 shared-trunk Tanh collapse."""
+        from stable_baselines3.common.vec_env import VecMonitor, VecNormalize
+        from train import _export_vecnorm, _restore_vecnorm
+        class HighReturnEnv(gym.Env):
+            observation_space = spaces.Dict({"mb":spaces.Box(-10,10,(4,20,30),np.float32),
+                                             "global":spaces.Box(-10,10,(16,),np.float32)})
+            action_space = spaces.Box(-10,10,(35,),np.float32)
+            def reset(self,seed=None,options=None):
+                super().reset(seed=seed);self.t=0;self.rng=np.random.default_rng(7)
+                return self._obs(),{}
+            def _obs(self):
+                return {"mb":self.rng.standard_normal((4,20,30)).astype(np.float32),
+                        "global":np.linspace(0.1,0.9,16,dtype=np.float32)}
+            def step(self,a):
+                self.t+=1
+                # Realistic Kaggle scale: r ~ 14/step over long episodes (G_t ~ 1000).
+                r = 14.0 - 0.1 * float(np.mean(np.square(np.tanh(a))))
+                br = np.zeros((20,30),np.float32); br[8:12,10:18] = 1.0
+                return self._obs(),r,self.t==256,False,{"block_reward":br}
+        base = DummyVecEnv([HighReturnEnv])
+        vn = VecNormalize(VecMonitor(base),norm_obs=False,norm_reward=True,clip_reward=10.0,gamma=0.99)
+        env = BlockRewardVecWrapper(vn,(20,30))
+        m = AuxPPO("MultiInputPolicy",env,n_steps=128,batch_size=32,n_epochs=10,device="cpu",seed=11,
+            policy_kwargs={"features_extractor_class":StatsCNNExtractor,
+                "features_extractor_kwargs":{"latent_dim":64},
+                "net_arch":{"pi":[64,64],"vf":[64,64]}},
+            aux_loss_coef=0.1,mb_shape=(20,30))
+        try:
+            m.learn(384)  # 3 full 10-epoch PPO updates
+            vals = m.logger.name_to_value
+            self.assertLess(vals["train/latent_tanh_sat_frac"], 0.25)
+            self.assertGreater(vals["train/latent_std"], 0.05)
+            self.assertGreater(vals["gradient/policy_shared_norm"], 1e-3)
+            self.assertGreater(vals["gradient/weighted_auxiliary_shared_norm"], 1e-4)
+            exported = _export_vecnorm(env)
+            self.assertGreater(exported["var"], 10.0)
+            vn2 = VecNormalize(DummyVecEnv([HighReturnEnv]),norm_obs=False,norm_reward=True)
+            _restore_vecnorm(vn2, exported)
+            self.assertAlmostEqual(vn2.ret_rms.var, exported["var"])
+            vn2.close()
+        finally:
+            env.close()
 
     def test_log_probability_and_save_reload(self):
         m=model();o=m.env.reset();x,_=m.policy.obs_to_tensor(o)
@@ -160,8 +209,10 @@ class LearningContracts(unittest.TestCase):
         self.assertFalse(torch.equal(aux,m.policy.reward_head[0].weight))
         self.assertTrue(all(torch.isfinite(p).all() for p in m.policy.parameters()))
         self.assertIn("gradient/policy_shared_norm",m.logger.name_to_value)
+        self.assertIn("train/latent_tanh_sat_frac",m.logger.name_to_value)
         # SB3 dumps/clears rollout metrics BEFORE train(); inspect at that boundary.
         self.assertIn("state/g15_std",callback.recorded)
+        self.assertIn("state/mb3_std",callback.recorded)
         m.env.close()
 
     def test_old_checkpoint_rejected(self):
@@ -202,7 +253,9 @@ class LearningContracts(unittest.TestCase):
         self.assertEqual(precision_recall(b,duplicate),(.5,1.))
         self.assertEqual(precision_recall(np.empty((0,6)),np.empty((0,6))),(1.,1.))
         br=detection_reward_per_block(b,duplicate,30,20,480,320)
-        self.assertEqual(br[0,0],.5);self.assertEqual(np.count_nonzero(br),1)
+        # Box [0,0,20,20] covers pixels across 2x2 macro-blocks (0..1, 0..1).
+        np.testing.assert_allclose(br[0:2,0:2],.5)
+        self.assertEqual(np.count_nonzero(br),4)
 
 @unittest.skipUnless((ROOT/"src/librlxd.so").is_file(),"Native x264 not built")
 class CausalNativeContracts(unittest.TestCase):
@@ -228,6 +281,28 @@ class CausalNativeContracts(unittest.TestCase):
                 outputs.append(episodes)
             finally:env.close()
         self.assertEqual(outputs[0],outputs[1])
+
+    def test_shared_disk_raw_cache_hits_on_fresh_worker(self):
+        class Detector:
+            def __init__(self):self.calls=0
+            def detect(self,rgb):
+                self.calls+=1;return np.array([[5,5,20,20,.9,2]],np.float32)
+        frames=[np.concatenate([np.full(480*320,64+i,np.uint8),np.full(480*320//2,128,np.uint8)]) for i in range(12)]
+        with tempfile.TemporaryDirectory() as td:
+            d1=Detector();e1=RLRCEncoderEnv(frames,480,320,task="car",detector=d1,act_res=(5,7),lambda_task=20,raw_cache_dir=td)
+            try:
+                e1.reset();done=False;r1=[]
+                while not done:_,r,done,_,_=e1.step(np.zeros(35,np.float32));r1.append(r)
+                self.assertEqual(d1.calls,24)
+            finally:e1.close()
+            d2=Detector();e2=RLRCEncoderEnv(frames,480,320,task="car",detector=d2,act_res=(5,7),lambda_task=20,raw_cache_dir=td)
+            try:
+                e2.reset();done=False;r2=[];hits=[]
+                while not done:_,r,done,_,info=e2.step(np.zeros(35,np.float32));r2.append(r);hits.append(info["raw_cache_hit"])
+                self.assertEqual(d2.calls,12)  # recon only; 100% raw hits from disk
+                self.assertTrue(all(h==1.0 for h in hits))
+                self.assertEqual(r1,r2)
+            finally:e2.close()
 
     def test_raw_cache_limits_are_enforced(self):
         class Detector:
@@ -325,7 +400,7 @@ class CausalNativeContracts(unittest.TestCase):
         try:
             obs,_=env.reset()
             for i in range(n):
-                self.assertAlmostEqual(float(obs["global"][1]),np.log1p(i),places=6)
+                self.assertAlmostEqual(float(obs["global"][1]),np.log1p(i)/8.0,places=6)
                 self.assertAlmostEqual(float(obs["global"][12]),i/n,places=6)
                 action=np.full(35,np.arctanh(.5) if i in targets else 0,np.float32)
                 obs,r,done,_,info=env.step(action)

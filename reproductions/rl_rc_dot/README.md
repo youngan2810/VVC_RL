@@ -12,15 +12,20 @@ Reference: Gadot et al., arXiv:2501.12216v2 (21 pages), local PDF SHA256
 ## Paper-defined elements
 
 * x264 medium, lookahead 10, 480x320, 16x16 MBs, target range 50-200 kbps.
-* Figure 7: three Conv/ReLU layers -> spatial FC/ReLU -> concatenate global
-  statistics -> shared FC64/Tanh -> diagonal-Gaussian policy/value/reward heads.
+* Figure 7: three compact Conv/ReLU layers (3x3/4x4, stride 1) -> spatial
+  FC/LayerNorm/ReLU -> concatenate global statistics -> shared FC64/LayerNorm/Tanh
+  -> three distinct FC networks (SB3 default actor `pi=[64,64]`, critic `vf=[64,64]`,
+  and two-FC macro-block reward head; Appendix 7.1.2).
 * Reward: `-|log(cumulative_average_kbps/target)| + 20 * Precision`.
   Raw-frame detector outputs are pseudo-GT. No human GT is used.
 * Plain per-block auxiliary MSE with coefficient 0.1; no positive-target weighting.
 * Pinned SB3 PPO defaults: LR 3e-4, 2048 steps/env, batch 64, 10 epochs,
-  clip 0.2, gamma .99, GAE .95, no KL early-stop or LR schedule.
-  No VecNormalize reward wrapper. The historical SB3 version is unknown;
-  our chosen version is 2.7.1, not asserted to be the authors' version.
+  clip 0.2, gamma .99, GAE .95, `net_arch=dict(pi=[64,64], vf=[64,64])`, no KL
+  early-stop or LR schedule. Training wraps reward-only `VecNormalize(norm_obs=False,
+  norm_reward=True, clip_reward=10.0, gamma=0.99)` to keep return scale O(1) while
+  preserving exact `lambda=20` and leaving inference unaffected (`norm_obs=False`).
+  The historical SB3 version is unknown; our chosen version is 2.7.1, not asserted
+  to be the authors' version.
 * Formal budget: 8 environments, 20 million picture decisions. Session limits
   stop between complete updates without changing that global horizon.
 
@@ -39,6 +44,9 @@ lookahead remains available. The bridge is our implementation, not an author pat
 `next_qp` now reads x264's actual selected frame QP, not last-QP-by-type.
 Selected complexity now reads `fdec->i_satd`, populated by x264 RC analysis;
 `fenc->i_satd` was never populated on the tested path. No extra RC analysis is run.
+`rlxd_open` now keeps `i_log_level = X264_LOG_INFO` with a silent `pf_log`
+callback so x264 natively computes both `b_psnr` and `b_ssim` (x264 silently
+disabled both whenever `i_log_level < X264_LOG_INFO`, leaving `g9/ssim == 0`).
 `intra_cost` reads true intra cost, not inter cost. Energy calls x264's native
 AC-energy routine and restores the frame pixel statistics it temporarily touches.
 The energy interpretation is declared; the paper does not identify its exact C field.
@@ -63,13 +71,13 @@ These are NOT claimed to match unpublished settings:
 | Choice in this branch | Author detail still needed |
 | --- | --- |
 | x264 `0480cb0`, no B frames, one encoder thread, ABR, 8-bit I420, 30 fps | Revision, full parameter dump, threading and reordering |
-| Action 5x7, tanh x12, bilinear interpolation; conv widths 16/32/32, spatial FC128 | Exact action range/resolution/transformation and all hidden dimensions |
+| Action 5x7, tanh x12, bilinear interpolation; conv widths 16/32/16, spatial FC128+LN, shared FC64+LN+Tanh | Exact action range/resolution/transformation and all hidden dimensions |
 | Legacy YOLOv5 v7.0 `915bbf2`, public yolov5n.pt SHA `4f180cf23ba0717ada0badd6c685026d73d48f184d00fc159c2641284b2ac0a3`, conf .25, NMS .45, input640/maxDet300 | Exact detector revision/weights/thresholds/preprocessing |
 | FFmpeg converts from input matrix/range metadata to BT.601 limited I420; detector RGB expands limited range consistently | Exact author colour/scaling settings; unspecified input metadata still uses FFmpeg's fallback |
-| Native AC energy; per-MB z-score; log1p picture ordinal, cumulative bits/whole-clip target budget, SATD/MB; fractional progress retained separately | Feature definitions, normalization and time convention |
-| IoU .5 greedy one-to-one box matching; assign local precision by prediction centre; empty block=0, empty/empty frame Precision=1 | Block attribution and empty-case conventions |
+| Native AC energy; per-MB z-score; `log1p(ordinal)/8`, cumulative bits/whole-clip target budget, `log1p(SATD/MB)/8`; fractional progress retained separately | Feature definitions, normalization and time convention |
+| IoU .5 greedy one-to-one box matching; assign local precision to all MBs overlapped by each predicted box; empty block=0, empty/empty frame Precision=1 | Block attribution and empty-case conventions |
 | Per-video micro P/R, mean frame PSNR; upstream linear log-rate BD helper, report valid/NA counts | Exact aggregation/interpolator and treatment of nonmonotonic curves |
-| Linear actor/critic heads on the shared latent, two-FC auxiliary head; evaluation Gaussian mean/mode (`deterministic=True`); minimum finite mean Val Precision BD over every available Val video | Head depth/width, inference and checkpoint-selection protocol |
+| SB3 default `pi=[64,64]` / `vf=[64,64]` heads + two-FC auxiliary head on the shared latent; reward-only `VecNormalize` during training; evaluation Gaussian mean/mode (`deterministic=True`); minimum finite mean Val Precision BD over every available Val video | Head depth/width, return scaling, inference and checkpoint-selection protocol |
 | Full streams, uniform per-episode integer bitrate50..200, seed0, five evaluation targets50/80/120/160/200 | Frame windows, sampling, exact rate knots and seeds |
 
 The primary metric is Precision BD-rate vs native x264, accompanied by Recall,
@@ -77,28 +85,43 @@ PSNR and actual bitrate. A paper-like saving is an observed outcome, never an
 acceptance rule or tuning target. NA cases and nonmonotonic curves are disclosed.
 Do not change these choices based on Test outcomes.
 
-## Audit corrections before training
+## Audit corrections before training (Schema `/3`)
 
-Schema `/2` intentionally rejects checkpoints/preflight from `/1`; changed
-observation and colour semantics require a fresh training run. Reward, PPO,
-Gaussian action mapping, auxiliary targets/coefficient and BD interpolation/
-selection rules are unchanged. No claim is made that deeper heads or a changed
-critic coefficient would be closer to unpublished author settings.
+Schema `/3` intentionally rejects checkpoints/preflight from `/1` and `/2` after
+diagnosing two fatal bugs in the real 2-update Kaggle `/2` run:
+
+1. **100% shared-trunk `FC64 + Tanh` saturation by Update 2:** With unnormalized
+   returns (~1,000, `value_loss ~ 48,000`), `net_arch=[]` (linear critic directly
+   on `FC64 + Tanh`) and an unnormalized 17,632-input `spatial_fc`, Update 1 sent
+   `weighted_value_shared_norm = 9,360` into `FC64 + Tanh`, pinning 64/64 latent
+   units to `±1.000000` (`tanh'(z) ~ 0`, `policy_shared_norm = 9.3e-8`,
+   `weighted_auxiliary_shared_norm = 1.6e-9`). Schema `/3` fixes all three
+   compounding causes while staying faithful to Paper Appendix 7.1.2 & 7.7:
+   * Restores SB3 PPO default distinct MLP heads `net_arch={"pi":[64,64],"vf":[64,64]}`.
+   * Uses compact CNN widths `16/32/16` + `LayerNorm` before `ReLU`/`Tanh` + ortho init.
+   * Wraps training with reward-only `VecNormalize(norm_obs=False, norm_reward=True)`
+     (persisted inside checkpoints via `paper_vecnorm`; inference unchanged).
+   * Scales `g1` and `g15` by `/8` so all 16 global features sit in `[-1, ~1.2]`.
+2. **Dead `g9` (`SSIM == 0.0`) feature:** `x264` disabled both `b_psnr` and
+   `b_ssim` because `rlxd_open` set `i_log_level = X264_LOG_ERROR`. Schema `/3`
+   uses `X264_LOG_INFO` with a no-op log callback `rlxd_log_noop`.
+3. **Dense block-level auxiliary precision & faster runtime:** `detection_reward_per_block`
+   attributes each predicted box to all macro-blocks it overlaps (Sec. 5.1).
+   `train.py` shares a disk `raw_det_cache` across all 8 workers and resumes,
+   supports optional `--yuv-cache-dir` (e.g. `/tmp/yuv_cache`), and `build_native.py`
+   enables `nasm` ASM automatically on Linux when `nasm` is installed.
 
 Evaluation disables the environment's discarded reward computation: raw and
 reconstructed images are detected once each, or only recon is detected when
-the raw cache is available. Training retains both required inputs but memoizes
-raw detections by exact I420-content SHA per fixed detector instance. The cache
-survives resets and is bounded by 100,000 entries and 32 MiB of array payload
-per worker (Python key/container overhead is additional); eviction changes
-runtime only. Reconstruction detections are never reused as raw labels.
+the raw cache is available. Training retains both required inputs and memoizes
+raw detections by exact I420-content SHA in memory and in a shared per-run disk
+cache. Reconstruction detections are never reused as raw labels.
 
-Each rollout logs task/budget/action/cache statistics and the min/max/std of
-all global features. Each update records weighted policy/value/auxiliary shared
-gradient norms and cosine alignment on its FIRST minibatch, before clipping.
-These frozen diagnostics do not describe every executed Adam step and are not
-proof of gradient domination or successful learning. They use autograd.grad
-without changing optimizer state or the usual PPO backward/clip/step.
+Each rollout logs task/budget/action/cache statistics, min/max/std of all 16
+global features, and std of all 4 per-MB channels. Each update records weighted
+policy/value/auxiliary shared gradient norms, cosine alignment, and
+`train/latent_tanh_sat_frac` / `train/latent_std` on its FIRST minibatch before
+clipping, without altering optimizer state or the PPO step.
 
 Evaluation points additionally expose `abs(actual_kbps/target_kbps - 1)` and
 that quantity times 1000. This definition is explicit; identical aggregation

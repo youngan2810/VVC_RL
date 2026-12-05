@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -45,6 +46,8 @@ def prepare_source(source, pin=X264, remote=X264_REMOTE, expected_tree=X264_TREE
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--disable-asm", action="store_true",
+                    help="Force --disable-asm even when nasm is available")
     args = ap.parse_args()
     if not sys.platform.startswith("linux"): raise RuntimeError("Production build requires Linux")
     source = ROOT / "third_party/x264"
@@ -65,8 +68,12 @@ def main():
         subprocess.run(["git", "apply", "--cached", str(patch)], cwd=source, env=env, check=True)
         if subprocess.run(["git", "diff", "--exit-code"], cwd=source, env=env, capture_output=True).returncode:
             raise ValueError("x264 tracked source differs from pin + declared patch")
-    run("./configure", "--enable-static", "--disable-shared", "--enable-pic",
-        "--disable-cli", "--disable-asm", "--disable-opencl", "--bit-depth=8", "--chroma-format=420", cwd=source)
+    use_asm = (not args.disable_asm) and bool(shutil.which("nasm"))
+    cfg = ["./configure", "--enable-static", "--disable-shared", "--enable-pic",
+           "--disable-cli", "--disable-opencl", "--bit-depth=8", "--chroma-format=420"]
+    if not use_asm:
+        cfg.append("--disable-asm")
+    run(*cfg, cwd=source)
     run("make", "-j", args.jobs, cwd=source)
     binary = ROOT / "src/librlxd.so"
     run("gcc", "-shared", "-fPIC", "-O2", "-DHIGH_BIT_DEPTH=0", "-DBIT_DEPTH=8",
@@ -74,6 +81,6 @@ def main():
         "-lpthread", "-lm", "-o", binary)
     atomic(ROOT / "third_party/TOOLCHAIN.json", {"x264_commit": X264,
         "patch_sha256": sha(patch), "wrapper_sha256": sha(ROOT / "src/x264_rl.c"),
-        "binary_sha256": sha(binary), "asm": False, "bitdepth": 8})
+        "binary_sha256": sha(binary), "asm": bool(use_asm), "bitdepth": 8})
 
 if __name__ == "__main__": main()

@@ -1,8 +1,10 @@
 """Video loading utilities: decode any video to a list of I420 frames."""
 import glob
+import hashlib
 import json
 import os
 import subprocess
+from pathlib import Path
 import numpy as np
 
 COLOR_PROTOCOL = "ffmpeg-source-metadata-to-bt601-limited-I420/1"
@@ -15,16 +17,41 @@ def pixel_filter(width, height, fps):
             f"in_range=auto:out_range=tv,fps={fps}")
 
 
-def load_video_i420(path, width=480, height=320, max_frames=None, fps=30):
+def load_video_i420(path, width=480, height=320, max_frames=None, fps=30, yuv_cache_dir=""):
     """Decode `path` with ffmpeg, scale to (width, height), return list of
-    flat I420 uint8 arrays."""
-    cmd = [
-        os.environ.get("RLRC_FFMPEG","ffmpeg"), "-v", "error", "-i", path,
-        "-vf", pixel_filter(width, height, fps),
-        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
-    ]
-    raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+    flat I420 uint8 arrays. When `yuv_cache_dir` is provided, caches the exact
+    decoded I420 bytes on disk keyed by file identity and colour protocol."""
     fsz = width * height * 3 // 2
+    raw = None
+    cache_path = None
+    if yuv_cache_dir and max_frames is None:
+        from protocol import sha
+        key = hashlib.sha256(
+            f"{sha(path)}|{COLOR_PROTOCOL}|{width}x{height}@{fps}".encode()
+        ).hexdigest()[:24]
+        cache_dir = Path(yuv_cache_dir)
+        cache_path = cache_dir / f"{key}.yuv"
+        if cache_path.is_file():
+            raw = cache_path.read_bytes()
+    if raw is None:
+        cmd = [
+            os.environ.get("RLRC_FFMPEG","ffmpeg"), "-v", "error", "-i", path,
+            "-vf", pixel_filter(width, height, fps),
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+        ]
+        raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_name(f"{cache_path.stem}.{os.getpid()}.tmp.yuv")
+            try:
+                tmp.write_bytes(raw)
+                os.replace(tmp, cache_path)
+            except OSError:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
     n = len(raw) // fsz
     if max_frames:
         n = min(n, max_frames)
@@ -75,13 +102,14 @@ class StreamWindowSampler:
 
     def __init__(self, data_dir, split="train", n_frames=240,
                  width=480, height=320, fps=30, seed=0, streams_json=None,
-                 mode="full", max_frames=0):
+                 mode="full", max_frames=0, yuv_cache_dir=""):
         self.data_dir = os.path.join(data_dir, split)
         self.n_frames = n_frames
         self.width, self.height, self.fps = width, height, fps
         self.seed = seed
         self.mode = mode
         self.max_frames = int(max_frames) if max_frames else 0
+        self.yuv_cache_dir = str(yuv_cache_dir) if yuv_cache_dir else ""
         self._rng = np.random.default_rng(seed)
         all_files = sorted(glob.glob(f"{self.data_dir}/*.mov") +
                            glob.glob(f"{self.data_dir}/*.mp4"))
@@ -112,7 +140,8 @@ class StreamWindowSampler:
         if self.mode == "full":
             frames = load_video_i420(
                 path, self.width, self.height,
-                self.max_frames or None, self.fps)
+                self.max_frames or None, self.fps,
+                yuv_cache_dir=self.yuv_cache_dir)
             if len(frames) < 16:
                 raise RuntimeError(f"stream too short: {path}")
             return frames

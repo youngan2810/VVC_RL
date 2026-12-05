@@ -5,7 +5,7 @@ import platform
 from pathlib import Path
 import zipfile
 
-SCHEMA = "rl-rc-dot-paper-aligned/2"
+SCHEMA = "rl-rc-dot-paper-aligned/3"
 UPSTREAM = "04b4f5acc264a78e8abbc1dd622edcf67ae8636d"
 X264 = "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee"
 YOLO = "915bbf294bb74c859f0b41f1c23bc395014ea679"

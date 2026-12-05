@@ -1,7 +1,7 @@
 """Paper-aligned car reproduction. Fixed global horizon, update-boundary saves.
 
 Unknown author choices are declared in README, not silently called exact.
-No VVC modules, GT labels, Test selection, reward normalization or LR schedule.
+No VVC modules, GT labels, Test selection, observation normalization or LR schedule.
 """
 import argparse
 import json
@@ -20,7 +20,7 @@ from env import RLRCEncoderEnv
 from policy import StatsCNNExtractor
 from ppo_aux import AuxPPO, BlockRewardVecWrapper
 from video import StreamWindowSampler
-from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor
+from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor, VecNormalize
 from stable_baselines3.common.callbacks import BaseCallback
 
 
@@ -48,6 +48,10 @@ class RolloutDiagnostics(BaseCallback):
             self.logger.record(f"state/g{i}_min",float(column.min()))
             self.logger.record(f"state/g{i}_max",float(column.max()))
             self.logger.record(f"state/g{i}_std",float(column.std()))
+        mb_states=self.model.rollout_buffer.observations["mb"]
+        for c in range(mb_states.shape[-3]):
+            ch=mb_states[...,c,:,:]
+            self.logger.record(f"state/mb{c}_std",float(ch.std()))
 
 
 def parser():
@@ -71,22 +75,57 @@ def parser():
     ap.add_argument("--checkpoint-every-updates",type=int,default=25)
     ap.add_argument("--session-updates",type=int,default=0,help="Bound session to complete PPO updates; 0=global horizon")
     ap.add_argument("--session-hours",type=float,default=0,help="Soft limit between COMPLETE updates, excluding current validation")
+    ap.add_argument("--yuv-cache-dir",default="",help="Optional directory to cache decoded I420 .yuv streams across episodes")
     return ap
 
 
-def make_env(args,rank):
+def make_env(args,rank,raw_cache_dir=""):
     sampler=StreamWindowSampler(args.data,split="train",width=480,height=320,
-        seed=args.seed*1000+rank,mode="full")
+        seed=args.seed*1000+rank,mode="full",yuv_cache_dir=args.yuv_cache_dir)
     device=args.env_devices[rank%len(args.env_devices)]
     def create():
         return RLRCEncoderEnv(None,480,320,target_bitrate_kbps=120,task="car",
             lambda_task=20,act_res=(args.act_h,args.act_w),frames_provider=sampler.sample,
-            bitrate_range=(50,200),device=device,reward_mode="paper")
+            bitrate_range=(50,200),device=device,reward_mode="paper",
+            raw_cache_dir=raw_cache_dir)
     return create
+
+
+def _find_vecnorm(venv):
+    cur = venv
+    while cur is not None:
+        if isinstance(cur, VecNormalize):
+            return cur
+        cur = getattr(cur, "venv", None)
+    return None
+
+
+def _export_vecnorm(venv):
+    vn = _find_vecnorm(venv)
+    if vn is None or vn.ret_rms is None:
+        return None
+    return {
+        "mean": float(vn.ret_rms.mean),
+        "var": float(vn.ret_rms.var),
+        "count": float(vn.ret_rms.count),
+        "clip_reward": float(vn.clip_reward),
+        "gamma": float(vn.gamma),
+        "epsilon": float(vn.epsilon),
+    }
+
+
+def _restore_vecnorm(venv, state):
+    vn = _find_vecnorm(venv)
+    if vn is None or not state:
+        return
+    vn.ret_rms.mean = float(state["mean"])
+    vn.ret_rms.var = float(state["var"])
+    vn.ret_rms.count = float(state["count"])
 
 
 def save_model(model,path):
     path=Path(path);tmp=path.with_name(path.stem+".tmp.zip")
+    model.paper_vecnorm=_export_vecnorm(model.get_env())
     model.save(tmp);tmp.replace(path)
     atomic(path.with_suffix(".identity.json"),{"schema":SCHEMA,"model_sha256":sha(path),
         "timesteps":model.num_timesteps,"updates":model.paper_iterations,
@@ -171,29 +210,41 @@ def main():
     settings={k:v for k,v in vars(args).items() if k in ("timesteps","n_envs","seed","act_h","act_w","allow_incomplete_val","val_every")}
     binding={"schema":SCHEMA,"source":source,"runtime":runtime,"binary_sha256":sha(binary),
         "pixel_tools":pixel_binding(),
-        "state_transform":"ordinal-log1p;bits-log1p-relative-clip-budget;SATD-log1p-per-MB/1",
+        "state_transform":"ordinal-log1p-div8;bits-log1p-relative-clip-budget;SATD-log1p-per-MB-div8/1",
         "detector_weights_sha256":sha(args.detector_weights),"dataset":dataset,"settings":settings,
-        "reward":"-|log(cumulative_average_kbps/target)|+20*Precision", "reward_normalization":False,
-        "architecture":"Figure7-spatial-FC-ReLU-concat-global-FC64-Tanh", "x264_commit":X264,
+        "reward":"-|log(cumulative_average_kbps/target)|+20*Precision",
+        "reward_normalization":"VecNormalize(norm_obs=False,norm_reward=True,clip_reward=10.0,gamma=0.99)",
+        "architecture":"Figure7-CNN-16-32-16-LN-spatialFC128-concat-global-LN-FC64-Tanh-SB3-default-pi64x64-vf64x64",
+        "x264_commit":X264,
         "horizon_rounding":"SB3 complete rollouts may exceed requested horizon by < n_envs*2048",
-        "resume":"post-update model/optimizer, fresh encoder episodes; not bit-exact uninterrupted trajectory"}
+        "resume":"post-update model/optimizer/vecnorm, fresh encoder episodes; not bit-exact uninterrupted trajectory"}
     if args.resume:
         previous=out/"RUN_BINDING.json"
         if not previous.is_file() or json.loads(previous.read_text())!=binding or checkpoint_binding(args.resume)!=binding:
             raise ValueError("Resume requires exact source/runtime/config/data and complete original run directory")
     elif out.exists() and any(out.iterdir()):raise ValueError("New run output must be empty")
     out.mkdir(parents=True,exist_ok=True);atomic(out/"RUN_BINDING.json",binding)
-    envs=[make_env(args,i) for i in range(args.n_envs)]
+    import hashlib
+    raw_cache_key=hashlib.sha256(json.dumps({"weights":binding["detector_weights_sha256"],
+        "pixel_tools":binding["pixel_tools"]},sort_keys=True).encode()).hexdigest()[:16]
+    raw_cache_dir=str(out/"raw_det_cache"/raw_cache_key)
+    envs=[make_env(args,i,raw_cache_dir=raw_cache_dir) for i in range(args.n_envs)]
     base=SubprocVecEnv(envs,start_method="spawn") if args.n_envs>1 else DummyVecEnv(envs)
-    venv=BlockRewardVecWrapper(VecMonitor(base),(20,30))
+    monitored=VecMonitor(base)
+    normalized=VecNormalize(monitored,norm_obs=False,norm_reward=True,clip_reward=10.0,gamma=0.99)
+    venv=BlockRewardVecWrapper(normalized,(20,30))
     try:
         if args.resume:
             model=load_model(args.resume,env=venv,device=args.device)
+            _restore_vecnorm(venv,getattr(model,"paper_vecnorm",None))
             if model.num_timesteps>=args.timesteps:raise ValueError("Fixed global horizon already reached")
         else:
-            # Deliberately use the pinned SB3 version's PPO defaults.
+            # Paper Appendix 7.1.2 + 7.7: SB3 default PPO with three distinct FC
+            # networks on the 64-dim latent (pi=[64,64], vf=[64,64], reward_head).
             model=AuxPPO("MultiInputPolicy",venv,device=args.device,seed=args.seed,verbose=1,
-                policy_kwargs={"features_extractor_class":StatsCNNExtractor,"features_extractor_kwargs":{"latent_dim":64},"net_arch":[]},
+                policy_kwargs={"features_extractor_class":StatsCNNExtractor,
+                    "features_extractor_kwargs":{"latent_dim":64},
+                    "net_arch":{"pi":[64,64],"vf":[64,64]}},
                 aux_loss_coef=.1,mb_shape=(20,30))
             model.paper_iterations=0;model.paper_binding=binding
         state_path=out/"SELECTION.json"

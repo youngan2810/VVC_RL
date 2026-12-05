@@ -5,6 +5,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
@@ -131,6 +132,17 @@ static int rlxd_type_index( int t )
 /* Each Gym environment has a pump thread. A paused training callback must not
  * lose its encoder owner when validation encodes on a different pump thread. */
 static __thread rlxd_t *g_rlxd = NULL;
+
+/* Silent log callback so i_log_level can stay at X264_LOG_INFO; x264 silently
+ * disables analyse.b_psnr and analyse.b_ssim whenever i_log_level < LOG_INFO
+ * (encoder/encoder.c:1182). */
+static void rlxd_log_noop( void *p_unused, int i_level, const char *psz_fmt, va_list arg )
+{
+    (void)p_unused;
+    (void)i_level;
+    (void)psz_fmt;
+    (void)arg;
+}
 
 static float rlxd_avg_bitrate( rlxd_t *r )
 {
@@ -343,7 +355,8 @@ rlxd_t *rlxd_open( int width, int height, int fps_num, int fps_den,
     r->param.rc.f_aq_strength = 1.0;
     r->param.i_csp = X264_CSP_I420;
     r->param.b_full_recon = 1;
-    r->param.i_log_level = X264_LOG_ERROR;
+    r->param.pf_log = rlxd_log_noop;
+    r->param.i_log_level = X264_LOG_INFO;
     /* we need PSNR / SSIM for the state */
     r->param.analyse.b_psnr = 1;
     r->param.analyse.b_ssim = 1;
@@ -438,6 +451,8 @@ int rlxd_encode( rlxd_t *r, const uint8_t *yuv, uint8_t *out_bs, int out_cap,
         r->frame_count++;
         r->total_bits += (int64_t)sz * 8;
         r->stats.frame_size = sz * 8;   /* bits of this coded frame */
+        if( r->stats.ssim <= 0.f && pic_out.prop.f_ssim > 0.0 )
+            r->stats.ssim = (float)pic_out.prop.f_ssim;
         r->stats.bitrate_error = logf(rlxd_avg_bitrate(r) / r->param.rc.i_bitrate);
     }
 
@@ -475,6 +490,8 @@ int rlxd_flush( rlxd_t *r, uint8_t *out_bs, int out_cap, rlxd_stats_t *stats_out
         r->frame_count++;
         r->total_bits += (int64_t)sz * 8;
         r->stats.frame_size = sz * 8;
+        if( r->stats.ssim <= 0.f && pic_out.prop.f_ssim > 0.0 )
+            r->stats.ssim = (float)pic_out.prop.f_ssim;
         r->stats.bitrate_error = logf(rlxd_avg_bitrate(r) / r->param.rc.i_bitrate);
         if( stats_out )
             *stats_out = r->stats;

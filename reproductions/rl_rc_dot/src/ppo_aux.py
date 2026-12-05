@@ -227,12 +227,17 @@ class AuxPPO(PPO):
                         + self.aux_loss_coef * aux_loss)
 
                 if not measured_gradients:
+                    actor_params = (list(self.policy.mlp_extractor.policy_net.parameters())
+                                    + list(self.policy.action_net.parameters()))
                     diagnostics=gradient_diagnostics(
                         {"policy":policy_loss,"weighted_value":self.vf_coef*value_loss,
                          "weighted_auxiliary":self.aux_loss_coef*aux_loss},
                         list(self.policy.features_extractor.parameters()),
-                        list(self.policy.action_net.parameters()))
+                        actor_params)
                     for key,value in diagnostics.items():self.logger.record("gradient/"+key,value)
+                    latent_det = latent.detach()
+                    self.logger.record("train/latent_tanh_sat_frac",float((latent_det.abs()>0.99).float().mean()))
+                    self.logger.record("train/latent_std",float(latent_det.std(dim=0).mean()) if latent_det.shape[0]>1 else 0.0)
                     self.logger.record("train/aux_target_nonzero_fraction",float((block_rewards!=0).float().mean()))
                     self.logger.record("train/aux_prediction_abs_mean",float(pred.detach().abs().mean()))
                     measured_gradients = True

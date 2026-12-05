@@ -18,10 +18,12 @@ MDP formulation (one time-step = one frame):
 """
 import gymnasium as gym
 import numpy as np
+import os
 import queue
 import threading
 import hashlib
 from collections import OrderedDict
+from pathlib import Path
 from gymnasium import spaces
 
 from x264_rl import X264RLEncoder
@@ -73,7 +75,8 @@ class RLRCEncoderEnv(gym.Env):
                  normalize_progress=True,
                  compute_reward=True,
                  raw_cache_max_frames=100000,
-                 raw_cache_max_bytes=32*1024*1024):
+                 raw_cache_max_bytes=32*1024*1024,
+                 raw_cache_dir=""):
         super().__init__()
         assert frames is not None or frames_provider is not None
         assert reward_mode in ("paper", "robust")
@@ -107,6 +110,9 @@ class RLRCEncoderEnv(gym.Env):
         # Survives episode resets; reconstructions are NEVER cached as raw labels.
         self._raw_cache = OrderedDict()
         self._raw_cache_bytes = 0
+        self.raw_cache_dir = str(raw_cache_dir) if raw_cache_dir else ""
+        self._ep_frame_keys = None
+        self._ep_stream_key = None
 
         self.mb_w = (width + 15) // 16
         self.mb_h = (height + 15) // 16
@@ -161,14 +167,14 @@ class RLRCEncoderEnv(gym.Env):
         # These transforms are declared reproduction choices, not author settings.
         if self.normalize_progress:
             prog = st["i_frame_count"] / float(self._ep_len)
-            frame_no = np.log1p(st["i_frame_count"])  # absolute ordinal, distinct from progress
+            frame_no = np.log1p(st["i_frame_count"]) / 8.0  # scaled absolute ordinal in [0, ~1], distinct from progress
         else:
             prog = self.t / max(len(self.frames), 1)
             frame_no = self.t / 1000.0
         avg_qp = self.qp_sum / max(self.coded, 1)
         g = np.array([
             st["next_qp"] / 51.0,                       # next frame QP
-            frame_no,                                   # log1p next picture ordinal
+            frame_no,                                   # log1p(picture ordinal) / 8
             np.log1p(self.total_bits / max(self.target_bitrate*1000*self._ep_len/self.fps,1.0)), # clip-budget ratio
             st["qp_current"] / 51.0,                    # current frame QP
             avg_qp / 51.0,                              # average QP (running)
@@ -182,7 +188,7 @@ class RLRCEncoderEnv(gym.Env):
             prog,                                       # progress
             np.tanh(st["bitrate_error"]),               # bit-rate error
             is_i,                                       # next frame is I
-            np.log1p(max(st["next_complexity"],0.0) / (self.mb_w*self.mb_h)),
+            np.log1p(max(st["next_complexity"],0.0) / (self.mb_w*self.mb_h)) / 8.0,
         ], dtype=np.float32)
         return g
 
@@ -271,12 +277,87 @@ class RLRCEncoderEnv(gym.Env):
             raise RuntimeError("Native decision pump failed") from payload
         return kind, payload
 
+    def _cache_put_raw(self, key, boxes):
+        if self.raw_cache_max_frames <= 0 or boxes.nbytes > self.raw_cache_max_bytes:
+            return
+        if key in self._raw_cache:
+            self._raw_cache.move_to_end(key)
+            return
+        b = np.asarray(boxes, np.float32).copy()
+        b.setflags(write=False)
+        self._raw_cache[key] = b
+        self._raw_cache_bytes += b.nbytes
+        while (len(self._raw_cache) > self.raw_cache_max_frames or
+               self._raw_cache_bytes > self.raw_cache_max_bytes):
+            _, old = self._raw_cache.popitem(last=False)
+            self._raw_cache_bytes -= old.nbytes
+
+    def _load_shared_raw_cache(self):
+        self._ep_frame_keys = None
+        self._ep_stream_key = None
+        if not self.raw_cache_dir or self.task != "car" or not self.compute_reward:
+            return
+        keys = [hashlib.sha256(np.ascontiguousarray(f).tobytes()).digest() for f in self.frames]
+        stream_key = hashlib.sha256(b"".join(keys)).hexdigest()[:24]
+        self._ep_frame_keys = keys
+        self._ep_stream_key = stream_key
+        cache_path = Path(self.raw_cache_dir) / f"{stream_key}.npz"
+        if not cache_path.is_file():
+            return
+        try:
+            with np.load(cache_path, allow_pickle=False) as data:
+                stored_keys = data["keys"]
+                counts = data["counts"]
+                boxes = data["boxes"]
+            if len(stored_keys) != len(keys):
+                return
+            offset = 0
+            for idx, (k, cnt) in enumerate(zip(keys, counts)):
+                if bytes(stored_keys[idx]) != k:
+                    return
+                n = int(cnt)
+                arr = boxes[offset:offset + n] if n > 0 else np.empty((0, 6), np.float32)
+                self._cache_put_raw(k, arr)
+                offset += n
+        except Exception:
+            return
+
+    def _save_shared_raw_cache(self):
+        if not self.raw_cache_dir or not self._ep_stream_key or not self._ep_frame_keys:
+            return
+        cache_dir = Path(self.raw_cache_dir)
+        cache_path = cache_dir / f"{self._ep_stream_key}.npz"
+        if cache_path.is_file():
+            return
+        arrays = []
+        counts = []
+        for k in self._ep_frame_keys:
+            b = self._raw_cache.get(k)
+            if b is None:
+                return
+            arrays.append(b)
+            counts.append(len(b))
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        packed = np.concatenate(arrays, axis=0) if any(counts) else np.empty((0, 6), np.float32)
+        key_arr = np.frombuffer(b"".join(self._ep_frame_keys), dtype=np.uint8).reshape(len(self._ep_frame_keys), 32)
+        tmp = cache_dir / f"{self._ep_stream_key}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
+        try:
+            np.savez(tmp, keys=key_arr, counts=np.asarray(counts, np.int32), boxes=packed.astype(np.float32))
+            os.replace(tmp, cache_path)
+        except OSError:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         self.close()
         if self.frames_provider is not None: self.frames = self.frames_provider()
         if not self.frames: raise ValueError("Empty video")
         self._reset_state()
+        self._load_shared_raw_cache()
         if self.bitrate_range is not None:
             lo, hi = self.bitrate_range
             self.target_bitrate = int(self.np_random.integers(lo, hi + 1))
@@ -321,6 +402,7 @@ class RLRCEncoderEnv(gym.Env):
         terminated = kind == "terminal"
         if terminated:
             if self.coded != len(self.frames): raise RuntimeError("Incomplete terminal accounting")
+            self._save_shared_raw_cache()
             obs = {"mb": np.zeros_like(self.last_mb), "global": np.zeros_like(self.last_global)}
         elif kind == "decision" and pending["i_frame_count"] == self.coded:
             obs = self._observe_decision(pending)
@@ -346,19 +428,17 @@ class RLRCEncoderEnv(gym.Env):
         if self.task == "car":
             det = self._get_detector()
             rgb_rec = i420_to_rgb(recon_yuv, self.width, self.height)
-            key = hashlib.sha256(np.ascontiguousarray(raw_yuv).tobytes()).digest()
+            if self._ep_frame_keys is not None and st["i_frame_count"] < len(self._ep_frame_keys):
+                key = self._ep_frame_keys[st["i_frame_count"]]
+            else:
+                key = hashlib.sha256(np.ascontiguousarray(raw_yuv).tobytes()).digest()
             b_raw = self._raw_cache.get(key)
             info["raw_cache_hit"] = float(b_raw is not None)
             if b_raw is None:
                 b_raw = np.asarray(det.detect(i420_to_rgb(raw_yuv,self.width,self.height)),np.float32).copy()
-                if self.raw_cache_max_frames and b_raw.nbytes <= self.raw_cache_max_bytes:
-                    b_raw.setflags(write=False)
-                    self._raw_cache[key] = b_raw
-                    self._raw_cache_bytes += b_raw.nbytes
-                    while (len(self._raw_cache)>self.raw_cache_max_frames or
-                           self._raw_cache_bytes>self.raw_cache_max_bytes):
-                        _,old=self._raw_cache.popitem(last=False);self._raw_cache_bytes-=old.nbytes
-            else:self._raw_cache.move_to_end(key)
+                self._cache_put_raw(key, b_raw)
+            else:
+                self._raw_cache.move_to_end(key)
             b_rec = det.detect(rgb_rec)
             precision, recall = precision_recall(b_raw, b_rec, 0.5)
             info["precision"] = float(precision)
