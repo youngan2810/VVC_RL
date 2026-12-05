@@ -1,12 +1,19 @@
-import hashlib,io
+import hashlib,io,copy
 import torch
 from torch import nn
 from torch.distributions import Categorical
-from .config import NY,NX,N
+from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
+                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,BUDGET_VALUE_SCALE,
+                     D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,uses_budget_offset,uses_disjoint_critic)
 
 class ActorCritic(nn.Module):
-    def __init__(self):
+    def __init__(self,state_version=LEGACY_STATE):
         super().__init__()
+        self.state_version=state_version
+        spatial_channels,global_channels=state_shape(state_version)
+        if state_version==D5_STATE:
+            self._init_d5(spatial_channels,global_channels)
+            return
         self.spatial=nn.Sequential(nn.Conv2d(8,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
         self.global_net=nn.Sequential(nn.Linear(15,32),nn.Tanh(),nn.Linear(32,32),nn.Tanh())
         # Source-ROI/background factors coordinate residuals under a frame
@@ -24,11 +31,144 @@ class ActorCritic(nn.Module):
             with torch.no_grad():
                 self.actor.weight.copy_(original.weight.repeat(2,1,1,1))
                 self.actor.bias.copy_(original.bias.repeat(2))
-    def features(self,x,g):
-        z=self.spatial(x);global_z=self.global_net(g);joined=torch.cat([z,global_z[:,:,None,None].expand(-1,-1,NY,NX)],1)
-        weights=x[:,7:8].clamp_min(1e-8);pooled=(z*weights).sum((2,3))/weights.sum((2,3))
+        # Keep all common parameters and RNG identical to C0 at the same seed.
+        # New input weights start at zero, remain trainable, and cannot change
+        # initial action preference just because the state dimension changed.
+        if state_version!=LEGACY_STATE:
+            with torch.random.fork_rng(devices=[]):
+                conv=nn.Conv2d(spatial_channels,32,3,padding=1);linear=nn.Linear(global_channels,32)
+                with torch.no_grad():
+                    conv.weight.zero_();conv.weight[:,:8].copy_(self.spatial[0].weight);conv.bias.copy_(self.spatial[0].bias)
+                    linear.weight.zero_();linear.weight[:,:15].copy_(self.global_net[0].weight);linear.bias.copy_(self.global_net[0].bias)
+                self.spatial[0]=conv;self.global_net[0]=linear
+        # D1 starts with identical outputs and CPU RNG as Combined. Copy,
+        # never alias, the shared representation for the value/auxiliary path.
+        if state_version in D_STATES:
+            self.critic_spatial=copy.deepcopy(self.spatial)
+            self.critic_global=copy.deepcopy(self.global_net)
+        if state_version in REGION_STATES:
+            # Residual head: preserve the exact initial baseline policy,
+            # then learn nonlinear cross-region corrections. Raw regional
+            # features and global inputs bypass the learned encoders.
+            context_size=64+32+2*spatial_channels+global_channels+4
+            with torch.random.fork_rng(devices=[]):
+                self.region_heads=nn.ModuleList([nn.Sequential(
+                    nn.Linear(context_size,64),nn.Tanh(),nn.Linear(64,5))
+                    for _ in range(2)])
+                for head in self.region_heads:
+                    nn.init.zeros_(head[-1].weight);nn.init.zeros_(head[-1].bias)
+            if state_version==D2_NEUTRAL_STATE:
+                with torch.no_grad():self.actor.bias.zero_()
+
+    def _init_d5(self,spatial_channels,global_channels):
+        """Detector-free QG64 (5x8) 3-factor temporal-aware Actor + disjoint Critic/Aux."""
+        self.spatial=nn.Sequential(
+            nn.Conv2d(spatial_channels,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),
+            nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
+        self.global_net=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
+        # Context = imp-pooled(32) + bg-pooled(32) + global(64) + raw-imp(9) + raw-bg(9) + raw-global(23) = 169
+        ctx=32*2+64+spatial_channels*2+global_channels
+        self.actor=nn.Sequential(nn.Linear(ctx,96),nn.Tanh())
+        self.base_head=nn.Linear(96,len(D5_BASE_BINS))
+        self.roi_head=nn.Linear(96,len(D5_ROI_BINS))
+        self.bg_head=nn.Linear(96,len(D5_BG_BINS))
+        for head,zero_idx in ((self.base_head,D5_BASE_BINS.index(0)),
+                              (self.roi_head,D5_ROI_BINS.index(0)),
+                              (self.bg_head,D5_BG_BINS.index(0))):
+            nn.init.orthogonal_(head.weight,gain=.01);nn.init.zeros_(head.bias)
+            with torch.no_grad():head.bias[zero_idx]=.15
+        # Completely disjoint Critic & action-conditioned QG64 Auxiliary retention head
+        self.critic_spatial=nn.Sequential(
+            nn.Conv2d(spatial_channels,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),
+            nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
+        self.critic_global=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
+        self.critic=nn.Sequential(nn.Linear(32+64,64),nn.Tanh(),nn.Linear(64,1))
+        # Auxiliary sees critic spatial(32) + critic global(64) + executed QG delta/6 (1) = 97 channels
+        self.auxiliary=nn.Sequential(nn.Conv2d(97,32,1),nn.Tanh(),nn.Conv2d(32,1,1))
+        self.register_buffer('_d5_base',torch.tensor(D5_BASE_BINS,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d5_roi',torch.tensor(D5_ROI_BINS,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d5_bg',torch.tensor(D5_BG_BINS,dtype=torch.float32),persistent=False)
+
+    def actor_parameters(self):
+        if self.state_version==D5_STATE:
+            return [p for m in (self.spatial,self.global_net,self.actor,self.base_head,self.roi_head,self.bg_head) for p in m.parameters()]
+        modules=[self.spatial,self.global_net,self.actor]
+        if self.state_version in REGION_STATES:modules.append(self.region_heads)
+        return [p for module in modules for p in module.parameters()]
+
+    def critic_parameters(self):
+        if not uses_disjoint_critic(self.state_version):raise ValueError('Shared representation has no disjoint critic partition')
+        return [p for module in (self.critic_spatial,self.critic_global,self.critic,self.auxiliary) for p in module.parameters()]
+
+    def _features(self,x,g,spatial,global_net):
+        ny,nx=(QG_NY,QG_NX) if self.state_version==D5_STATE else (NY,NX)
+        area_ch=6 if self.state_version==D5_STATE else 7
+        z=spatial(x);global_z=global_net(g)
+        joined=torch.cat([z,global_z[:,:,None,None].expand(-1,-1,ny,nx)],1)
+        weights=x[:,area_ch:area_ch+1].clamp_min(1e-8);pooled=(z*weights).sum((2,3))/weights.sum((2,3))
         return joined,torch.cat([pooled,global_z],1)
+
+    def features(self,x,g):
+        sc,gc=state_shape(self.state_version)
+        ny,nx=(QG_NY,QG_NX) if self.state_version==D5_STATE else (NY,NX)
+        if x.ndim!=4 or x.shape[1:]!=(sc,ny,nx) or g.shape!=(len(x),gc):raise ValueError('State schema/model shape mismatch')
+        return self._features(x,g,self.spatial,self.global_net)
+
+    def value_budget_offset(self,g):
+        """Known pre-action refund potential, in scaled reward units.
+
+        D3/D4/D5 state contains price/10 (14) and signed current budget
+        pressure (18). Phi_t=-scale*price*max(pressure,0); V_shaped=U-Phi_t.
+        """
+        if not uses_budget_offset(self.state_version):return g.new_zeros(len(g))
+        return (BUDGET_VALUE_SCALE*10*g[:,14]*g[:,18].clamp_min(0)).detach()
+
+    def _evaluate_d5(self,x,g,actions=None,deterministic=False):
+        sc,gc=state_shape(D5_STATE)
+        if x.ndim!=4 or x.shape[1:]!=(sc,QG_NY,QG_NX) or g.shape!=(len(x),gc):raise ValueError('D5 state shape mismatch')
+        batch=len(x)
+        z=self.spatial(x);gz=self.global_net(g)
+        p_imp=x[:,0].clamp(0.0,1.0) # (B, 5, 8)
+        area=x[:,6].clamp_min(1e-8)
+        w_hi=(p_imp*area).reshape(batch,QG_N);w_lo=((1.0-p_imp)*area).reshape(batch,QG_N)
+        def wpool(feat,w):
+            f=feat.reshape(batch,feat.shape[1],QG_N)
+            return (f*w[:,None,:]).sum(-1)/w.sum(-1,keepdim=True).clamp_min(1e-8)
+        ctx=torch.cat([wpool(z,w_hi),wpool(z,w_lo),gz,wpool(x,w_hi),wpool(x,w_lo),g],dim=1)
+        h=self.actor(ctx)
+        lb=self.base_head(h);lr=self.roi_head(h);lg=self.bg_head(h)
+        db=Categorical(logits=lb);dr=Categorical(logits=lr);dg=Categorical(logits=lg)
+        if actions is None:
+            ib=lb.argmax(-1) if deterministic else db.sample()
+            ir=lr.argmax(-1) if deterministic else dr.sample()
+            ig=lg.argmax(-1) if deterministic else dg.sample()
+            actions=torch.stack([ib,ir,ig],dim=-1)
+        else:
+            if actions.dtype!=torch.long or actions.shape!=(batch,3):raise ValueError('D5 requires (B, 3) integer factor actions')
+            ib,ir,ig=actions[:,0],actions[:,1],actions[:,2]
+            if ((ib<0)|(ib>=len(D5_BASE_BINS))|(ir<0)|(ir>=len(D5_ROI_BINS))|(ig<0)|(ig>=len(D5_BG_BINS))).any():
+                raise ValueError('D5 factor action index out of range')
+        logp=db.log_prob(ib)+dr.log_prob(ir)+dg.log_prob(ig)
+        ent_joint=db.entropy()+dr.entropy()+dg.entropy()
+        d_base=self._d5_base.to(x.device)[ib][:,None,None]
+        d_roi=self._d5_roi.to(x.device)[ir][:,None,None]
+        d_bg=self._d5_bg.to(x.device)[ig][:,None,None]
+        deltas=torch.round(d_base+p_imp*d_roi+(1.0-p_imp)*d_bg).clamp(-4.0,6.0).to(torch.long).reshape(batch,QG_N)
+        cz,cpool=self._features(x,g,self.critic_spatial,self.critic_global)
+        delta_map=(deltas.to(x.dtype)/6.0).reshape(batch,1,QG_NY,QG_NX)
+        aux=self.auxiliary(torch.cat([cz,delta_map],dim=1)).squeeze(1)
+        value_residual=self.critic(cpool).squeeze(-1);value_offset=self.value_budget_offset(g)
+        return {
+            'actions':actions,'deltas':deltas,'log_prob':logp,'value':value_residual+value_offset,
+            'value_residual':value_residual,'value_budget_offset':value_offset,
+            'entropy_joint':ent_joint,'entropy_mean':ent_joint/3.0,
+            'base_logits':lb,'roi_logits':lr,'bg_logits':lg,
+            'factor_actions':actions,'aux_logits':aux,
+        }
+
     def evaluate(self,x,g,actions=None,deterministic=False):
+        if self.state_version==D5_STATE:
+            return self._evaluate_d5(x,g,actions,deterministic)
         z,pool=self.features(x,g);batch=len(x)
         roi=(x[:,0]>0).reshape(batch,N)
         masks=torch.stack([roi,~roi],1)
@@ -37,6 +177,18 @@ class ActorCritic(nn.Module):
         active=masks.any(-1)
         raw=self.actor(z).reshape(batch,2,5,N)
         factor_logits=(raw*weights[:,:,None,:]).sum(-1)/weights.sum(-1,keepdim=True).clamp_min(1e-8)
+        base_logits=factor_logits
+        residual_logits=torch.zeros_like(base_logits)
+        if self.state_version in REGION_STATES:
+            def region_pool(v):
+                return torch.einsum('bcn,bhn->bhc',v.reshape(batch,v.shape[1],N),weights)/weights.sum(-1,keepdim=True).clamp_min(1e-8)
+            learned=region_pool(z[:,:32]).flatten(1)
+            raw_context=region_pool(x).flatten(1)
+            global_context=z[:,32:,0,0]
+            fractions=weights.sum(-1)/area.sum(-1,keepdim=True)
+            context=torch.cat([learned,global_context,raw_context,g,fractions,active.to(z.dtype)],1)
+            residual_logits=torch.stack([head(context) for head in self.region_heads],1)
+            factor_logits=base_logits+residual_logits
         dist=Categorical(logits=factor_logits)
         if actions is None:
             factors=factor_logits.argmax(-1) if deterministic else dist.sample()
@@ -55,16 +207,22 @@ class ActorCritic(nn.Module):
         entropy=dist.entropy()*active
         logits=torch.where(roi[:,:,None],factor_logits[:,0,None,:],factor_logits[:,1,None,:])
         onehot=nn.functional.one_hot(actions,5).reshape(-1,NY,NX,5).permute(0,3,1,2).to(z.dtype)
+        if self.state_version in D_STATES:
+            z,pool=self._features(x,g,self.critic_spatial,self.critic_global)
         aux=self.auxiliary(torch.cat([z,onehot],1)).squeeze(1)
-        return {'actions':actions,'log_prob':logp,'value':self.critic(pool).squeeze(-1),
+        value_residual=self.critic(pool).squeeze(-1);value_offset=self.value_budget_offset(g)
+        return {'actions':actions,'log_prob':logp,'value':value_residual+value_offset,
+          'value_residual':value_residual,'value_budget_offset':value_offset,
           'entropy_joint':entropy.sum(-1),'entropy_mean':entropy.sum(-1)/active.sum(-1).clamp_min(1),
-          'logits':logits,'factor_logits':factor_logits,'factor_actions':factors,'active_factors':active,'aux_logits':aux}
+          'logits':logits,'factor_logits':factor_logits,'base_factor_logits':base_logits,'residual_factor_logits':residual_logits,'factor_actions':factors,'active_factors':active,'aux_logits':aux}
     def act(self,x,g,deterministic=False):
         with torch.inference_mode():
             result=self.evaluate(torch.as_tensor(x).unsqueeze(0),torch.as_tensor(g).unsqueeze(0),deterministic=deterministic)
         return {k:v[0].cpu().numpy() for k,v in result.items()}
 
-def model_hash(model):
+def state_dict_hash(weights):
     h=hashlib.sha256()
-    for k,v in sorted(model.state_dict().items()):h.update(k.encode());h.update(v.detach().cpu().contiguous().numpy().tobytes())
+    for k,v in sorted(weights.items()):h.update(k.encode());h.update(v.detach().cpu().contiguous().numpy().tobytes())
     return h.hexdigest()
+
+def model_hash(model):return state_dict_hash(model.state_dict())

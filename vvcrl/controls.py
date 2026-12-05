@@ -1,9 +1,10 @@
-"""Fixed semantic baselines with the same source detections as PPO.
+"""Fixed semantic and temporal baselines for CTU128 and QG64 diagnostics.
 
 These maps are not bitrate-matched by construction; compare actual bits and
 task quality, never label zero-mean delta as a rate guarantee.
 """
 import numpy as np
+from .config import QG_SIZE,QG_NY,QG_NX,W,H
 from .locked.method import boxes_checked
 
 def roi_action(boxes,redistribute=False):
@@ -14,3 +15,51 @@ def roi_action(boxes,redistribute=False):
         roi[top:bottom,left:right]=True
     if not roi.any():return np.zeros(12,np.int64)
     return np.where(roi,-2,1 if redistribute else 0).astype(np.int64).ravel()
+
+def roi_pair_action(boxes,roi_delta,bg_delta):
+    """Exact two-region controls from frozen 72-case native Validation.
+
+    Unlike the historical diagnostic roi_action, empty ROI applies BG delta
+    to every CTU. Keep both definitions distinct for reproducibility.
+    """
+    if roi_delta not in (-2,-1,0,1,2) or bg_delta not in (-2,-1,0,1,2):raise ValueError('Invalid fixed residual')
+    roi=np.zeros((3,4),bool)
+    for b in boxes_checked(boxes):
+        left,top=int(np.floor(b[0]/128)),int(np.floor(b[1]/128))
+        right,bottom=int(np.ceil(b[2]/128)),int(np.ceil(b[3]/128))
+        roi[top:bottom,left:right]=True
+    return np.where(roi,roi_delta,bg_delta).astype(np.int64).ravel()
+
+def qg64_roi_mask(boxes):
+    """Binary car-presence mask on the 5x8 QG64 grid."""
+    roi=np.zeros((QG_NY,QG_NX),bool)
+    for b in boxes_checked(boxes):
+        left=max(0,int(np.floor(b[0]/QG_SIZE)))
+        top=max(0,int(np.floor(b[1]/QG_SIZE)))
+        right=min(QG_NX,int(np.ceil(b[2]/QG_SIZE)))
+        bottom=min(QG_NY,int(np.ceil(b[3]/QG_SIZE)))
+        if right>left and bottom>top:roi[top:bottom,left:right]=True
+    return roi
+
+def qg64_roi_pair_action(boxes,roi_delta,bg_delta):
+    """Fixed two-region QG64 control in [-4, 6] for headroom probes."""
+    if not (-4<=int(roi_delta)<=6 and -4<=int(bg_delta)<=6):raise ValueError('Invalid QG64 fixed residual')
+    roi=qg64_roi_mask(boxes)
+    return np.where(roi,int(roi_delta),int(bg_delta)).astype(np.int64).ravel()
+
+def qg64_temporal_action(boxes,temporal_layer,reference=True):
+    """Hierarchical GOP32 temporal-aware QG64 heuristic for headroom probing.
+
+    Protects ROI more strongly on low temporal-layer reference frames (T0..T2)
+    and harvests more background bits on high-layer / non-reference leaf B frames.
+    """
+    t=int(temporal_layer)
+    if t<=2 and reference:
+        return qg64_roi_pair_action(boxes,-3,4)
+    return qg64_roi_pair_action(boxes,0,6)
+
+def qg64_importance_action(p_imp,delta_base,delta_roi,delta_bg):
+    """Deterministic mapping from soft importance map p_imp (5,8) + 3 scalars -> 40 QG64 deltas in [-4, 6]."""
+    p=np.asarray(p_imp,np.float32).reshape(QG_NY,QG_NX)
+    raw=float(delta_base)+p*float(delta_roi)+(1.0-p)*float(delta_bg)
+    return np.clip(np.rint(raw),-4,6).astype(np.int64).ravel()

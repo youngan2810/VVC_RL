@@ -3,7 +3,10 @@ from pathlib import Path
 import json,platform
 import numpy as np
 import torch
-from .config import SCHEMA,TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint
+from .config import (SCHEMA,TASK,GT_TASK,D5_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,
+                     LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,D5_STATE,
+                     BUDGET_VALUE_SCALE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,
+                     D5_REWARD_PROTOCOL,uses_budget_offset,uses_rd_selection)
 from .data import DETECTOR_ID
 
 MANDATORY=('unit_contracts','rgb_protocol','native_noop_parity','all_five_integer_bins','spatial_mapping','actor_to_encoder',
@@ -11,14 +14,38 @@ MANDATORY=('unit_contracts','rgb_protocol','native_noop_parity','all_five_intege
  'logprob_value_replay','actor_head_updated','critic_head_updated','reward_identity','validation_no_update','checkpoint_reload')
 
 def environment():return {'python':platform.python_version(),'torch':str(torch.__version__),'numpy':np.__version__}
-def binding(root,toolchain,profile,workers=2,reward_config=RewardConfig(),ppo_config=PPOConfig(),train_schedule='mixed'):
-    reward_config.validate();ppo_config.validate()
+def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE,importance_sha256=None,clips_per_update=2):
+    ppo_config=resolve_ppo_config(state_version,ppo_config)
+    reward_config=resolve_reward_config(state_version,reward_config)
+    profile.validate()
+    if reward_config.gt_ap and ppo_config.gae_lambda!=1.:raise ValueError('GT clip AP reward requires full-clip credit lambda=1')
+    if uses_budget_offset(state_version) and ppo_config.reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('Analytic budget value requires reward_scale=100')
     if train_schedule not in ('blocked','mixed'):raise ValueError('Unknown training schedule')
-    return {'schema':SCHEMA,'task':TASK,'source_sha256':fingerprint(root),'profile':asdict(profile),'ppo':asdict(ppo_config),'train_schedule':train_schedule,'reward':asdict(reward_config),'detector':DETECTOR_ID,
-      'binary_sha256':{k:digest(toolchain[k]) for k in ('encoder','vanilla','decoder')},'workers':workers,'environment':environment()}
+    if type(clips_per_update) is not int or clips_per_update<2 or clips_per_update%2:raise ValueError('clips_per_update must be a positive even integer')
+    result={'schema':SCHEMA,'task':TASK,'source_sha256':fingerprint(root),'profile':asdict(profile),'ppo':asdict(ppo_config),'train_schedule':train_schedule,'reward':asdict(reward_config),'detector':DETECTOR_ID,
+      'binary_sha256':{k:digest(toolchain[k]) for k in ('encoder','vanilla','decoder')},'workers':workers,'environment':environment(),'state_version':state_version,'utility_schema':UTILITY_SCHEMA,'optimization_utility':reward_config.utility}
+    if clips_per_update!=2:result['clips_per_update']=clips_per_update
+    if importance_sha256 is not None:result['importance_sha256']=importance_sha256
+    if uses_rd_selection(state_version):
+        from .config import VALIDATION_SELECTION
+        import importlib.metadata
+        if importlib.metadata.version('pycocotools')!='2.0.11':raise ValueError('COCO AP engine must be pycocotools==2.0.11')
+        result['validation_selection']=VALIDATION_SELECTION
+        result['metric_environment']={k:importlib.metadata.version(k) for k in ('pycocotools','scipy')}
+    if reward_config.gt_ap:
+        result['task']=GT_TASK
+        result['training_reward_protocol']=TRAINING_REWARD_PROTOCOL
+    elif reward_config.gop_gt_rate:
+        result['task']=D5_TASK
+        result['training_reward_protocol']=D5_REWARD_PROTOCOL
+    return result
+def required_checks(bind):
+    return (*MANDATORY,*(('validation_gt_ap',) if 'validation_selection' in bind else ()),
+            *(('training_gt_ap',) if 'training_reward_protocol' in bind else ()))
+
 def write_gate(folder,bind,checks,evidence):
     folder=Path(folder)
-    if set(checks)!=set(MANDATORY):raise ValueError('Preflight checklist incomplete')
+    if set(checks)!=set(required_checks(bind)):raise ValueError('Preflight checklist incomplete')
     all_ok=all(v is True for v in checks.values())
     report={'schema':SCHEMA,'status':'PASS_READY_FOR_MINI' if all_ok else 'FAIL_TRAINING_BLOCKED','binding':bind,'checks':checks,
       'evidence':{str(Path(p).relative_to(folder)):digest(p) for p in evidence},'training_performed':'one mechanical PPO update on train only; no mini training'}
@@ -27,7 +54,7 @@ def require_gate(folder,expected):
     folder=Path(folder);p=folder/'PREFLIGHT_GATE.json'
     if not p.exists():raise RuntimeError('Training blocked: run the full real-data preflight first')
     r=json.loads(p.read_text())
-    if r.get('status')!='PASS_READY_FOR_MINI' or set(r.get('checks',{}))!=set(MANDATORY) or not all(v is True for v in r['checks'].values()):raise RuntimeError('Training blocked: incomplete/failed preflight')
+    if r.get('status')!='PASS_READY_FOR_MINI' or set(r.get('checks',{}))!=set(required_checks(expected)) or not all(v is True for v in r['checks'].values()):raise RuntimeError('Training blocked: incomplete/failed preflight')
     if r['binding']!=expected:raise RuntimeError('Training blocked: source/profile/optimizer/toolchain/environment differs from preflight')
     for n,h in r['evidence'].items():
         p=(folder/n).resolve()
