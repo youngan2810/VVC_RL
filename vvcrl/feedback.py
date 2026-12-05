@@ -6,9 +6,11 @@ winning CU QP. No future POC, decoded detections or anchor is consulted.
 """
 import csv
 import numpy as np
-from .config import W,H,CTU,NY,NX
+from .config import W,H,CTU,QG_SIZE
 
-def winning_map(rows,poc):
+def winning_map(rows,poc,grid=CTU):
+    if grid not in (CTU,QG_SIZE):raise ValueError('Unsupported feedback grid: '+str(grid))
+    ny=(H+grid-1)//grid;nx=(W+grid-1)//grid
     coverage=np.zeros((H,W),dtype=bool)
     canvas=np.zeros((H,W),dtype=np.float64)
     for row in rows:
@@ -22,12 +24,12 @@ def winning_map(rows,poc):
         if coverage[y:bottom,x:right].any():raise ValueError('Overlapping winning CU feedback')
         coverage[y:bottom,x:right]=True;canvas[y:bottom,x:right]=qp
     if not coverage.all():raise ValueError('Incomplete winning CU feedback; refuse noncausal/partial state')
-    return np.array([[canvas[y*CTU:min(H,(y+1)*CTU),x*CTU:min(W,(x+1)*CTU)].mean()
-                      for x in range(NX)] for y in range(NY)],dtype=np.float32)
+    return np.array([[canvas[y*grid:min(H,(y+1)*grid),x*grid:min(W,(x+1)*grid)].mean()
+                      for x in range(nx)] for y in range(ny)],dtype=np.float32)
 
 class WinningTrace:
-    def __init__(self,path):
-        self.path=path;self.offset=0;self.header=None;self.seen=set()
+    def __init__(self,path,grid=CTU):
+        self.path=path;self.grid=grid;self.offset=0;self.header=None;self.seen=set()
     def completed(self,poc):
         if poc in self.seen:raise ValueError('Duplicate winning feedback')
         rows=[]
@@ -45,6 +47,6 @@ class WinningTrace:
                     if len(fields)!=len(self.header):raise ValueError('Malformed native trace row')
                     row=dict(zip(self.header,fields))
                     if row['stage']=='winning_cu':rows.append(row)
-        result=winning_map(rows,poc)
+        result=winning_map(rows,poc,grid=self.grid)
         self.seen.add(poc)
         return result

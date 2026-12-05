@@ -4,11 +4,13 @@ from pathlib import Path
 import hashlib,json,multiprocessing as mp,os,time
 import numpy as np
 import torch
-from .config import Profile,RewardConfig,atomic_json,canonical,digest,LEGACY_STATE,UTILITY_SCHEMA,state_shape,NY,NX,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION
+from .config import (Profile,RewardConfig,atomic_json,canonical,digest,LEGACY_STATE,D5_STATE,
+                     UTILITY_SCHEMA,state_shape,NY,NX,grid_dims,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION)
 from .model import ActorCritic,model_hash
 from .data import DETECTOR_ID,open_detector,prepared_clip
 from .episode import run_episode,verified_result,cache_identity
-from .controls import roi_action,roi_pair_action
+from .controls import roi_action,roi_pair_action,qg64_roi_pair_action,qg64_temporal_action
+from .importance import load_importance
 
 def anchor_episode(spec,detector,source,boxes,profile):
     key=hashlib.sha256(canonical({'video':spec['video'],'split':spec['split'],'decoder':digest(spec['decoder']),'pixel':digest(source),'teacher_sha256':hashlib.sha256(canonical(boxes).encode()).hexdigest(),'frames':profile.frames,'rate':spec['rate'],'encoder':digest(spec['encoder']),'detector':DETECTOR_ID,'profile':asdict(profile),'task':'task_retention_f1_v2','utility_schema':UTILITY_SCHEMA,'reward':spec.get('reward_config',{}),'reward_scale':spec.get('reward_scale',100.),'validation_gt':spec.get('validation_gt'),'training_gt':spec.get('training_gt')}).encode()).hexdigest()
@@ -40,13 +42,16 @@ def _worker(spec):
     if checkpoint.get('state_version',checkpoint.get('binding',{}).get('state_version',LEGACY_STATE))!=version:raise ValueError('Collector state schema mismatch')
     model=ActorCritic(version);model.load_state_dict(checkpoint['model']);model.eval()
     if model_hash(model)!=spec['model_sha256']:raise ValueError('Collector checkpoint differs from parent')
+    imp_model=None
+    if spec.get('importance_checkpoint'):
+        imp_model,_=load_importance(spec['importance_checkpoint'],expected_sha256=spec.get('importance_sha256'),device='cpu')
     profile=Profile(**spec['profile']);detector=open_detector(spec['tools'],spec['device'])
     try:
         cache=Path(spec['output'])/'source_cache'/spec['device'].replace(':','_')
         source,boxes,key=prepared_clip(spec['input'],cache,spec['video'],profile.frames,detector,spec['split'])
         anchor=anchor_episode(spec,detector,source,boxes,profile)
         folder=Path(spec['output'])/'episodes'/spec['episode_id']
-        control=spec.get('control','ppo');fixed=None;policy=model
+        control=spec.get('control','ppo');fixed=None;policy=model;ctrl_grid=None
         if control=='random':
             rng=np.random.default_rng(spec['seed']);fixed=lambda obs:rng.integers(-2,3,12);policy=None
         elif control=='fixed_m2':fixed=lambda obs:np.full(12,-2);policy=None
@@ -56,10 +61,15 @@ def _worker(spec):
             fixed=lambda obs:roi_action(boxes[obs['poc']],control=='roi_redistribute');policy=None
         elif control in ('roi_0_bg_p1','roi_m1_bg_p1','roi_m2_bg_p1','roi_0_bg_m1'):
             rd,bd={'roi_0_bg_p1':(0,1),'roi_m1_bg_p1':(-1,1),'roi_m2_bg_p1':(-2,1),'roi_0_bg_m1':(0,-1)}[control]
-            fixed=lambda obs:roi_pair_action(boxes[obs['poc']],rd,bd);policy=None
+            fixed=lambda obs:roi_pair_action(boxes[obs['poc']],rd,bd);policy=None;ctrl_grid=128
+        elif control in ('qg64_roi_m2_bg_p4','qg64_roi_m2_bg_p6'):
+            rd,bd={'qg64_roi_m2_bg_p4':(-2,4),'qg64_roi_m2_bg_p6':(-2,6)}[control]
+            fixed=lambda obs:qg64_roi_pair_action(boxes[obs['poc']],rd,bd);policy=None;ctrl_grid=64
+        elif control=='qg64_temporal':
+            fixed=lambda obs:qg64_temporal_action(boxes[obs['poc']],obs['temporal_layer'],obs['reference']);policy=None;ctrl_grid=64
         elif control!='ppo':raise ValueError('Unknown diagnostic control')
         result,batch=run_episode(encoder=spec['encoder'],decoder=spec['decoder'],source=source,boxes=boxes,detector=detector,detector_identity=DETECTOR_ID,
-          profile=profile,rate=spec['rate'],folder=folder,model=policy,fixed=fixed,anchor=anchor,price=spec['price'],deterministic=spec['split']!='train',split=spec['split'],reward_config=RewardConfig(**spec.get('reward_config',{})),state_version=version,reward_scale=spec.get('reward_scale',100.),validation_gt=spec.get('validation_gt'),training_gt=spec.get('training_gt'))
+          profile=profile,rate=spec['rate'],folder=folder,model=policy,fixed=fixed,anchor=anchor,price=spec['price'],deterministic=spec['split']!='train',split=spec['split'],reward_config=RewardConfig(**spec.get('reward_config',{})),state_version=version,reward_scale=spec.get('reward_scale',100.),validation_gt=spec.get('validation_gt'),training_gt=spec.get('training_gt'),action_grid=ctrl_grid,importance_model=imp_model)
         cache_meta=json.loads((cache/key/'cache.json').read_text())
         atomic_json(folder/'collector.json',{'video':spec['video'],'split':spec['split'],'device':spec['device'],'model_sha256':model_hash(model),'input_cache_key':key,'seed':spec['seed'],
           'control':control,'source_stage_timing':cache_meta.get('timing'),'state_version':version,'reward_config':result['reward_config'],'reward_scale':result['reward_scale']})
@@ -102,7 +112,8 @@ def load_batches(results,*,expected_split=None,state_version=None,reward_config=
         with np.load(Path(r['folder'])/'rollout.npz',allow_pickle=False) as z:record={k:z[k].copy() for k in z.files}
         if expected_split is not None and proof.get('deterministic',expected_split=='val')!=(expected_split=='val'):raise ValueError('Rollout sampling mode differs from split')
         n=proof['identity']['profile']['frames']
-        if record['x'].shape!=(n,sc,NY,NX) or record['g'].shape!=(n,gc) or record['done'].shape!=(n,) or not record['done'][-1] or record['done'][:-1].any():raise ValueError('Rollout tensor/complete episode contract mismatch')
+        ny,nx,_=grid_dims(version)
+        if record['x'].shape!=(n,sc,ny,nx) or record['g'].shape!=(n,gc) or record['done'].shape!=(n,) or not record['done'][-1] or record['done'][:-1].any():raise ValueError('Rollout tensor/complete episode contract mismatch')
         records.append(record)
     if len(set(contracts))!=1:raise ValueError('Cannot mix split, schema, reward or policy in a rollout batch')
     return {k:np.concatenate([r[k] for r in records]) for k in records[0]}

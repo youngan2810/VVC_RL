@@ -1,6 +1,6 @@
 """Useful-learning diagnostics use the same cap as the training objective."""
 import numpy as np
-from .config import DELTAS,RewardConfig
+from .config import DELTAS,D5_DELTAS,RewardConfig
 from .reward import bitrate_cap
 
 def validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
@@ -37,14 +37,15 @@ def validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
 def rollout_summary(rows):
     if not rows:return {'clips':0}
     results=[x['result'] for x in rows]
+    bins=D5_DELTAS if any(r.get('action_grid')==64 for r in results) else DELTAS
     return {'clips':len(rows),'mean_task_gain':float(np.mean([r['clip_objective']['task_component'] for r in results])),
         'mean_bitrate_component':float(np.mean([r['clip_objective']['bit_component'] for r in results])),
         'mean_raw_return':float(np.mean([r['raw_return'] for r in results])),
         'within_cap_fraction':float(np.mean([r['clip_objective']['within_cap'] for r in results])),
         'utility_gain_f1_loss_clips':sum(r['clip_objective']['task_component']>1e-12 and r['task_retention_f1_v2']<r['anchor_quality']-1e-12 for r in results),
         'mean_entropy':float(np.mean([r['mean_action_entropy'] for r in results if r['mean_action_entropy'] is not None])) if any(r['mean_action_entropy'] is not None for r in results) else None,
-        'requested_action_distribution':{str(d):float(np.mean([r['requested_action_distribution'].get(str(d),0) for r in results])) for d in DELTAS},
-        'effective_qg_candidate_counts':{str(d):sum(r['action_audit']['effective_delta_histogram'].get(str(d),0) for r in results) for d in DELTAS},
+        'requested_action_distribution':{str(d):float(np.mean([r['requested_action_distribution'].get(str(d),0) for r in results])) for d in bins},
+        'effective_qg_candidate_counts':{str(d):sum(r['action_audit']['effective_delta_histogram'].get(str(d),0) for r in results) for d in bins},
         'nonzero_requests_zeroed':sum(r['action_audit']['nonzero_requests_zeroed'] for r in results)}
 
 

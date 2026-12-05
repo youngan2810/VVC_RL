@@ -2,19 +2,24 @@
 import gzip,csv,json,os,subprocess,time,uuid
 from pathlib import Path
 import numpy as np
-from .config import Profile,FB,W,H,atomic_json,digest
+from .config import Profile,FB,W,H,CTU,QG_SIZE,NY,NX,QG_NY,QG_NX,atomic_json,digest
 from .feedback import WinningTrace
 
 class NativeProcess:
-    def __init__(self,encoder,source,folder,profile,rate,timeout=300,*,feedback=False):
+    def __init__(self,encoder,source,folder,profile,rate,timeout=300,*,feedback=False,action_grid=CTU):
+        if action_grid not in (CTU,QG_SIZE):raise ValueError('Unsupported native action grid: '+str(action_grid))
         self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=False)
         self.profile=profile.validate();self.rate=rate;self.timeout=timeout;self.k=0;self.bits=0;self.seen=set();self.episode=uuid.uuid4().hex
+        self.action_grid=action_grid
+        self.expected_n=QG_NY*QG_NX if action_grid==QG_SIZE else NY*NX
+        self.min_delta,self.max_delta=(-4,6) if action_grid==QG_SIZE else (-2,2)
         self.bridge=self.folder/'bridge';self.bridge.mkdir();self.recon=self.folder/'recon';self.recon.mkdir()
         self.stream=self.folder/'stream.266';self.log=self.folder/'encoder.log';self.logfile=self.log.open('wb')
         env={k:v for k,v in os.environ.items() if not k.startswith(('VVCRL_','VVENC_QPA_PROBE_','VVENC_RCDOT_','VVENC_RL_'))}
         env.update(VVCRL_SESSION_DIR=str(self.bridge.resolve()),VVCRL_EPISODE=self.episode,
           VVENC_QPA_PROBE_TRACE=str((self.folder/'trace.csv').resolve()),VVENC_QPA_PROBE_RECON=str(self.recon.resolve()))
-        self.feedback=WinningTrace(self.folder/'trace.csv') if feedback else None
+        if action_grid==QG_SIZE:env['VVCRL_ACTION_GRID']='qg64'
+        self.feedback=WinningTrace(self.folder/'trace.csv',grid=action_grid) if feedback else None
         if feedback:env['VVCRL_FEEDBACK']='1'
         if os.name=='nt' and Path('C:/msys64/ucrt64/bin').is_dir():env['PATH']='C:/msys64/ucrt64/bin;'+env.get('PATH','')
         self.command=profile.command(Path(encoder).resolve(),Path(source).resolve(),self.stream.resolve(),rate)
@@ -39,10 +44,12 @@ class NativeProcess:
     def observation(self):
         msg=self._wait('obs')
         if msg['bits_before']!=self.bits or msg['poc'] in self.seen:raise ValueError('Noncausal native state or duplicate POC')
+        if msg.get('action_grid',CTU)!=self.action_grid:raise ValueError('Native action_grid differs from requested grid')
         self.current=msg;return msg
     def step(self,deltas):
         d=np.asarray(deltas)
-        if d.size!=12 or not np.isfinite(d).all() or (d!=np.round(d)).any() or (abs(d)>2).any():raise ValueError('Not 12 legal integer deltas')
+        if d.size!=self.expected_n or not np.isfinite(d).all() or (d!=np.round(d)).any() or (d<self.min_delta).any() or (d>self.max_delta).any():
+            raise ValueError(f'Not {self.expected_n} legal integer deltas in [{self.min_delta},{self.max_delta}]')
         atomic_json(self.bridge/f'action_{self.k}.json',{'episode':self.episode,'k':self.k,'poc':self.current['poc'],'deltas':d.astype(int).ravel().tolist()})
         out=self._wait('out')
         if out['poc']!=self.current['poc'] or out['bits']<=0 or out['bits_total']!=self.bits+out['bits']:raise ValueError('Native AU accounting mismatch')
@@ -77,10 +84,17 @@ def verify_decode(folder,decoder,frames,timeout=600):
     dest.unlink();return True
 
 def audit_trace(folder):
-    folder=Path(folder);counts={};requested={};clipped=0;zeroed=0;rows=0;quant=0;winning={};coverage={};mapping={}
+    folder=Path(folder);counts={};requested={};clipped=0;zeroed=0;rows=0;quant=0;winning={};coverage={};mapping={};grid_size=None
     for obsfile in (folder/'bridge').glob('obs_*.json'):
         obs=json.loads(obsfile.read_text());action=json.loads(obsfile.with_name('action_'+str(obs['k'])+'.json').read_text())
-        mapping[obs['poc']]=np.asarray(action['deltas']).reshape(3,4)
+        deltas=np.asarray(action['deltas'])
+        g=obs.get('action_grid',QG_SIZE if deltas.size==QG_NY*QG_NX else CTU)
+        if g not in (CTU,QG_SIZE):raise ValueError('Unsupported audited action grid')
+        if grid_size is None:grid_size=g
+        elif grid_size!=g:raise ValueError('Inconsistent action_grid within episode')
+        shape=(QG_NY,QG_NX) if g==QG_SIZE else (NY,NX)
+        mapping[obs['poc']]=deltas.reshape(shape)
+    cell=grid_size or CTU
     with (folder/'trace.csv').open(newline='') as f:
         for r in csv.DictReader(f):
             if r['stage']=='quant_unique_candidate':quant+=1
@@ -96,16 +110,16 @@ def audit_trace(folder):
             x,y,w,h=[int(r[n]) for n in ('x','y','w','h')];right=min(W,x+w);bottom=min(H,y+h)
             if int(r['poc']) not in mapping or x<0 or y<0 or x>=right or y>=bottom:raise ValueError('QG action has no matching live action')
             weighted=area=0
-            for cy in range(y//128,(bottom-1)//128+1):
-                for cx in range(x//128,(right-1)//128+1):
-                    a=(min(right,(cx+1)*128)-max(x,cx*128))*(min(bottom,(cy+1)*128)-max(y,cy*128));weighted+=a*mapping[int(r['poc'])][cy,cx];area+=a
+            for cy in range(y//cell,(bottom-1)//cell+1):
+                for cx in range(x//cell,(right-1)//cell+1):
+                    a=(min(right,(cx+1)*cell)-max(x,cx*cell))*(min(bottom,(cy+1)*cell)-max(y,cy*cell));weighted+=a*mapping[int(r['poc'])][cy,cx];area+=a
             average=weighted/area;rounded=int(np.sign(average)*np.floor(abs(average)+.5))
-            if want!=rounded:raise ValueError('Requested CTU action differs from native QG aggregation')
+            if want!=rounded:raise ValueError('Requested action differs from native QG aggregation')
             if not np.isclose(float(r['lambda_after']),float(r['lambda_before'])*2**(d/3),rtol=1e-10,atol=1e-10):raise ValueError('QP/lambda audit failed')
             counts[str(int(d))]=counts.get(str(int(d)),0)+1;requested[str(int(want))]=requested.get(str(int(want)),0)+1;clipped+=int(d!=want);zeroed+=int(want!=0 and d==0)
     if not rows or not quant:raise ValueError('Native QG/quantization trace missing')
     if set(coverage)!=set(mapping) or any(not c.all() for c in coverage.values()):raise ValueError('Winning CU coverage incomplete')
-    return {'qg_candidate_rows':rows,'requested_delta_histogram':requested,'effective_delta_histogram':counts,'clipped_rows':clipped,'quant_unique_candidates':quant,
+    return {'qg_candidate_rows':rows,'action_grid':cell,'requested_delta_histogram':requested,'effective_delta_histogram':counts,'clipped_rows':clipped,'quant_unique_candidates':quant,
             'qg_mapping_verified':True,'winning_cu_pixels':sum(winning.values()),'winning_qp_pixel_histogram':winning,'winning_coverage_verified':True,
             'nonzero_requests_zeroed':zeroed,'nonzero_requests_zeroed_fraction':zeroed/max(rows-requested.get('0',0),1),
             'note':'Candidate calls are not winning pixel area. Final CU QP includes residual-free CUs.'}

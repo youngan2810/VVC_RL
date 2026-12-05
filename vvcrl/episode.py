@@ -2,36 +2,47 @@ from dataclasses import asdict
 from pathlib import Path
 import hashlib,json,time,shutil,gzip
 import numpy as np
-from .config import FB,W,H,DELTAS,TASK,GT_TASK,RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION
+from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,
+                     RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
+                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,
+                     BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,
+                     VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
 from .state import StateBuilder
-from .metrics import task,summary
+from .metrics import task,summary,gt_multi_iou_f1
 from .reward import reward,clip_objective,ProgressiveBudget
 from .model import model_hash
 
 def cache_identity(source,profile,rate,encoder,detector_identity,boxes,reward_config=None):
     teacher_sha=hashlib.sha256(canonical(boxes).encode()).hexdigest()
-    return {'source_pixel_sha256':digest(source),'source_teacher_sha256':teacher_sha,'profile':asdict(profile),'rate':rate,'encoder_sha256':digest(encoder),'detector':detector_identity,'task':GT_TASK if reward_config is not None and reward_config.gt_ap else TASK,'utility_schema':UTILITY_SCHEMA}
+    tname=D5_TASK if reward_config is not None and reward_config.gop_gt_rate else (GT_TASK if reward_config is not None and reward_config.gt_ap else TASK)
+    return {'source_pixel_sha256':digest(source),'source_teacher_sha256':teacher_sha,'profile':asdict(profile),'rate':rate,'encoder_sha256':digest(encoder),'detector':detector_identity,'task':tname,'utility_schema':UTILITY_SCHEMA}
 
-def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profile,rate,folder,model=None,anchor=None,price=1.,deterministic=False,fixed=None,split='train',verify=True,reward_config=None,state_version=LEGACY_STATE,reward_scale=100.,validation_gt=None,training_gt=None):
+def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profile,rate,folder,model=None,anchor=None,price=1.,deterministic=False,fixed=None,split='train',verify=True,reward_config=None,state_version=LEGACY_STATE,reward_scale=100.,validation_gt=None,training_gt=None,action_grid=None,importance_model=None):
     # No-op references have no Actor schema but use the explicitly bound reward.
-    reward_config=resolve_reward_config(state_version,reward_config) if model is not None or state_version in D_STATES else (reward_config or RewardConfig()).validate()
+    reward_config=resolve_reward_config(state_version,reward_config) if model is not None or uses_disjoint_critic(state_version) else (reward_config or RewardConfig()).validate()
     if not np.isfinite(reward_scale) or reward_scale<=0:raise ValueError('Invalid reward scale')
-    if state_version==D4_STATE and reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('D4 analytic value requires reward_scale=100')
+    if uses_budget_offset(state_version) and reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('Analytic budget value requires reward_scale=100')
     reward_config.validate();state_shape(state_version)
-    if model is not None or state_version in D_STATES:validate_experiment(state_version,reward_config)
+    if model is not None or uses_disjoint_critic(state_version):validate_experiment(state_version,reward_config)
     if model is not None and fixed is not None:raise ValueError('Choose a policy or fixed control, not both')
     if model is not None and model.state_version!=state_version:raise ValueError('Episode/model state schema mismatch')
     if split not in ('train','val'):raise ValueError('This research runner does not select from Test')
     if not verify:raise ValueError('Independent decoder verification cannot be disabled')
     if validation_gt is not None and split!='val':raise ValueError('Validation GT never enters Train')
-    if training_gt is not None and (split!='train' or not reward_config.gt_ap):raise ValueError('Training GT requires the explicit GT task reward')
+    if training_gt is not None and (split!='train' or not reward_config.uses_train_gt):raise ValueError('Training GT requires an explicit GT task reward')
+    grid=action_grid if action_grid is not None else action_grid_size(state_version)
+    if grid not in (CTU,QG_SIZE):raise ValueError('Unsupported action grid: '+str(grid))
+    if model is not None and grid!=action_grid_size(state_version):raise ValueError('Model/action_grid mismatch')
+    ny,nx,n_cells=(QG_NY,QG_NX,QG_N) if grid==QG_SIZE else (3,4,12)
+    min_d,max_d=(-4,6) if grid==QG_SIZE else (-2,2)
+    delta_bins=D5_DELTAS if grid==QG_SIZE else DELTAS
     gt=training_gt if split=='train' else validation_gt
     ap_key='training_ap' if split=='train' else 'validation_ap'
-    if reward_config.gt_ap and gt is None:raise ValueError('GT AP reward requires authenticated labels for the same split; never fall back to teacher')
+    if reward_config.uses_train_gt and gt is None:raise ValueError('GT reward requires authenticated labels for the same split; never fall back to teacher')
     if gt is not None:
-        expected_protocol=TRAINING_REWARD_PROTOCOL if split=='train' else VALIDATION_SELECTION
-        if gt['protocol']!=expected_protocol:raise ValueError('GT task protocol/split differs')
+        expected_protocols=(TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL) if split=='train' else (VALIDATION_SELECTION,)
+        if gt['protocol'] not in expected_protocols:raise ValueError('GT task protocol/split differs')
         if hashlib.sha256(canonical(gt['frames']).encode()).hexdigest()!=gt['gt_sha256']:raise ValueError('GT task identity differs')
         ap_frames={f['poc']:f for f in gt['frames']}
         if len(ap_frames)!=len(gt['frames']) or not ap_frames or not set(ap_frames)<=set(range(profile.frames)):
@@ -43,37 +54,62 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     if anchor is not None and anchor['identity']!=identity:raise ValueError('Anchor cache identity mismatch')
     if anchor is not None and ('matched_iou_f1_v1' not in anchor or any('matched_iou_f1_v1' not in v for v in anchor['by_poc'].values())):raise ValueError('Anchor utility schema missing; regenerate paired anchor')
     if anchor is not None and anchor.get('split')!=split:raise ValueError('Anchor split mismatch')
-    if reward_config.gt_ap and anchor is not None:
+    if reward_config.uses_train_gt and anchor is not None:
         proof=anchor.get(ap_key)
-        if proof is None or any(proof[k]!=gt[v] for k,v in (('protocol','protocol'),('gt_sha256','gt_sha256'),('ground_truth','frames'))):
+        if proof is None or any(proof[k]!=gt[v] for k,v in (('gt_sha256','gt_sha256'),('ground_truth','frames'))):
             raise ValueError('GT reward anchor is missing or uses different labels')
+        if reward_config.gop_gt_rate and 'by_gop' not in anchor:
+            raise ValueError('D5 GOP GT anchor missing by_gop scores')
     if len(boxes)!=profile.frames:raise ValueError('Teacher POC count mismatch')
     if split!='train' and not deterministic and fixed is None:raise ValueError('Validation policy must be deterministic')
     progress=ProgressiveBudget(profile.frames,rate*1000*profile.frames/30,reward_config,anchor) if reward_config.progressive else None
     before=model_hash(model) if model is not None else None
-    state=StateBuilder(source,boxes,profile.frames,rate,price,state_version,reward_config)
-    try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=uses_feedback(state_version))
+    state=StateBuilder(source,boxes,profile.frames,rate,price,state_version,reward_config,importance_model=importance_model)
+    try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=uses_feedback(state_version),action_grid=grid)
     except BaseException:state.close();raise
     batch={k:[] for k in ('x','g','actions','log_prob','value','reward','done','aux_target','aux_weight')};records=[];by_poc={};occupancies=[];timing={'state':0.,'decision':0.,'encode_handshake':0.,'decoded_detector':0.}
+    n_gops=profile.frames//profile.gop;gop_scores=[[] for _ in range(n_gops)];by_gop={}
     try:
         for k in range(profile.frames):
             obs=proc.observation();started=time.perf_counter();x,g=state.build(obs);poc=obs['poc'];occupancies.append(x[0].ravel().copy());timing['state']+=time.perf_counter()-started;started=time.perf_counter()
             if fixed is not None:
                 requested=np.asarray(fixed(obs))
-                if requested.size!=12 or requested.dtype.kind not in 'iu' or (requested< -2).any() or (requested>2).any():raise ValueError('Fixed control requires legal integer residuals')
-                delta=requested.astype(np.int64).reshape(12);actions=delta+2;lp=value=0.
-            elif model is None:actions=np.full(12,2,np.int64);delta=actions-2;lp=value=0.
+                if requested.size!=n_cells or requested.dtype.kind not in 'iu' or (requested<min_d).any() or (requested>max_d).any():
+                    raise ValueError(f'Fixed control requires {n_cells} legal integer residuals in [{min_d},{max_d}]')
+                delta=requested.astype(np.int64).reshape(n_cells);actions=delta-min_d;lp=value=0.
+            elif model is None:
+                delta=np.zeros(n_cells,np.int64);actions=(np.zeros(3,np.int64) if state_version==D5_STATE else np.full(n_cells,2,np.int64));lp=value=0.
             else:
-                out=model.act(x,g,deterministic);actions=out['actions'];delta=actions-2;lp=float(out['log_prob']);value=float(out['value'])
+                out=model.act(x,g,deterministic)
+                actions=out['actions']
+                delta=out['deltas'] if state_version==D5_STATE else (actions-2)
+                lp=float(out['log_prob']);value=float(out['value'])
             timing['decision']+=time.perf_counter()-started;started=time.perf_counter();outcome,recon=proc.step(delta);timing['encode_handshake']+=time.perf_counter()-started
             started=time.perf_counter();yuv8=np.minimum(255,(recon.astype(np.uint32)+2)>>2).astype(np.uint8);pred=detector(yuv8);timing['decoded_detector']+=time.perf_counter()-started;metrics=task(boxes[poc],pred)
+            aux_t=metrics['aux_target'];aux_w=metrics['aux_weight']
+            if state_version==D5_STATE:
+                aux_t=np.zeros((QG_NY,QG_NX),np.float32);aux_w=np.zeros((QG_NY,QG_NX),np.float32)
             if poc in ap_frames:
                 from .data import validation_ap_prediction
                 ap_started=time.perf_counter()
                 ap_predictions.append({'image_id':ap_frames[poc]['image_id'],'boxes':validation_ap_prediction(detector,yuv8)})
                 timing['validation_ap_detector']=timing.get('validation_ap_detector',0.)+time.perf_counter()-ap_started
+                if reward_config.gop_gt_rate or state_version==D5_STATE:
+                    miou_f1,gt_at,gt_aw=gt_multi_iou_f1(ap_frames[poc]['boxes'],pred)
+                    gop_scores[k//profile.gop].append(miou_f1)
+                    if state_version==D5_STATE:aux_t,aux_w=gt_at,gt_aw
             baseline=anchor['by_poc'][str(poc)] if anchor is not None else {'score':metrics['score'],'matched_iou_f1_v1':metrics['matched_iou_f1_v1'],'bits':outcome['bits']}
-            if reward_config.gt_ap:
+            gop_weight=None
+            if reward_config.gop_gt_rate:
+                score=anchor_score=0.0;gop_weight=0.0
+                if (k+1)%profile.gop==0:
+                    gidx=k//profile.gop
+                    cur_g=float(np.mean(gop_scores[gidx])) if gop_scores[gidx] else 1.0
+                    by_gop[str(gidx)]=cur_g
+                    score=cur_g
+                    anchor_score=float(anchor['by_gop'][str(gidx)]) if anchor is not None else cur_g
+                    gop_weight=1.0/n_gops
+            elif reward_config.gt_ap:
                 score=anchor_score=0.
                 if k==profile.frames-1:
                     from .metrics import coco_ap
@@ -88,41 +124,50 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
             context=progress.step(poc,outcome['bits'],outcome['bits_total']) if progress is not None else None
             rew=reward(score,anchor_score,outcome['bits'],baseline['bits'],profile.frames,state.budget,price,scale=reward_scale,config=reward_config,terminal=k==profile.frames-1,
               total_bits=outcome['bits_total'] if progress is not None or k==profile.frames-1 else None,
-              anchor_total_bits=(anchor['bits'] if anchor is not None else outcome['bits_total']) if k==profile.frames-1 else None,progress=context)
+              anchor_total_bits=(anchor['bits'] if anchor is not None else outcome['bits_total']) if k==profile.frames-1 else None,progress=context,gop_weight=gop_weight)
             ref=state.raw[poc,:W*H].astype(np.float64)*4;mse=float(np.mean((recon[:W*H].astype(np.float64)-ref)**2))
             record={k:metrics[k] for k in ('score','matched_iou_f1_v1','legacy_f1','tp','fp','fn')}
             record.update(k=k,poc=poc,bits=outcome['bits'],bits_total=outcome['bits_total'],reward=rew,
               source_boxes=np.asarray(boxes[poc]).tolist(),decoded_boxes=np.asarray(pred).tolist(),requested_delta=delta.tolist(),actions=actions.tolist(),
               state_sha256=hashlib.sha256(x.tobytes()+g.tobytes()).hexdigest(),mse_y_10bit=mse,reconstruction_sha256=hashlib.sha256(recon.tobytes()).hexdigest())
             if model is not None:
-                record.update(log_probability=lp,value=value,entropy_mean=float(out['entropy_mean']),logits=out['logits'].tolist())
-                if state_version==D4_STATE:
+                rec_extra=dict(log_probability=lp,value=value,entropy_mean=float(out['entropy_mean']))
+                if state_version==D5_STATE:
+                    rec_extra['factor_actions']=out['factor_actions'].tolist()
+                else:
+                    rec_extra['logits']=out['logits'].tolist()
+                record.update(**rec_extra)
+                if uses_budget_offset(state_version):
                     expected_offset=reward_scale*price*rew['previous_excess_bits']/state.budget
                     value_offset=float(out['value_budget_offset'])
                     if not np.isclose(value_offset,expected_offset,rtol=2e-6,atol=2e-5):
-                        raise ValueError('D4 value offset differs from causal reward budget context')
+                        raise ValueError('Analytic budget value offset differs from causal reward budget context')
                     record.update(value_residual=float(out['value_residual']),value_budget_offset=value_offset,
                                   value_budget_identity_error=abs(value_offset-expected_offset))
             if uses_feedback(state_version):record['native_feedback']={'poc':poc,'winning_qp':outcome['winning_qp'],'pre_action_ctu_qp':obs['qp']}
             records.append(record);by_poc[str(poc)]={'score':metrics['score'],'matched_iou_f1_v1':metrics['matched_iou_f1_v1'],'bits':outcome['bits']}
-            for key,val in [('x',x),('g',g),('actions',actions),('log_prob',lp),('value',value),('reward',rew['train']),('done',k==profile.frames-1),('aux_target',metrics['aux_target']),('aux_weight',metrics['aux_weight'])]:batch[key].append(val)
+            for key,val in [('x',x),('g',g),('actions',actions),('log_prob',lp),('value',value),('reward',rew['train']),('done',k==profile.frames-1),('aux_target',aux_t),('aux_weight',aux_w)]:batch[key].append(val)
             state.advance(obs,delta,outcome)
             if (k+1)%16==0:print('PICTURE_PROGRESS',split,k+1,'/',profile.frames,'poc',poc,'bits',outcome['bits_total'],flush=True)
         result=proc.finish();result['decoder_native_parity']=verify_decode(folder,decoder,profile.frames)
         result['action_audit']=audit_trace(folder);result.update(summary(records))
         result['timing_ms_per_frame']={k:v*1000/profile.frames for k,v in timing.items()};result['timing_note']='Decision includes Actor for PPO or map construction for controls; encode_handshake includes native computation and IPC, excludes source preprocessing and independent decode'
-        cats=np.concatenate([np.asarray(r['actions']) for r in records]);result['requested_action_distribution']={str(d):float(np.mean(cats==d+2)) for d in DELTAS}
-        actions=np.asarray([r['requested_delta'] for r in records]);occ=np.asarray(occupancies)
-        result['spatial_action_diagnostics']={'fraction_frames_nonuniform':float(np.mean(np.ptp(actions,axis=1)>0)),
-          'mean_delta_object_ctus':float(actions[occ>0].mean()) if (occ>0).any() else None,
-          'mean_delta_background_ctus':float(actions[occ==0].mean()) if (occ==0).any() else None,
-          'per_ctu_distribution':[{str(d):float(np.mean(actions[:,i]==d)) for d in DELTAS} for i in range(12)]}
+        req_deltas=np.concatenate([np.asarray(r['requested_delta']) for r in records]);result['requested_action_distribution']={str(d):float(np.mean(req_deltas==d)) for d in delta_bins}
+        actions_mat=np.asarray([r['requested_delta'] for r in records]);occ=np.asarray(occupancies)
+        occ_thresh=0.3 if state_version==D5_STATE else 0.0
+        result['spatial_action_diagnostics']={'fraction_frames_nonuniform':float(np.mean(np.ptp(actions_mat,axis=1)>0)),
+          'mean_delta_object_ctus':float(actions_mat[occ>occ_thresh].mean()) if (occ>occ_thresh).any() else None,
+          'mean_delta_background_ctus':float(actions_mat[occ<=occ_thresh].mean()) if (occ<=occ_thresh).any() else None,
+          'per_ctu_distribution':[{str(d):float(np.mean(actions_mat[:,i]==d)) for d in delta_bins} for i in range(n_cells)]}
         result['mean_action_entropy']=float(np.mean([r['entropy_mean'] for r in records])) if model is not None else None
-        if state_version==D4_STATE and model is not None:
+        if uses_budget_offset(state_version) and model is not None:
             result['value_budget_identity_error']=max(r['value_budget_identity_error'] for r in records)
-        result.update(identity=identity,state_version=state_version,split=split,rate=rate,budget=state.budget,by_poc=by_poc,coding_order=[r['poc'] for r in records],model_sha256=before,deterministic=deterministic,
+        result.update(identity=identity,state_version=state_version,action_grid=grid,split=split,rate=rate,budget=state.budget,by_poc=by_poc,coding_order=[r['poc'] for r in records],model_sha256=before,deterministic=deterministic,
           anchor_bits=anchor['bits'] if anchor is not None else result['bits'],anchor_quality=anchor['task_retention_f1_v2'] if anchor is not None else result['task_retention_f1_v2'],
           psnr_y_10bit=10*np.log10(1023**2/max(np.mean([r['mse_y_10bit'] for r in records]),1e-30)))
+        if by_gop:
+            result['by_gop']=by_gop
+            result['gop_gt_miou_f1']=float(np.mean([by_gop[str(g)] for g in range(n_gops)]))
         if gt is not None:
             from .metrics import coco_ap
             ap_predictions.sort(key=lambda f:f['image_id'])
@@ -131,7 +176,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                 'ground_truth':gt_frames,'predictions':ap_predictions,'metrics':ap_metrics if ap_metrics is not None else coco_ap(gt_frames,ap_predictions)}
             if anchor is not None:
                 baseline_ap=anchor.get(ap_key)
-                if baseline_ap is None or any(baseline_ap[k]!=ap[k] for k in ('protocol','gt_sha256','ground_truth')):
+                if baseline_ap is None or any(baseline_ap[k]!=ap[k] for k in ('gt_sha256','ground_truth')):
                     raise ValueError('Anchor Validation AP protocol/GT mismatch')
             else:baseline_ap=ap
             result.update({ap_key:ap,'anchor_'+ap_key:baseline_ap})
@@ -151,7 +196,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
         if not np.isclose(raw,expected,rtol=0,atol=1e-10):raise ValueError('Reward sum does not equal clip objective')
         if not np.isclose(sum(r['reward']['train'] for r in records),reward_scale*expected,rtol=0,atol=1e-8):raise ValueError('Scaled reward sum does not equal clip objective')
         result['raw_return']=raw;result['reward_identity_error']=abs(raw-expected)
-        if state_version in D_STATES and progress is not None:
+        if uses_disjoint_critic(state_version) and progress is not None:
             phase={}
             for rec,g in zip(records,batch['g']):
                 key=str(int(round(float(g[6])*7)));z=rec['reward'];v=phase.setdefault(key,{'frames':0,'penalty_steps':0,'refund_steps':0,'bit_component_sum':0.,'excess_bits_max':0.})

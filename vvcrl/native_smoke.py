@@ -3,7 +3,8 @@ from pathlib import Path
 import os,subprocess
 import numpy as np
 import torch
-from .config import Profile,FB,W,H,atomic_json,digest,LEGACY_STATE,FEEDBACK_STATE,RewardConfig,D1_STATE,D2_STATE,D3_STATE,COMBINED_REWARD,ONLINE_REWARD
+from .config import (Profile,FB,W,H,QG_SIZE,QG_N,atomic_json,digest,LEGACY_STATE,FEEDBACK_STATE,
+                     RewardConfig,D1_STATE,D2_STATE,D3_STATE,D5_STATE,COMBINED_REWARD,ONLINE_REWARD,D5_REWARD,D5_RATE_SAVE_COEF)
 from .episode import run_episode
 from .model import ActorCritic,model_hash
 from .ppo import PPO
@@ -89,6 +90,31 @@ def run_smoke(toolchain,output):
             if model_hash(m)==before or stats['actor_head_change']<=0 or stats['critic_head_change']<=0:raise ValueError('D-series native PPO mechanics failed: '+version)
             results[version]=result
             atomic_json(root/version/'MECHANICS_ONLY.json',{'training_ready':False,'synthetic_only':True,'stats':stats})
+    # Verify QG64 (5x8) wider [-4, +6] native action path + D5 detector-free 3-factor PPO update
+    qg_spatial=np.tile(np.array([-4,-2,0,2,4,6,0,-2],dtype=np.int64),5)
+    qg_res,_=run_episode(encoder=toolchain['encoder'],decoder=toolchain['decoder'],source=source,boxes=boxes,detector=detector,detector_identity=identity,
+        profile=profile,rate=120,folder=root/'qg64_spatial',fixed=lambda obs:qg_spatial,anchor=anchor,deterministic=True,split='train',action_grid=QG_SIZE)
+    if qg_res['bitstream_sha256']==anchor['bitstream_sha256'] or qg_res['action_audit'].get('action_grid')!=QG_SIZE:
+        raise ValueError('QG64 native action path failed')
+    if not any(qg_res['action_audit']['effective_delta_histogram'].get(str(d)) for d in (-4,4,6)):
+        raise ValueError('QG64 wider delta bins [-4, +6] had no native QP effect')
+    results['qg64_spatial']=qg_res
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(721);m5=ActorCritic(D5_STATE)
+        from .config import D5_REWARD_PROTOCOL,canonical
+        import hashlib
+        syn_gt_frames=[{'image_id':k+1,'video_id':'fixture','poc':k,'boxes':[b[:4] for b in boxes[k]]} for k in range(0,profile.frames,6)]
+        syn_gt={'protocol':D5_REWARD_PROTOCOL,'frames':syn_gt_frames,'gt_sha256':hashlib.sha256(canonical(syn_gt_frames).encode()).hexdigest()}
+        cfg5=RewardConfig(D5_REWARD,rate_save_coef=D5_RATE_SAVE_COEF)
+        anc5,_=run_episode(encoder=toolchain['encoder'],decoder=toolchain['decoder'],source=source,boxes=boxes,detector=detector,detector_identity=identity,
+            profile=profile,rate=120,folder=root/'d5_anchor',deterministic=True,split='train',state_version=D5_STATE,reward_config=cfg5,training_gt=syn_gt)
+        res5,batch5=run_episode(encoder=toolchain['encoder'],decoder=toolchain['decoder'],source=source,boxes=boxes,detector=detector,detector_identity=identity,
+            profile=profile,rate=120,folder=root/'d5_ppo_mechanics',model=m5,anchor=anc5,split='train',state_version=D5_STATE,reward_config=cfg5,training_gt=syn_gt)
+        before5=model_hash(m5);stats5=PPO(m5).update(batch5)
+        if model_hash(m5)==before5 or stats5['actor_head_change']<=0 or stats5['critic_head_change']<=0 or res5['reward_identity_error']>1e-10:
+            raise ValueError('D5 native QG64 PPO mechanics failed')
+        results[D5_STATE]=res5
+        atomic_json(root/D5_STATE/'MECHANICS_ONLY.json',{'training_ready':False,'synthetic_only':True,'stats':stats5})
     summary={'status':'PASS_NATIVE_MECHANICS_ONLY','synthetic_only':True,'training_ready':False,
       'checks':{'native_noop_parity':True,'all_five_integer_bins':True,'spatial_mapping':True,'actor_to_encoder':True,'au_bit_accounting':True,'independent_decode':True,'live_state_causality':True},
       'cases':{n:{k:r[k] for k in ('bits','actual_kbps','psnr_y_10bit','bitstream_sha256','decoder_native_parity','action_audit')} for n,r in results.items()}}

@@ -3,7 +3,8 @@ from pathlib import Path
 import itertools,json,time,uuid,math,sys
 import numpy as np
 import torch
-from .config import Profile,PPOConfig,RewardConfig,RATES,atomic_json,digest,LEGACY_STATE,CHECKPOINT_SCHEMA,D_STATES,resolve_ppo_config,resolve_reward_config
+from .config import (Profile,PPOConfig,RewardConfig,RATES,atomic_json,digest,LEGACY_STATE,CHECKPOINT_SCHEMA,
+                     D_STATES,D5_STATE,resolve_ppo_config,resolve_reward_config)
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash,state_dict_hash
 from .ppo import PPO,policy_state_diagnostics
@@ -95,9 +96,9 @@ def resume_progress(output,state):
         if json.loads(p.read_text()).get('iteration')!=int(p.stem):raise ValueError('Update journal identity mismatch')
     return progress['validation_pending']
 
-def check_update_budget(iteration,episodes,updates,schedule_size,pending):
-    if episodes<0 or iteration<0 or iteration*2!=episodes or updates<0 or (updates==0 and not pending) or episodes+2*updates>schedule_size:
-        raise ValueError('Mini schedule/resume exceeds the unique 40-update train budget or has nothing pending')
+def check_update_budget(iteration,episodes,updates,schedule_size,pending,clips_per_update=2):
+    if episodes<0 or iteration<0 or iteration*clips_per_update!=episodes or updates<0 or (updates==0 and not pending) or episodes+clips_per_update*updates>schedule_size:
+        raise ValueError('Mini schedule/resume exceeds the unique train budget or has nothing pending')
 
 def export_training_run(output,invocation,failed=False):
     """A failed attempt must not overwrite the last resumable SAFE export."""
@@ -106,18 +107,19 @@ def export_training_run(output,invocation,failed=False):
     destination=output.parent/(name+(f'_FAILED_{invocation}' if failed else '')+'_SAFE.zip')
     return export_run(output,destination)
 
-def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val_every=5,profile=Profile(),seed=20261120,resume=None,authorized=False,hours=10.,reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE):
+def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val_every=5,profile=Profile(),seed=20261120,resume=None,authorized=False,hours=10.,reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE,importance_checkpoint=None,clips_per_update=2):
     if not authorized:raise RuntimeError('Training disabled: explicitly pass --start-mini-training after reviewing full preflight')
     ppo_config=resolve_ppo_config(state_version,ppo_config)
     reward_config=resolve_reward_config(state_version,reward_config)
-    root=Path(root);output=Path(output);bind=binding(root,toolchain,profile,2,reward_config,ppo_config,train_schedule,state_version);require_gate(preflight,bind)
+    imp_sha=digest(importance_checkpoint) if importance_checkpoint else None
+    root=Path(root);output=Path(output);bind=binding(root,toolchain,profile,2,reward_config,ppo_config,train_schedule,state_version,importance_sha256=imp_sha,clips_per_update=clips_per_update);require_gate(preflight,bind)
     if type(updates) is not int or type(val_every) is not int or type(seed) is not int or updates<0 or (updates==0 and not resume) or val_every<1 or seed<0 or not math.isfinite(hours) or not 0<hours<=11.75:raise ValueError('Invalid update budget, seed, validation cadence or hours')
     rd_selection='validation_selection' in bind
     if rd_selection:
         from .data import validation_ground_truth
         val_gt=validation_ground_truth(input_root,profile.frames)
     else:val_gt={}
-    if reward_config.gt_ap:
+    if reward_config.uses_train_gt:
         from .data import training_ground_truth
         train_gt=training_ground_truth(input_root,profile.frames)
     else:train_gt={}
@@ -143,13 +145,14 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
         if pending and iteration%val_every:raise ValueError('Unexpected pending validation')
     catalog=VideoCatalog(input_root,mode='mini',seed=20261111);catalog.check_available(('train','val'))
     schedule=mixed_train_schedule(catalog.selected['train'],seed=seed) if train_schedule=='mixed' else list(itertools.product(catalog.selected['train'],RATES))
-    check_update_budget(iteration,episodes,updates,len(schedule),pending)
+    check_update_budget(iteration,episodes,updates,len(schedule),pending,clips_per_update=clips_per_update)
     deadline=time.monotonic()+hours*3600
-    def specs(items,split,snapshot,tag):
+    def specs(items,split,snapshot,tag,seed_offset=0):
         return [dict(input=str(input_root),output=str(output),tools=str(tools),encoder=str(toolchain['encoder']),decoder=str(toolchain['decoder']),
           snapshot=str(snapshot),model_sha256=model_hash(model),profile=asdict(profile),reward_config=asdict(reward_config),reward_scale=ppo_config.reward_scale,state_version=state_version,video=v,split=split,rate=r,price=prices.values[str(r)],
-          seed=seed+episodes+i,device=f'cuda:{i}',episode_id=f'{invocation}_{tag}_{i}',validation_gt=val_gt.get(v) if split=='val' else None,
-          training_gt=train_gt.get(v) if split=='train' else None) for i,(v,r) in enumerate(items)]
+          seed=seed+episodes+seed_offset+i,device=f'cuda:{i}',episode_id=f'{invocation}_{tag}_{i}',validation_gt=val_gt.get(v) if split=='val' else None,
+          training_gt=train_gt.get(v) if split=='train' else None,importance_checkpoint=str(importance_checkpoint) if importance_checkpoint else None,
+          importance_sha256=imp_sha) for i,(v,r) in enumerate(items)]
     latest=output/'checkpoints/latest.pt'
     def publish(pending):
         save_checkpoint(latest,model,ppo,prices,iteration,episodes,bind,best,seed)
@@ -199,9 +202,11 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
             if time.monotonic()>deadline-900:break
             snapshot=output/'snapshots'/f'collector_{iteration:06}.pt';snapshot.parent.mkdir(exist_ok=True)
             torch.save({'model':model.state_dict(),'state_version':state_version},snapshot)
-            items=schedule[episodes:episodes+2]
-            rows=collect(specs(items,'train',snapshot,f'train_update{iteration:06}'))
-            stats=ppo.update(load_batches(rows,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=model_hash(model)),diagnostics_path=output/'updates'/f'{iteration+1:06}_signals.npz');episodes+=2;iteration+=1
+            items=schedule[episodes:episodes+clips_per_update]
+            rows=[]
+            for chunk in range(0,len(items),2):
+                rows+=collect(specs(items[chunk:chunk+2],'train',snapshot,f'train_update{iteration:06}_c{chunk:02}',seed_offset=chunk))
+            stats=ppo.update(load_batches(rows,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=model_hash(model)),diagnostics_path=output/'updates'/f'{iteration+1:06}_signals.npz');episodes+=len(items);iteration+=1
             prices.update([r['result'] for r in rows],training=True,config=reward_config)
             atomic_json(output/'updates'/f'{iteration:06}.json',{'iteration':iteration,'episodes':episodes,'stats':stats,'prices':prices.state(),'rollout_diagnostics':rollout_summary(rows),
               'schedule_mode':train_schedule,'ppo_config':asdict(ppo_config),'completed':[{'video':r['video'],'rate':r['result']['rate'],'bits':r['result']['bits'],'budget':r['result']['budget'],'quality':r['result']['task_retention_f1_v2'],'task_utility':r['result']['task_utility'],'utility_version':r['result']['utility_version']} for r in rows]})

@@ -2,7 +2,9 @@ from dataclasses import asdict
 from pathlib import Path
 import numpy as np
 import torch
-from .config import PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,BUDGET_VALUE_SCALE,resolve_ppo_config
+from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,
+                     BUDGET_VALUE_SCALE,resolve_ppo_config,grid_dims,
+                     uses_isolated_clipping,uses_disjoint_critic,uses_budget_offset)
 
 def gae(rewards,values,terminated,gamma=1.,lam=.95,last_value=0.):
     r=np.asarray(rewards,np.float32);v=np.asarray(values,np.float32);d=np.asarray(terminated,bool)
@@ -95,6 +97,20 @@ def head_diagnostics(out):
             'mean_l1_probability_deviation':float(np.abs(p-mean).sum(axis=1).mean())}
     return result
 
+def d5_head_diagnostics(out):
+    """Per-head pre-update diagnostics for D5's 3 structured heads (base, roi, bg)."""
+    result={}
+    actions=out['factor_actions'].detach().cpu().numpy()
+    for i,(name,key) in enumerate((('base','base_logits'),('roi','roi_logits'),('bg','bg_logits'))):
+        p=out[key].softmax(-1).detach().cpu().numpy()
+        chosen=actions[:,i];n_bins=p.shape[-1];mean=p.mean(axis=0)
+        result[name]={'active_frames':int(len(p)),'mean_probabilities':mean.tolist(),
+            'std_probabilities_across_states':p.std(axis=0).tolist(),
+            'argmax_fraction':(np.bincount(p.argmax(axis=1),minlength=n_bins)/len(p)).tolist(),
+            'sampled_fraction':(np.bincount(chosen,minlength=n_bins)/len(chosen)).tolist(),
+            'mean_l1_probability_deviation':float(np.abs(p-mean).sum(axis=1).mean())}
+    return result
+
 def policy_state_diagnostics(model,batch):
     """Read-only assessment of policy behavior on the supplied stored states."""
     with torch.no_grad():
@@ -102,9 +118,17 @@ def policy_state_diagnostics(model,batch):
         g=torch.as_tensor(batch['g'],dtype=torch.float32)
         actions=torch.as_tensor(batch['actions'],dtype=torch.long)
         out=model.evaluate(x,g,actions)
+        if model.state_version==D5_STATE:
+            return d5_head_diagnostics(out)
         return {**head_diagnostics(out),'joint':joint_diagnostics(out)}
 
 def diagnostic_groups(model):
+    if model.state_version==D5_STATE:
+        groups={'actor_spatial':model.spatial,'actor_global':model.global_net,'actor_trunk':model.actor,
+                'base_head':model.base_head,'roi_head':model.roi_head,'bg_head':model.bg_head,
+                'critic_spatial':model.critic_spatial,'critic_global':model.critic_global,
+                'value_head':model.critic,'auxiliary':model.auxiliary}
+        return {k:list(v.parameters()) for k,v in groups.items()}
     groups={'actor_spatial':model.spatial,'actor_global':model.global_net,'original_head':model.actor,
             'critic_spatial':model.critic_spatial,'critic_global':model.critic_global,
             'value_head':model.critic,'auxiliary':model.auxiliary}
@@ -117,6 +141,11 @@ def norm_of(grads):
 
 def residual_mechanics_ok(model,stats):
     """Check policy-loss signal and parameter change, not useful learning."""
+    if model.state_version==D5_STATE:
+        for name in ('base_head','roi_head','bg_head'):
+            if not (stats['module_diagnostics'][name]['policy_loss_grad_norm_mean']>0 and
+                    stats['module_diagnostics'][name]['parameter_max_change']>0):return False
+        return True
     if model.state_version not in REGION_STATES:return True
     for name,region in (('roi_residual','roi'),('bg_residual','background')):
         if stats['learning_diagnostics']['head_behavior_before_update'][region]['active_frames']:
@@ -127,9 +156,9 @@ def residual_mechanics_ok(model,stats):
 class PPO:
     def __init__(self,model,config=None):
         config=resolve_ppo_config(model.state_version,config);self.model,self.config=model,config
-        if model.state_version==D4_STATE and config.reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('D4 analytic value requires reward_scale=100')
-        self.isolated=model.state_version in ISOLATED_STATES
-        if model.state_version in D_STATES:
+        if uses_budget_offset(model.state_version) and config.reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('Analytic budget value requires reward_scale=100')
+        self.isolated=uses_isolated_clipping(model.state_version)
+        if uses_disjoint_critic(model.state_version):
             ap,cp=model.actor_parameters(),model.critic_parameters()
             if set(map(id,ap)) & set(map(id,cp)) or set(map(id,ap+cp))!=set(map(id,model.parameters())):
                 raise ValueError('Actor/critic parameter partition is not disjoint and exhaustive')
@@ -148,7 +177,8 @@ class PPO:
             if len(arr)!=n or not np.isfinite(arr).all():raise ValueError('Nonfinite or mismatched PPO rollout: '+key)
         for key in ('log_prob','value','reward'):
             if np.asarray(batch[key]).shape!=(n,):raise ValueError('PPO vector shape mismatch: '+key)
-        if np.asarray(batch['aux_target']).shape!=(n,3,4) or np.asarray(batch['aux_weight']).shape!=(n,3,4) or (np.asarray(batch['aux_target'])<0).any() or (np.asarray(batch['aux_target'])>1).any() or (np.asarray(batch['aux_weight'])<0).any():raise ValueError('Invalid auxiliary target or weight')
+        ny,nx,_=grid_dims(m.state_version)
+        if np.asarray(batch['aux_target']).shape!=(n,ny,nx) or np.asarray(batch['aux_weight']).shape!=(n,ny,nx) or (np.asarray(batch['aux_target'])<0).any() or (np.asarray(batch['aux_target'])>1).any() or (np.asarray(batch['aux_weight'])<0).any():raise ValueError('Invalid auxiliary target or weight')
         if np.asarray(batch['actions']).dtype.kind not in 'iu':raise ValueError('PPO requires original categorical integer indices, never rounded actions')
         x=torch.as_tensor(batch['x'],dtype=torch.float32);g=torch.as_tensor(batch['g'],dtype=torch.float32)
         a=torch.as_tensor(batch['actions'],dtype=torch.long);old_log=torch.as_tensor(batch['log_prob'],dtype=torch.float32)
@@ -174,15 +204,21 @@ class PPO:
             replay=m.evaluate(x,g,a)
             replay_error=float((replay['log_prob']-old_log).abs().max())
             value_error=float((replay['value']-torch.as_tensor(batch['value'])).abs().max())
-            learning['head_behavior_before_update']=head_diagnostics(replay)
-            learning['joint_behavior_before_update']=joint_diagnostics(replay,raw_advantage)
-            factor_probabilities=replay['factor_logits'].softmax(-1).cpu().numpy()
-            factor_actions=replay['factor_actions'].cpu().numpy()
-            factor_active=replay['active_factors'].cpu().numpy()
+            if m.state_version==D5_STATE:
+                learning['head_behavior_before_update']=d5_head_diagnostics(replay)
+                factor_probabilities=np.concatenate([replay[k].softmax(-1).cpu().numpy() for k in ('base_logits','roi_logits','bg_logits')],axis=-1)
+                factor_actions=replay['factor_actions'].cpu().numpy()
+                factor_active=np.ones((len(x),3),dtype=bool)
+            else:
+                learning['head_behavior_before_update']=head_diagnostics(replay)
+                learning['joint_behavior_before_update']=joint_diagnostics(replay,raw_advantage)
+                factor_probabilities=replay['factor_logits'].softmax(-1).cpu().numpy()
+                factor_actions=replay['factor_actions'].cpu().numpy()
+                factor_active=replay['active_factors'].cpu().numpy()
             value_offset=replay['value_budget_offset'].cpu().numpy()
             value_residual=replay['value_residual'].cpu().numpy()
         extra_signals={}
-        if m.state_version==D4_STATE:
+        if uses_budget_offset(m.state_version):
             # References use this SAME sampled trajectory and frozen values.
             # Do not infer stochastic Q from deterministic intervention runs.
             mc_advantage,_=gae(rewards,old_values,done,c.gamma,1.)
@@ -207,8 +243,9 @@ class PPO:
                 returns_residual=residual_returns,advantage_monte_carlo=mc_advantage,
                 advantage_gae095=short_advantage)
         if not np.isfinite([replay_error,value_error]).all() or replay_error>2e-5 or value_error>2e-5:raise ValueError('Collector policy/value differs from optimizer before update')
-        before_actor=m.actor.weight.detach().clone();before_critic=m.critic[-1].weight.detach().clone();metrics=[];stopped=False
-        groups=diagnostic_groups(m) if m.state_version in D_STATES else {}
+        actor_head_params=[m.base_head.weight,m.roi_head.weight,m.bg_head.weight] if m.state_version==D5_STATE else [m.actor.weight]
+        before_actor=[p.detach().clone() for p in actor_head_params];before_critic=m.critic[-1].weight.detach().clone();metrics=[];stopped=False
+        groups=diagnostic_groups(m) if uses_disjoint_critic(m.state_version) else {}
         group_before={k:[p.detach().clone() for p in ps] for k,ps in groups.items()}
         group_metrics={k:[] for k in groups}
         policy_params=m.actor_parameters() if groups else list(m.actor.parameters())
@@ -219,7 +256,7 @@ class PPO:
                 if not torch.isfinite(kl):raise ValueError('Nonfinite PPO KL')
                 if float(kl.detach())>c.target_kl:stopped=True;break
                 policy=-torch.minimum(ratio*adv[idx],ratio.clamp(1-c.clip,1+c.clip)*adv[idx]).mean()
-                if m.state_version==D4_STATE:
+                if uses_budget_offset(m.state_version):
                     # Same value error, but make the neural target explicitly
                     # exclude the known refund. Actor uses the SAME selected
                     # shaped-return convention; no double refund/subtraction.
@@ -232,7 +269,7 @@ class PPO:
                 if not torch.isfinite(loss):raise ValueError('Nonfinite PPO objective')
                 policy_grads=torch.autograd.grad(policy,policy_params,retain_graph=True,allow_unused=True)
                 pg=dict(zip(map(id,policy_params),policy_grads))
-                policy_grad_norm=norm_of(pg.get(id(p)) for p in m.actor.parameters())
+                policy_grad_norm=norm_of(pg.get(id(p)) for p in (actor_head_params if m.state_version==D5_STATE else m.actor.parameters()))
                 # Measure entropy separately, before clipping; no optimizer mutation.
                 eg={}
                 if groups:
@@ -256,7 +293,7 @@ class PPO:
             if stopped:break
         if not metrics:raise ValueError('PPO made no optimizer steps')
         stats={k:float(np.mean([r[k] for r in metrics])) for k in metrics[0]}
-        if m.state_version in D_STATES:
+        if uses_disjoint_critic(m.state_version):
             stats['independent_gradient_clipping']=self.isolated
             stats['module_diagnostics']={name:{
                 'policy_loss_grad_norm_mean':float(np.mean([r[0] for r in group_metrics[name]])),
@@ -265,7 +302,7 @@ class PPO:
                 'parameter_max_change':max(float((p.detach()-old).abs().max()) for p,old in zip(ps,group_before[name]))
                 } for name,ps in groups.items()}
         stats.update(optimizer_steps=len(metrics),early_stop=stopped,replay_logprob_error=replay_error,replay_value_error=value_error,
-          actor_head_change=float((m.actor.weight-before_actor).abs().max().detach()),critic_head_change=float((m.critic[-1].weight-before_critic).abs().max().detach()),learning_diagnostics=learning)
+          actor_head_change=max(float((p-old).abs().max().detach()) for p,old in zip(actor_head_params,before_actor)),critic_head_change=float((m.critic[-1].weight-before_critic).abs().max().detach()),learning_diagnostics=learning)
         if diagnostics_path is not None:
             path=Path(diagnostics_path);path.parent.mkdir(parents=True,exist_ok=True)
             # Saved in Kaggle run artifacts, never in the repository or Test split.

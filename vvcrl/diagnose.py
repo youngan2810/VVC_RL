@@ -2,7 +2,7 @@
 from pathlib import Path
 from dataclasses import asdict
 import json,torch,uuid,itertools,sys
-from .config import Profile,RewardConfig,PPOConfig,atomic_json,LEGACY_STATE,D4_STATE,RATES,resolve_ppo_config,resolve_reward_config
+from .config import Profile,RewardConfig,PPOConfig,atomic_json,digest,LEGACY_STATE,D4_STATE,D5_STATE,RATES,resolve_ppo_config,resolve_reward_config,uses_rd_selection
 from .gates import binding,require_gate
 from .model import ActorCritic,model_hash
 from .train import load_checkpoint
@@ -12,31 +12,31 @@ from .collect import collect
 from .artifacts import export_run
 from .validation import validation_summary,rd_validation_summary
 
-def diagnose(root,output,gate,toolchain,input_root,tools,checkpoint,profile=Profile(),reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE,mode='auto',max_encodes=0):
-    """Explicitly bounded D4 GT-RD controls; never select a model or strategy.
-
-    D4 uses the same four Val videos/five rates/labels/cap as checkpoint
-    evaluation. Legacy teacher-only diagnostics remain available ONLY for
-    historical states. All controls below are declared before metrics are read.
-    """
+def diagnose(root,output,gate,toolchain,input_root,tools,checkpoint,profile=Profile(),reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE,mode='auto',max_encodes=0,importance_checkpoint=None,clips_per_update=2):
+    """Explicitly bounded D4/D5 GT-RD controls; never select a model or strategy."""
     ppo_config=resolve_ppo_config(state_version,ppo_config)
     reward_config=resolve_reward_config(state_version,reward_config)
-    if mode=='auto':mode='rd' if state_version==D4_STATE else 'legacy'
+    is_rd_state=uses_rd_selection(state_version)
+    if mode=='auto':mode='rd' if is_rd_state else 'legacy'
     if mode not in ('legacy','compact','rd'):raise ValueError('Unknown diagnostic mode')
     rd=mode=='rd'
-    if (state_version==D4_STATE)!=rd:raise ValueError('D4 requires GT RD diagnostics; legacy/compact modes are historical teacher-only protocols')
+    if is_rd_state!=rd:raise ValueError('D4/D5 requires GT RD diagnostics; legacy/compact modes are historical teacher-only protocols')
     if type(max_encodes) is not int or max_encodes<0:raise ValueError('Invalid diagnostic encode budget')
     catalog=VideoCatalog(input_root,mode='mini',seed=20261111)
     rates=RATES if rd else ((50,120,200) if mode=='compact' else (120,))
-    controls=(('ppo','roi_0_bg_p1','roi_m1_bg_p1','roi_m2_bg_p1','roi_0_bg_m1') if rd else
-        ('ppo','roi_0_bg_p1','roi_m1_bg_p1','roi_m2_bg_p1') if mode=='compact' else
-        ('ppo','random','fixed_m2','fixed_p2','roi_protect','roi_redistribute','roi_0_bg_p1','roi_m1_bg_p1','roi_m2_bg_p1','roi_0_bg_m1'))
+    if state_version==D5_STATE:
+        controls=('ppo','roi_0_bg_p1','qg64_roi_m2_bg_p4','qg64_roi_m2_bg_p6','qg64_temporal')
+    else:
+        controls=(('ppo','roi_0_bg_p1','roi_m1_bg_p1','roi_m2_bg_p1','roi_0_bg_m1') if rd else
+            ('ppo','roi_0_bg_p1','roi_m1_bg_p1','roi_m2_bg_p1') if mode=='compact' else
+            ('ppo','random','fixed_m2','fixed_p2','roi_protect','roi_redistribute','roi_0_bg_p1','roi_m1_bg_p1','roi_m2_bg_p1','roi_0_bg_m1'))
     items=list(itertools.product(catalog.selected['val'],rates))
-    if rd and len(catalog.selected['val'])!=4:raise ValueError('D4 RD controls require exactly four locked Validation videos')
+    if rd and len(catalog.selected['val'])!=4:raise ValueError('D4/D5 RD controls require exactly four locked Validation videos')
     planned=len(items)*(len(controls)+1) # one policy/control encode plus one uncached QPA anchor per pair
     if (rd or max_encodes) and max_encodes<planned:
         raise ValueError(f'Diagnostic encode budget too small: need up to {planned} including anchors; explicitly pass max_encodes/--max-diagnostic-encodes before any native collection')
-    output=Path(output);output.mkdir(parents=True,exist_ok=False);bind=binding(root,toolchain,profile,reward_config=reward_config,ppo_config=ppo_config,train_schedule=train_schedule,state_version=state_version);require_gate(gate,bind)
+    imp_sha=digest(importance_checkpoint) if importance_checkpoint else None
+    output=Path(output);output.mkdir(parents=True,exist_ok=False);bind=binding(root,toolchain,profile,reward_config=reward_config,ppo_config=ppo_config,train_schedule=train_schedule,state_version=state_version,importance_sha256=imp_sha,clips_per_update=clips_per_update);require_gate(gate,bind)
     if rd and 'validation_selection' not in bind:raise ValueError('D4 diagnostics require the GT RD gate, never a teacher-only gate')
     torch.set_num_threads(1);model=ActorCritic(state_version);state=load_checkpoint(checkpoint,model,PPO(model,ppo_config),bind);before=model_hash(model)
     rows={};token=uuid.uuid4().hex[:8];summaries={}
@@ -53,7 +53,8 @@ def diagnose(root,output,gate,toolchain,input_root,tools,checkpoint,profile=Prof
                 specs=[dict(input=str(input_root),output=str(output),tools=str(tools),encoder=str(toolchain['encoder']),decoder=str(toolchain['decoder']),
                     snapshot=str(checkpoint),model_sha256=before,profile=asdict(profile),reward_config=asdict(reward_config),reward_scale=ppo_config.reward_scale,state_version=state_version,video=v,split='val',rate=rate,price=state['prices']['values'][str(rate)],
                     seed=20261120+i+start,device=f'cuda:{i}',episode_id=f'{token}_{control}_{i+start}',control=control,
-                    validation_gt=val_gt.get(v)) for i,(v,rate) in enumerate(items[start:start+2])]
+                    validation_gt=val_gt.get(v),importance_checkpoint=str(importance_checkpoint) if importance_checkpoint else None,
+                    importance_sha256=imp_sha) for i,(v,rate) in enumerate(items[start:start+2])]
                 results+=collect(specs)
             rows[control]=[{'video':r['video'],**r['result']} for r in results]
             summaries[control]=(rd_validation_summary if rd else validation_summary)(results,items,reward_config)

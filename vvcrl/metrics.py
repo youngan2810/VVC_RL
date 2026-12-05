@@ -1,6 +1,6 @@
 import numpy as np
 from .locked.method import detection_assignments,boxes_checked
-from .config import CTU,NX,NY
+from .config import CTU,NX,NY,QG_SIZE,QG_NY,QG_NX
 
 def task(source,reconstructed):
     ref,pred,correct,matched=detection_assignments(source,reconstructed)
@@ -24,6 +24,56 @@ def task(source,reconstructed):
     target=np.divide(kept,counts,out=np.zeros_like(kept),where=counts>0)
     return {'score':score,'matched_iou_f1_v1':soft_iou,'legacy_f1':2*tp/denom if denom else 0.,'tp':tp,'fp':fp,'fn':fn,
             'aux_target':target,'aux_weight':counts}
+
+def gt_multi_iou_f1(gt_boxes,pred_boxes,conf_thres=0.25):
+    """Dense GT-aligned COCO multi-threshold F1 averaged across IoU 0.50:0.05:0.95.
+
+    gt_boxes: list of [x1,y1,x2,y2].
+    pred_boxes: list/array of [x1,y1,x2,y2,score] (filtered by conf_thres).
+    Returns scalar in [0, 1] (empty GT + empty pred = 1.0) and QG64 retention aux map.
+    """
+    gt=np.asarray(gt_boxes,np.float64).reshape(-1,4) if len(gt_boxes) else np.empty((0,4),np.float64)
+    pr_raw=np.asarray(pred_boxes,np.float64).reshape(-1,5) if len(pred_boxes) else np.empty((0,5),np.float64)
+    pr=pr_raw[pr_raw[:,4]>=conf_thres] if len(pr_raw) else pr_raw
+    if len(pr):pr=pr[np.argsort(-pr[:,4],kind='mergesort')]
+    counts=np.zeros((QG_NY,QG_NX),np.float32);kept=np.zeros_like(counts)
+    if len(gt)==0 and len(pr)==0:
+        return 1.0,kept,counts
+    if len(gt)==0 or len(pr)==0:
+        for b in gt:
+            qx=min(QG_NX-1,max(0,int((b[0]+b[2])/2)//QG_SIZE))
+            qy=min(QG_NY-1,max(0,int((b[1]+b[3])/2)//QG_SIZE))
+            counts[qy,qx]+=1.0
+        return 0.0,kept,counts
+    # Precompute pairwise IoU matrix (Npred, Ngt)
+    ix1=np.maximum(pr[:,None,0],gt[None,:,0]);iy1=np.maximum(pr[:,None,1],gt[None,:,1])
+    ix2=np.minimum(pr[:,None,2],gt[None,:,2]);iy2=np.minimum(pr[:,None,3],gt[None,:,3])
+    inter=np.maximum(0.0,ix2-ix1)*np.maximum(0.0,iy2-iy1)
+    area_p=np.maximum(0.0,pr[:,2]-pr[:,0])*np.maximum(0.0,pr[:,3]-pr[:,1])
+    area_g=np.maximum(0.0,gt[:,2]-gt[:,0])*np.maximum(0.0,gt[:,3]-gt[:,1])
+    iou=inter/np.maximum(area_p[:,None]+area_g[None,:]-inter,1e-12)
+    thresholds=np.linspace(0.50,0.95,10)
+    f1s=[];matched_50=set()
+    for ti,th in enumerate(thresholds):
+        used_g=set();tp=0
+        for pi in range(len(pr)):
+            best_g=-1;best_v=th-1e-12
+            for gi in range(len(gt)):
+                if gi in used_g:continue
+                v=float(iou[pi,gi])
+                if v>=best_v:best_v=v;best_g=gi
+            if best_g>=0:
+                used_g.add(best_g);tp+=1
+                if ti==0:matched_50.add(best_g)
+        denom=len(pr)+len(gt)
+        f1s.append(2.0*tp/denom if denom else 1.0)
+    for gi,b in enumerate(gt):
+        qx=min(QG_NX-1,max(0,int((b[0]+b[2])/2)//QG_SIZE))
+        qy=min(QG_NY-1,max(0,int((b[1]+b[3])/2)//QG_SIZE))
+        counts[qy,qx]+=1.0
+        if gi in matched_50:kept[qy,qx]+=1.0
+    target=np.divide(kept,counts,out=np.zeros_like(kept),where=counts>0)
+    return float(np.mean(f1s)),target,counts
 
 def summary(frames):
     if not frames:raise ValueError('No completed frames')

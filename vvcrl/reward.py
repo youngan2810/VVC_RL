@@ -12,17 +12,27 @@ def clip_objective(score,anchor_score,bits,anchor_bits,budget,price,config=Rewar
     if not np.isfinite([score,anchor_score,bits,anchor_bits,budget,price]).all() or min(bits,anchor_bits,budget)<=0 or price<0 or not 0<=score<=1 or not 0<=anchor_score<=1:
         raise ValueError('Invalid clip objective accounting')
     quality=score-anchor_score;cap=bitrate_cap(budget,anchor_bits,config)
-    bit_component=-price*((bits-anchor_bits)/budget if config.version=='paired-linear-v1' else max(0.,(bits-cap)/budget))
+    if config.version=='paired-linear-v1':
+        bit_component=-price*((bits-anchor_bits)/budget)
+    elif config.gop_gt_rate:
+        save_component=-config.rate_save_coef*((bits-anchor_bits)/budget)
+        cap_component=-price*max(0.,(bits-cap)/budget)
+        bit_component=save_component+cap_component
+    else:
+        bit_component=-price*max(0.,(bits-cap)/budget)
     return {'task_component':quality,'bit_component':bit_component,'raw':quality+bit_component,
         'budget_cap_bits':cap,'overshoot_fraction':max(0.,(bits-cap)/budget),'within_cap':bool(bits<=cap)}
 
-def reward(score,anchor_score,bits,anchor_bits,frames,budget,price,scale=100.,*,config=RewardConfig(),terminal=False,total_bits=None,anchor_total_bits=None,progress=None):
+def reward(score,anchor_score,bits,anchor_bits,frames,budget,price,scale=100.,*,config=RewardConfig(),terminal=False,total_bits=None,anchor_total_bits=None,progress=None,gop_weight=None):
     config.validate()
     if not np.isfinite([score,anchor_score,bits,anchor_bits,frames,budget,price,scale]).all() or frames<=0 or int(frames)!=frames or min(budget,bits,anchor_bits,scale)<=0 or price<0 or not 0<=score<=1 or not 0<=anchor_score<=1:
         raise ValueError('Invalid reward accounting')
     if config.gt_ap and not terminal and (score!=0 or anchor_score!=0):
         raise ValueError('GT AP task reward is terminal only; never average per-frame AP')
-    quality=(score-anchor_score) if config.gt_ap else (score-anchor_score)/frames
+    if config.gop_gt_rate:
+        quality=(score-anchor_score)*(float(gop_weight) if gop_weight is not None else 0.0)
+    else:
+        quality=(score-anchor_score) if config.gt_ap else (score-anchor_score)/frames
     if config.progressive:
         if progress is None or total_bits is None:raise ValueError('Progressive reward requires causal budget context')
         previous_cap,cap=progress['previous_cap_bits'],progress['cumulative_cap_bits']
@@ -31,7 +41,9 @@ def reward(score,anchor_score,bits,anchor_bits,frames,budget,price,scale=100.,*,
         if terminal and (anchor_total_bits is None or not np.isclose(cap,bitrate_cap(budget,anchor_total_bits,config),rtol=0,atol=1e-8)):
             raise ValueError('Progressive terminal cap differs from clip objective')
         previous_excess=max(0.,total_bits-bits-previous_cap);excess=max(0.,total_bits-cap)
-        bit_component=-price*(excess-previous_excess)/budget
+        cap_component=-price*(excess-previous_excess)/budget
+        save_component=-config.rate_save_coef*(bits-anchor_bits)/budget if config.gop_gt_rate else 0.0
+        bit_component=save_component+cap_component
     elif progress is not None:raise ValueError('Unexpected progressive context for legacy reward')
     elif config.version=='paired-linear-v1':bit_component=-price*(bits-anchor_bits)/budget
     elif terminal:
