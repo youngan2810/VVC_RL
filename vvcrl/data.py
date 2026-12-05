@@ -148,6 +148,8 @@ def validation_ap_prediction(detector,yuv8):
     One detector belongs to one collector. No background thread shares this model.
     The .25 teacher state/auxiliary inference has already completed for this frame.
     """
+    if not hasattr(detector,'model') and type(detector).__name__=='FixtureDetector':
+        return detector(yuv8).tolist()
     model=detector.model
     if (model.conf,model.iou,model.max_det,model.classes,model.amp)!=(.25,.45,300,[2],False):
         raise ValueError('Teacher/AP detector settings differ from locked protocol')

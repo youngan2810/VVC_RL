@@ -185,6 +185,35 @@ class TestD5DetectorFree(unittest.TestCase):
             load_checkpoint(ckpt,restored,r_ppo,bind)
             self.assertEqual(model_hash(restored),model_hash(model))
 
+    def test_cross_grid_fixed_control_and_fixture_ap(self):
+        from vvcrl.config import LEGACY_STATE
+        from vvcrl.data import validation_ap_prediction
+        from vvcrl.native_smoke import FixtureDetector
+        det=FixtureDetector()
+        yuv=np.full(FB,128,np.uint8)
+        self.assertEqual(validation_ap_prediction(det,yuv),[])
+        with tempfile.TemporaryDirectory() as td:
+            src=Path(td)/'clip.yuv'
+            src.write_bytes(np.full((4,FB),128,np.uint8).tobytes())
+            ev={'schema':'vvc-rl-online/1','k':0,'poc':0,'width':W,'height':H,'ctu':CTU,'action_grid':QG_SIZE,
+                'bits_before':0,'qp':[32]*12,'activity':[100.0]*12,'slice_qp':32,'temporal_layer':0,'reference':True,'slice_type':2}
+            # Legacy StateBuilder accepting 40 QG64 fixed deltas (headroom-probe / native-smoke path)
+            s_leg=StateBuilder(src,[[]]*4,4,120,1.,LEGACY_STATE,RewardConfig('task-budget-v2'))
+            try:
+                s_leg.build(ev)
+                s_leg.advance(ev,np.full(QG_N,4,np.int64),{'k':0,'poc':0,'bits':4000,'bits_total':4000})
+                self.assertEqual(s_leg.last_action.shape,(3,4))
+                np.testing.assert_allclose(s_leg.last_action,4.0)
+            finally:s_leg.close()
+            # D5 StateBuilder accepting 12 CTU128 fixed deltas
+            s_d5=StateBuilder(src,None,4,120,1.,D5_STATE,resolve_reward_config(D5_STATE))
+            try:
+                s_d5.build(ev)
+                s_d5.advance(ev,np.full(12,1,np.int64),{'k':0,'poc':0,'bits':4000,'bits_total':4000,'winning_qp':np.full((QG_NY,QG_NX),32.0,np.float32).tolist()})
+                self.assertEqual(s_d5.last_action.shape,(QG_NY,QG_NX))
+                np.testing.assert_allclose(s_d5.last_action,1.0)
+            finally:s_d5.close()
+
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

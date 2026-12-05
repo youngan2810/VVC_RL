@@ -157,5 +157,17 @@ class StateBuilder:
                 self.previous_qp=qp.copy();self.previous_response=qp-prior_qpa;self.previous_roi=roi.copy()
                 self.feedback_global=np.asarray([gap/63,int(roi.any()),int((~roi).any())],np.float32)
             self.pending=None
-        self.last_action=np.asarray(deltas,np.float32).reshape(self.ny,self.nx);self.last_bits=outcome['bits'];self.used=outcome['bits_total'];self.last_poc=event['poc'];self.k+=1
+        arr=np.asarray(deltas,np.float32)
+        if arr.size==self.ny*self.nx:
+            self.last_action=arr.reshape(self.ny,self.nx)
+        elif arr.size==QG_NY*QG_NX and (self.ny,self.nx)==(NY,NX):
+            # Fixed QG64 control evaluated under legacy state (e.g. headroom-probe / native-smoke)
+            q=arr.reshape(QG_NY,QG_NX)
+            self.last_action=np.array([[q[y*2:min(QG_NY,(y+1)*2),x*2:min(QG_NX,(x+1)*2)].mean() for x in range(NX)] for y in range(NY)],np.float32)
+        elif arr.size==NY*NX and (self.ny,self.nx)==(QG_NY,QG_NX):
+            # Fixed CTU128 control evaluated under D5 diagnostics
+            self.last_action=ctu128_to_qg64(arr)
+        else:
+            raise ValueError('Unexpected delta shape in StateBuilder.advance')
+        self.last_bits=outcome['bits'];self.used=outcome['bits_total'];self.last_poc=event['poc'];self.k+=1
     def close(self):self.raw._mmap.close()

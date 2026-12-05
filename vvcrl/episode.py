@@ -64,8 +64,10 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     if split!='train' and not deterministic and fixed is None:raise ValueError('Validation policy must be deterministic')
     progress=ProgressiveBudget(profile.frames,rate*1000*profile.frames/30,reward_config,anchor) if reward_config.progressive else None
     before=model_hash(model) if model is not None else None
-    state=StateBuilder(source,boxes,profile.frames,rate,price,state_version,reward_config,importance_model=importance_model)
-    try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=uses_feedback(state_version),action_grid=grid)
+    fb_enabled=uses_feedback(state_version) and (model is not None or grid==action_grid_size(state_version))
+    state_ver_env=state_version if (model is not None or grid==action_grid_size(state_version)) else LEGACY_STATE
+    state=StateBuilder(source,boxes,profile.frames,rate,price,state_ver_env,reward_config,importance_model=importance_model)
+    try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=fb_enabled,action_grid=grid)
     except BaseException:state.close();raise
     batch={k:[] for k in ('x','g','actions','log_prob','value','reward','done','aux_target','aux_weight')};records=[];by_poc={};occupancies=[];timing={'state':0.,'decision':0.,'encode_handshake':0.,'decoded_detector':0.}
     n_gops=profile.frames//profile.gop;gop_scores=[[] for _ in range(n_gops)];by_gop={}
@@ -144,7 +146,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                         raise ValueError('Analytic budget value offset differs from causal reward budget context')
                     record.update(value_residual=float(out['value_residual']),value_budget_offset=value_offset,
                                   value_budget_identity_error=abs(value_offset-expected_offset))
-            if uses_feedback(state_version):record['native_feedback']={'poc':poc,'winning_qp':outcome['winning_qp'],'pre_action_ctu_qp':obs['qp']}
+            if fb_enabled:record['native_feedback']={'poc':poc,'winning_qp':outcome['winning_qp'],'pre_action_ctu_qp':obs['qp']}
             records.append(record);by_poc[str(poc)]={'score':metrics['score'],'matched_iou_f1_v1':metrics['matched_iou_f1_v1'],'bits':outcome['bits']}
             for key,val in [('x',x),('g',g),('actions',actions),('log_prob',lp),('value',value),('reward',rew['train']),('done',k==profile.frames-1),('aux_target',aux_t),('aux_weight',aux_w)]:batch[key].append(val)
             state.advance(obs,delta,outcome)
@@ -154,7 +156,13 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
         result['timing_ms_per_frame']={k:v*1000/profile.frames for k,v in timing.items()};result['timing_note']='Decision includes Actor for PPO or map construction for controls; encode_handshake includes native computation and IPC, excludes source preprocessing and independent decode'
         req_deltas=np.concatenate([np.asarray(r['requested_delta']) for r in records]);result['requested_action_distribution']={str(d):float(np.mean(req_deltas==d)) for d in delta_bins}
         actions_mat=np.asarray([r['requested_delta'] for r in records]);occ=np.asarray(occupancies)
-        occ_thresh=0.3 if state_version==D5_STATE else 0.0
+        if occ.shape[1]!=actions_mat.shape[1]:
+            from .importance import ctu128_to_qg64
+            if occ.shape[1]==12 and actions_mat.shape[1]==QG_N:
+                occ=np.stack([ctu128_to_qg64(o).ravel() for o in occ])
+            elif occ.shape[1]==QG_N and actions_mat.shape[1]==12:
+                occ=np.stack([np.array([[o.reshape(QG_NY,QG_NX)[y*2:min(QG_NY,(y+1)*2),x*2:min(QG_NX,(x+1)*2)].max() for x in range(4)] for y in range(3)]).ravel() for o in occ])
+        occ_thresh=0.3 if state_ver_env==D5_STATE else 0.0
         result['spatial_action_diagnostics']={'fraction_frames_nonuniform':float(np.mean(np.ptp(actions_mat,axis=1)>0)),
           'mean_delta_object_ctus':float(actions_mat[occ>occ_thresh].mean()) if (occ>occ_thresh).any() else None,
           'mean_delta_background_ctus':float(actions_mat[occ<=occ_thresh].mean()) if (occ<=occ_thresh).any() else None,
