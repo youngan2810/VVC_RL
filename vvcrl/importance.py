@@ -170,16 +170,16 @@ def evaluate_importance(model,samples,device='cpu'):
         return {'precision':float(prec),'recall':float(rec),'f1':float(f1)}
     return {'bce':bce,'roc_auc':_roc_auc(y,p),'at_0.3':metrics_at(0.3),'at_0.5':metrics_at(0.5),'samples':len(samples)}
 
-def train_importance_model(input_root,output,*,frames=256,epochs=30,lr=1e-3,batch_size=32,seed=20261120,device='cuda:0'):
-    """Train Stage-1 detector-free ImportanceNet strictly on Train16 GT labels."""
+def train_importance_model(input_root,output,*,frames=256,epochs=30,lr=1e-3,batch_size=32,seed=20261120,device='cuda:0',dataset_mode='mini'):
+    """Train Stage-1 detector-free ImportanceNet strictly on locked train GT labels."""
     from .locked.data import VideoCatalog
     from .data import training_ground_truth,validation_ground_truth
     out=Path(output);out.mkdir(parents=True,exist_ok=True)
     if device.startswith('cuda') and not torch.cuda.is_available():device='cpu'
     torch.manual_seed(seed);np.random.seed(seed)
-    catalog=VideoCatalog(input_root,mode='mini',seed=20261111)
+    catalog=VideoCatalog(input_root,mode=dataset_mode,seed=20261111)
     catalog.check_available(('train','val'))
-    gt_by_split={'train':training_ground_truth(input_root,frames),'val':validation_ground_truth(input_root,frames)}
+    gt_by_split={'train':training_ground_truth(input_root,frames,dataset_mode=dataset_mode),'val':validation_ground_truth(input_root,frames,dataset_mode=dataset_mode)}
     cache_dir=out/'yuv_cache';cache_dir.mkdir(exist_ok=True)
     datasets={'train':[],'val':[]}
     for split in ('train','val'):

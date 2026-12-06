@@ -63,3 +63,16 @@ def qg64_importance_action(p_imp,delta_base,delta_roi,delta_bg):
     p=np.asarray(p_imp,np.float32).reshape(QG_NY,QG_NX)
     raw=float(delta_base)+p*float(delta_roi)+(1.0-p)*float(delta_bg)
     return np.clip(np.rint(raw),-4,6).astype(np.int64).ravel()
+
+def qg64_ortho_action(p_imp,delta_roi,delta_bg,gamma=1.0):
+    """D5.1 orthogonal mapping: p_eff = p^gamma -> round(p_eff*d_roi + (1-p_eff)*d_bg) in [-4, 6]."""
+    p=np.clip(np.asarray(p_imp,np.float32).reshape(QG_NY,QG_NX),0.0,1.0)
+    p_eff=np.where(p>0.0,np.power(np.maximum(p,1e-6),float(gamma)),0.0)
+    raw=p_eff*float(delta_roi)+(1.0-p_eff)*float(delta_bg)
+    return np.clip(np.rint(raw),-4,6).astype(np.int64).ravel()
+
+def qg64_detector_free_temporal_action(p_imp,temporal_layer,reference=True):
+    """Stage-0 detector-free temporal baseline (algebraically identical to headroom probe)."""
+    if int(temporal_layer)<=2 and bool(reference):
+        return qg64_ortho_action(p_imp,-3,4,1.0)
+    return qg64_ortho_action(p_imp,0,6,1.0)

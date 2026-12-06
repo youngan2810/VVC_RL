@@ -62,8 +62,8 @@ def rd_validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
     rows=list(rows);pairs=list(expected_pairs)
     report=validation_summary(rows,pairs,reward_config)
     videos=sorted({v for v,_ in pairs})
-    if len(videos)!=4 or set(pairs)!={(v,r) for v in videos for r in RATES}:
-        raise ValueError('RD selection requires four Validation videos at all five rates')
+    if len(videos) not in (4,7) or set(pairs)!={(v,r) for v in videos for r in RATES}:
+        raise ValueError('RD selection requires locked Validation videos (4 mini or 7 full) at all five rates')
     report.update(selection_metric=VALIDATION_SELECTION,eligible_checkpoint=False,
                   eligible_utility_checkpoint=False,rd_curves=[],bd_ap50=None,bd_ap50_95=None,
                   interpretation='Validation-only real-GT RD selection. Teacher F1/utility are diagnostic, never fallback selection.',

@@ -4,12 +4,12 @@ from pathlib import Path
 import hashlib,json,multiprocessing as mp,os,time
 import numpy as np
 import torch
-from .config import (Profile,RewardConfig,atomic_json,canonical,digest,LEGACY_STATE,D5_STATE,
+from .config import (Profile,RewardConfig,atomic_json,canonical,digest,LEGACY_STATE,D5_STATE,W,H,FB,
                      UTILITY_SCHEMA,state_shape,NY,NX,grid_dims,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION)
 from .model import ActorCritic,model_hash
 from .data import DETECTOR_ID,open_detector,prepared_clip
 from .episode import run_episode,verified_result,cache_identity
-from .controls import roi_action,roi_pair_action,qg64_roi_pair_action,qg64_temporal_action
+from .controls import roi_action,roi_pair_action,qg64_roi_pair_action,qg64_temporal_action,qg64_detector_free_temporal_action
 from .importance import load_importance
 
 def anchor_episode(spec,detector,source,boxes,profile):
@@ -48,10 +48,11 @@ def _worker(spec):
     profile=Profile(**spec['profile']);detector=open_detector(spec['tools'],spec['device'])
     try:
         cache=Path(spec['output'])/'source_cache'/spec['device'].replace(':','_')
-        source,boxes,key=prepared_clip(spec['input'],cache,spec['video'],profile.frames,detector,spec['split'])
+        dataset_mode=spec.get('dataset_mode','mini')
+        source,boxes,key=prepared_clip(spec['input'],cache,spec['video'],profile.frames,detector,spec['split'],dataset_mode=dataset_mode)
         anchor=anchor_episode(spec,detector,source,boxes,profile)
         folder=Path(spec['output'])/'episodes'/spec['episode_id']
-        control=spec.get('control','ppo');fixed=None;policy=model;ctrl_grid=None
+        control=spec.get('control','ppo');fixed=None;policy=model;ctrl_grid=None;ctrl_raw=None
         if control=='random':
             rng=np.random.default_rng(spec['seed']);fixed=lambda obs:rng.integers(-2,3,12);policy=None
         elif control=='fixed_m2':fixed=lambda obs:np.full(12,-2);policy=None
@@ -67,9 +68,23 @@ def _worker(spec):
             fixed=lambda obs:qg64_roi_pair_action(boxes[obs['poc']],rd,bd);policy=None;ctrl_grid=64
         elif control=='qg64_temporal':
             fixed=lambda obs:qg64_temporal_action(boxes[obs['poc']],obs['temporal_layer'],obs['reference']);policy=None;ctrl_grid=64
+        elif control=='qg64_detector_free_temporal':
+            if imp_model is None:raise ValueError('qg64_detector_free_temporal requires importance_checkpoint')
+            ctrl_raw=np.memmap(source,dtype=np.uint8,mode='r',shape=(profile.frames,FB))
+            def _df_temp(obs):
+                p=obs['poc']
+                y_cur=ctrl_raw[p,:W*H];y_prev=ctrl_raw[p-1,:W*H] if p>0 else None
+                act=np.asarray(obs['activity'],np.float32)
+                act=np.clip(np.log((act+1e-6)/(np.median(act)+1e-6)),-4,4)/4
+                p_imp=imp_model.predict(y_cur,y_prev,obs['qp'],act)
+                return qg64_detector_free_temporal_action(p_imp,obs['temporal_layer'],obs['reference'])
+            fixed=_df_temp;policy=None;ctrl_grid=64
         elif control!='ppo':raise ValueError('Unknown diagnostic control')
-        result,batch=run_episode(encoder=spec['encoder'],decoder=spec['decoder'],source=source,boxes=boxes,detector=detector,detector_identity=DETECTOR_ID,
-          profile=profile,rate=spec['rate'],folder=folder,model=policy,fixed=fixed,anchor=anchor,price=spec['price'],deterministic=spec['split']!='train',split=spec['split'],reward_config=RewardConfig(**spec.get('reward_config',{})),state_version=version,reward_scale=spec.get('reward_scale',100.),validation_gt=spec.get('validation_gt'),training_gt=spec.get('training_gt'),action_grid=ctrl_grid,importance_model=imp_model)
+        try:
+            result,batch=run_episode(encoder=spec['encoder'],decoder=spec['decoder'],source=source,boxes=boxes,detector=detector,detector_identity=DETECTOR_ID,
+              profile=profile,rate=spec['rate'],folder=folder,model=policy,fixed=fixed,anchor=anchor,price=spec['price'],deterministic=spec['split']!='train',split=spec['split'],reward_config=RewardConfig(**spec.get('reward_config',{})),state_version=version,reward_scale=spec.get('reward_scale',100.),validation_gt=spec.get('validation_gt'),training_gt=spec.get('training_gt'),action_grid=ctrl_grid,importance_model=imp_model)
+        finally:
+            if ctrl_raw is not None:ctrl_raw._mmap.close()
         cache_meta=json.loads((cache/key/'cache.json').read_text())
         atomic_json(folder/'collector.json',{'video':spec['video'],'split':spec['split'],'device':spec['device'],'model_sha256':model_hash(model),'input_cache_key':key,'seed':spec['seed'],
           'control':control,'source_stage_timing':cache_meta.get('timing'),'state_version':version,'reward_config':result['reward_config'],'reward_scale':result['reward_scale']})

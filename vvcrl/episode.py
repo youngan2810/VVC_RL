@@ -2,20 +2,20 @@ from dataclasses import asdict
 from pathlib import Path
 import hashlib,json,time,shutil,gzip
 import numpy as np
-from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,
+from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
-                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,
-                     BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,
+                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,
+                     BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
 from .state import StateBuilder
-from .metrics import task,summary,gt_multi_iou_f1
+from .metrics import task,summary,gt_multi_iou_f1,gt_gop_ap50_95
 from .reward import reward,clip_objective,ProgressiveBudget
 from .model import model_hash
 
 def cache_identity(source,profile,rate,encoder,detector_identity,boxes,reward_config=None):
     teacher_sha=hashlib.sha256(canonical(boxes).encode()).hexdigest()
-    tname=D5_TASK if reward_config is not None and reward_config.gop_gt_rate else (GT_TASK if reward_config is not None and reward_config.gt_ap else TASK)
+    tname=D51_TASK if reward_config is not None and reward_config.gop_gt_ap else (D5_TASK if reward_config is not None and reward_config.gop_gt_rate else (GT_TASK if reward_config is not None and reward_config.gt_ap else TASK))
     return {'source_pixel_sha256':digest(source),'source_teacher_sha256':teacher_sha,'profile':asdict(profile),'rate':rate,'encoder_sha256':digest(encoder),'detector':detector_identity,'task':tname,'utility_schema':UTILITY_SCHEMA}
 
 def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profile,rate,folder,model=None,anchor=None,price=1.,deterministic=False,fixed=None,split='train',verify=True,reward_config=None,state_version=LEGACY_STATE,reward_scale=100.,validation_gt=None,training_gt=None,action_grid=None,importance_model=None):
@@ -41,7 +41,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     ap_key='training_ap' if split=='train' else 'validation_ap'
     if reward_config.uses_train_gt and gt is None:raise ValueError('GT reward requires authenticated labels for the same split; never fall back to teacher')
     if gt is not None:
-        expected_protocols=(TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL) if split=='train' else (VALIDATION_SELECTION,)
+        expected_protocols=(TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL) if split=='train' else (VALIDATION_SELECTION,)
         if gt['protocol'] not in expected_protocols:raise ValueError('GT task protocol/split differs')
         if hashlib.sha256(canonical(gt['frames']).encode()).hexdigest()!=gt['gt_sha256']:raise ValueError('GT task identity differs')
         ap_frames={f['poc']:f for f in gt['frames']}
@@ -70,7 +70,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=fb_enabled,action_grid=grid)
     except BaseException:state.close();raise
     batch={k:[] for k in ('x','g','actions','log_prob','value','reward','done','aux_target','aux_weight')};records=[];by_poc={};occupancies=[];timing={'state':0.,'decision':0.,'encode_handshake':0.,'decoded_detector':0.}
-    n_gops=profile.frames//profile.gop;gop_scores=[[] for _ in range(n_gops)];by_gop={}
+    n_gops=profile.frames//profile.gop;gop_scores=[[] for _ in range(n_gops)];gop_ap_pairs=[[] for _ in range(n_gops)];by_gop={}
     try:
         for k in range(profile.frames):
             obs=proc.observation();started=time.perf_counter();x,g=state.build(obs);poc=obs['poc'];occupancies.append(x[0].ravel().copy());timing['state']+=time.perf_counter()-started;started=time.perf_counter()
@@ -80,33 +80,38 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                     raise ValueError(f'Fixed control requires {n_cells} legal integer residuals in [{min_d},{max_d}]')
                 delta=requested.astype(np.int64).reshape(n_cells);actions=delta-min_d;lp=value=0.
             elif model is None:
-                delta=np.zeros(n_cells,np.int64);actions=(np.zeros(3,np.int64) if state_version==D5_STATE else np.full(n_cells,2,np.int64));lp=value=0.
+                delta=np.zeros(n_cells,np.int64);actions=(np.zeros(3,np.int64) if is_d5(state_version) else np.full(n_cells,2,np.int64));lp=value=0.
             else:
                 out=model.act(x,g,deterministic)
                 actions=out['actions']
-                delta=out['deltas'] if state_version==D5_STATE else (actions-2)
+                delta=out['deltas'] if is_d5(state_version) else (actions-2)
                 lp=float(out['log_prob']);value=float(out['value'])
             timing['decision']+=time.perf_counter()-started;started=time.perf_counter();outcome,recon=proc.step(delta);timing['encode_handshake']+=time.perf_counter()-started
             started=time.perf_counter();yuv8=np.minimum(255,(recon.astype(np.uint32)+2)>>2).astype(np.uint8);pred=detector(yuv8);timing['decoded_detector']+=time.perf_counter()-started;metrics=task(boxes[poc],pred)
             aux_t=metrics['aux_target'];aux_w=metrics['aux_weight']
-            if state_version==D5_STATE:
+            if is_d5(state_version):
                 aux_t=np.zeros((QG_NY,QG_NX),np.float32);aux_w=np.zeros((QG_NY,QG_NX),np.float32)
             if poc in ap_frames:
                 from .data import validation_ap_prediction
                 ap_started=time.perf_counter()
-                ap_predictions.append({'image_id':ap_frames[poc]['image_id'],'boxes':validation_ap_prediction(detector,yuv8)})
+                ap_boxes=validation_ap_prediction(detector,yuv8)
+                ap_predictions.append({'image_id':ap_frames[poc]['image_id'],'boxes':ap_boxes})
                 timing['validation_ap_detector']=timing.get('validation_ap_detector',0.)+time.perf_counter()-ap_started
-                if reward_config.gop_gt_rate or state_version==D5_STATE:
+                if reward_config.gop_gt_rate or is_d5(state_version):
                     miou_f1,gt_at,gt_aw=gt_multi_iou_f1(ap_frames[poc]['boxes'],pred)
                     gop_scores[k//profile.gop].append(miou_f1)
-                    if state_version==D5_STATE:aux_t,aux_w=gt_at,gt_aw
+                    gop_ap_pairs[k//profile.gop].append((ap_frames[poc]['boxes'],ap_boxes))
+                    if is_d5(state_version):aux_t,aux_w=gt_at,gt_aw
             baseline=anchor['by_poc'][str(poc)] if anchor is not None else {'score':metrics['score'],'matched_iou_f1_v1':metrics['matched_iou_f1_v1'],'bits':outcome['bits']}
             gop_weight=None
             if reward_config.gop_gt_rate:
                 score=anchor_score=0.0;gop_weight=0.0
                 if (k+1)%profile.gop==0:
                     gidx=k//profile.gop
-                    cur_g=float(np.mean(gop_scores[gidx])) if gop_scores[gidx] else 1.0
+                    if reward_config.gop_gt_ap:
+                        cur_g=gt_gop_ap50_95(gop_ap_pairs[gidx]) if gop_ap_pairs[gidx] else 1.0
+                    else:
+                        cur_g=float(np.mean(gop_scores[gidx])) if gop_scores[gidx] else 1.0
                     by_gop[str(gidx)]=cur_g
                     score=cur_g
                     anchor_score=float(anchor['by_gop'][str(gidx)]) if anchor is not None else cur_g
@@ -134,7 +139,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
               state_sha256=hashlib.sha256(x.tobytes()+g.tobytes()).hexdigest(),mse_y_10bit=mse,reconstruction_sha256=hashlib.sha256(recon.tobytes()).hexdigest())
             if model is not None:
                 rec_extra=dict(log_probability=lp,value=value,entropy_mean=float(out['entropy_mean']))
-                if state_version==D5_STATE:
+                if is_d5(state_version):
                     rec_extra['factor_actions']=out['factor_actions'].tolist()
                 else:
                     rec_extra['logits']=out['logits'].tolist()
@@ -162,7 +167,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                 occ=np.stack([ctu128_to_qg64(o).ravel() for o in occ])
             elif occ.shape[1]==QG_N and actions_mat.shape[1]==12:
                 occ=np.stack([np.array([[o.reshape(QG_NY,QG_NX)[y*2:min(QG_NY,(y+1)*2),x*2:min(QG_NX,(x+1)*2)].max() for x in range(4)] for y in range(3)]).ravel() for o in occ])
-        occ_thresh=0.3 if state_ver_env==D5_STATE else 0.0
+        occ_thresh=0.3 if is_d5(state_ver_env) else 0.0
         result['spatial_action_diagnostics']={'fraction_frames_nonuniform':float(np.mean(np.ptp(actions_mat,axis=1)>0)),
           'mean_delta_object_ctus':float(actions_mat[occ>occ_thresh].mean()) if (occ>occ_thresh).any() else None,
           'mean_delta_background_ctus':float(actions_mat[occ<=occ_thresh].mean()) if (occ<=occ_thresh).any() else None,
@@ -175,7 +180,11 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
           psnr_y_10bit=10*np.log10(1023**2/max(np.mean([r['mse_y_10bit'] for r in records]),1e-30)))
         if by_gop:
             result['by_gop']=by_gop
-            result['gop_gt_miou_f1']=float(np.mean([by_gop[str(g)] for g in range(n_gops)]))
+            if reward_config.gop_gt_ap:
+                result['gop_gt_ap50_95']=float(np.mean([by_gop[str(g)] for g in range(n_gops)]))
+                result['gop_gt_miou_f1']=float(np.mean([float(np.mean(gs)) if gs else 1.0 for gs in gop_scores]))
+            else:
+                result['gop_gt_miou_f1']=float(np.mean([by_gop[str(g)] for g in range(n_gops)]))
         if gt is not None:
             from .metrics import coco_ap
             ap_predictions.sort(key=lambda f:f['image_id'])

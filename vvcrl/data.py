@@ -10,8 +10,8 @@ def open_detector(tools,device):
     tools=Path(tools)
     return FrozenDetector(tools/'yolov5',tools/'yolov5n.pt',device)
 
-def prepared_clip(input_root,cache,video,frames,detector,split):
-    catalog=VideoCatalog(input_root,mode='mini',seed=20261111)
+def prepared_clip(input_root,cache,video,frames,detector,split,dataset_mode='mini'):
+    catalog=VideoCatalog(input_root,mode=dataset_mode,seed=20261111)
     if split not in ('train','val') or video not in catalog.selected[split]:raise ValueError('Video is not in the locked permitted split')
     source=catalog.source(video)
     cache_contract={'video':video,'split':split,'mov':digest(source),'frames':frames,'start':0,'detector':DETECTOR_ID,'preprocessing':catalog.lock['preprocessing']}
@@ -70,13 +70,13 @@ def label_columns(df):
 
 
 
-def validation_ground_truth(input_root,frames):
-    return task_ground_truth(input_root,frames,'val')
+def validation_ground_truth(input_root,frames,dataset_mode='mini'):
+    return task_ground_truth(input_root,frames,'val',dataset_mode=dataset_mode)
 
-def training_ground_truth(input_root,frames):
-    return task_ground_truth(input_root,frames,'train')
+def training_ground_truth(input_root,frames,dataset_mode='mini'):
+    return task_ground_truth(input_root,frames,'train',dataset_mode=dataset_mode)
 
-def task_ground_truth(input_root,frames,split):
+def task_ground_truth(input_root,frames,split,dataset_mode='mini'):
     """Authenticate the original annotation file, then select only the locked split.
 
     Missing/all-null labels are unknown, not negative examples. Object-annotated
@@ -104,8 +104,9 @@ def task_ground_truth(input_root,frames,split):
         b=pd.json_normalize(df['box2d'].map(parse));b.index=df.index
         df=df.drop(columns=['box2d']).join(b.add_prefix('box2d.'))
     cols=label_columns(df)
-    ids=VideoCatalog(input_root,mode='mini',seed=20261111).selected[split]
-    if len(ids)!=(16 if split=='train' else 4):raise ValueError('GT selection differs from locked split size')
+    ids=VideoCatalog(input_root,mode=dataset_mode,seed=20261111).selected[split]
+    expected_n=(16 if split=='train' else 4) if dataset_mode=='mini' else (65 if split=='train' else 7)
+    if len(ids)!=expected_n:raise ValueError('GT selection differs from locked split size')
     vids=df[cols['video']].astype(str).str.extract(r'([0-9a-f]{8}-[0-9a-f]{8})',expand=False)
     df=df.loc[vids.isin(ids)].copy();df['_vid']=vids.loc[df.index]
     records={x['video_id']:x for x in lock['video_records']}

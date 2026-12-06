@@ -1,6 +1,6 @@
 import math
 import numpy as np
-from .config import (W,H,CTU,NX,NY,QG_SIZE,QG_NY,QG_NX,FB,LEGACY_STATE,FEEDBACK_STATE,D5_STATE,
+from .config import (W,H,CTU,NX,NY,QG_SIZE,QG_NY,QG_NX,FB,LEGACY_STATE,FEEDBACK_STATE,D5_STATE,is_d5,
                      state_shape,uses_feedback,uses_online_budget,action_grid_size,grid_dims,
                      RewardConfig,ONLINE_REWARD,resolve_reward_config)
 from .locked.method import boxes_checked
@@ -34,8 +34,8 @@ class StateBuilder:
         self.previous_qp=np.zeros((self.ny,self.nx),np.float32);self.previous_response=np.zeros_like(self.previous_qp)
         self.previous_roi=np.zeros((self.ny,self.nx),bool);self.feedback_global=np.zeros(3,np.float32);self.pending=None
         self.frames,self.rate,self.price=frames,rate,float(price)
-        # D5 is strictly detector-free at inference: never retain source detector boxes.
-        self.boxes=None if state_version==D5_STATE else boxes
+        # D5/D5.1 is strictly detector-free at inference: never retain source detector boxes.
+        self.boxes=None if is_d5(state_version) else boxes
         self.importance_model=importance_model
         self.raw=np.memmap(source,dtype=np.uint8,mode='r',shape=(frames,FB))
         self.budget=rate*1000*frames/30
@@ -100,7 +100,7 @@ class StateBuilder:
         if (event['width'],event['height'],event['ctu'])!=(W,H,CTU):raise ValueError('Native grid changed')
         p=event['poc']
         if not 0<=p<self.frames:raise ValueError('POC out of window')
-        if self.state_version==D5_STATE:
+        if is_d5(self.state_version):
             return self._build_d5(event)
         occupancy=np.zeros((H,W),np.float32);confidence=np.zeros_like(occupancy);scale=np.zeros((NY,NX),np.float32)
         for b in boxes_checked(self.boxes[p]):
@@ -144,7 +144,7 @@ class StateBuilder:
             qp=np.asarray(outcome['winning_qp'],np.float32)
             if qp.shape!=(self.ny,self.nx) or not np.isfinite(qp).all() or (qp< -12).any() or (qp>63).any():raise ValueError('Bad winning QP map')
             area=areas(self.grid)
-            if self.state_version==D5_STATE:
+            if is_d5(self.state_version):
                 p_imp,prior_qpa=self.pending[2:]
                 w_hi=p_imp*area;w_lo=(1.0-p_imp)*area
                 hi_s=float(w_hi.sum());lo_s=float(w_lo.sum())

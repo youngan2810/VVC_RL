@@ -3,10 +3,10 @@ from pathlib import Path
 import json,platform
 import numpy as np
 import torch
-from .config import (SCHEMA,TASK,GT_TASK,D5_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,
-                     LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,D5_STATE,
+from .config import (SCHEMA,TASK,GT_TASK,D5_TASK,D51_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,
+                     LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,D5_STATE,D51_STATE,
                      BUDGET_VALUE_SCALE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,
-                     D5_REWARD_PROTOCOL,uses_budget_offset,uses_rd_selection)
+                     D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,uses_budget_offset,uses_rd_selection)
 from .data import DETECTOR_ID
 
 MANDATORY=('unit_contracts','rgb_protocol','native_noop_parity','all_five_integer_bins','spatial_mapping','actor_to_encoder',
@@ -14,17 +14,19 @@ MANDATORY=('unit_contracts','rgb_protocol','native_noop_parity','all_five_intege
  'logprob_value_replay','actor_head_updated','critic_head_updated','reward_identity','validation_no_update','checkpoint_reload')
 
 def environment():return {'python':platform.python_version(),'torch':str(torch.__version__),'numpy':np.__version__}
-def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE,importance_sha256=None,clips_per_update=2):
+def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE,importance_sha256=None,clips_per_update=2,dataset_mode='mini'):
     ppo_config=resolve_ppo_config(state_version,ppo_config)
     reward_config=resolve_reward_config(state_version,reward_config)
     profile.validate()
     if reward_config.gt_ap and ppo_config.gae_lambda!=1.:raise ValueError('GT clip AP reward requires full-clip credit lambda=1')
     if uses_budget_offset(state_version) and ppo_config.reward_scale!=BUDGET_VALUE_SCALE:raise ValueError('Analytic budget value requires reward_scale=100')
     if train_schedule not in ('blocked','mixed'):raise ValueError('Unknown training schedule')
+    if dataset_mode not in ('mini','full'):raise ValueError('Unknown dataset_mode')
     if type(clips_per_update) is not int or clips_per_update<2 or clips_per_update%2:raise ValueError('clips_per_update must be a positive even integer')
     result={'schema':SCHEMA,'task':TASK,'source_sha256':fingerprint(root),'profile':asdict(profile),'ppo':asdict(ppo_config),'train_schedule':train_schedule,'reward':asdict(reward_config),'detector':DETECTOR_ID,
       'binary_sha256':{k:digest(toolchain[k]) for k in ('encoder','vanilla','decoder')},'workers':workers,'environment':environment(),'state_version':state_version,'utility_schema':UTILITY_SCHEMA,'optimization_utility':reward_config.utility}
     if clips_per_update!=2:result['clips_per_update']=clips_per_update
+    if dataset_mode!='mini':result['dataset_mode']=dataset_mode
     if importance_sha256 is not None:result['importance_sha256']=importance_sha256
     if uses_rd_selection(state_version):
         from .config import VALIDATION_SELECTION
@@ -35,6 +37,9 @@ def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,
     if reward_config.gt_ap:
         result['task']=GT_TASK
         result['training_reward_protocol']=TRAINING_REWARD_PROTOCOL
+    elif reward_config.gop_gt_ap:
+        result['task']=D51_TASK
+        result['training_reward_protocol']=D51_REWARD_PROTOCOL
     elif reward_config.gop_gt_rate:
         result['task']=D5_TASK
         result['training_reward_protocol']=D5_REWARD_PROTOCOL

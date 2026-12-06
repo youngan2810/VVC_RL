@@ -3,7 +3,7 @@ from pathlib import Path
 import json,subprocess,sys,time
 import numpy as np
 import torch
-from .config import Profile,PPOConfig,RewardConfig,atomic_json,digest,LEGACY_STATE,D5_STATE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL
+from .config import Profile,PPOConfig,RewardConfig,atomic_json,digest,LEGACY_STATE,D5_STATE,D51_STATE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash
 from .ppo import PPO,residual_mechanics_ok
@@ -14,21 +14,21 @@ from .artifacts import export_run
 from .train import save_checkpoint,load_checkpoint
 from .reward import RatePrices
 
-def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),workers=2,seed=20261120,reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE,importance_checkpoint=None,clips_per_update=2):
+def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),workers=2,seed=20261120,reward_config=None,ppo_config=None,train_schedule='mixed',state_version=LEGACY_STATE,importance_checkpoint=None,clips_per_update=2,dataset_mode='mini'):
     ppo_config=resolve_ppo_config(state_version,ppo_config)
     reward_config=resolve_reward_config(state_version,reward_config)
     imp_sha=digest(importance_checkpoint) if importance_checkpoint else None
     root=Path(root);output=Path(output);output.mkdir(parents=True,exist_ok=False)
-    bind=binding(root,toolchain,profile,workers,reward_config,ppo_config,train_schedule,state_version,importance_sha256=imp_sha,clips_per_update=clips_per_update);checks={k:False for k in required_checks(bind)};evidence=[]
+    bind=binding(root,toolchain,profile,workers,reward_config,ppo_config,train_schedule,state_version,importance_sha256=imp_sha,clips_per_update=clips_per_update,dataset_mode=dataset_mode);checks={k:False for k in required_checks(bind)};evidence=[]
     try:
         if 'validation_selection' in bind:
             from .data import validation_ground_truth
-            val_gt=validation_ground_truth(input_root,profile.frames)
+            val_gt=validation_ground_truth(input_root,profile.frames,dataset_mode=dataset_mode)
             atomic_json(output/'VALIDATION_GT.json',val_gt)
         else:val_gt={}
         if reward_config.uses_train_gt:
             from .data import training_ground_truth
-            train_gt=training_ground_truth(input_root,profile.frames)
+            train_gt=training_ground_truth(input_root,profile.frames,dataset_mode=dataset_mode)
             atomic_json(output/'TRAINING_GT.json',train_gt)
         else:train_gt={}
         if workers!=2 or not torch.cuda.is_available() or torch.cuda.device_count()<2:raise RuntimeError('Full Kaggle preflight requires two real CUDA collectors; CPU fixture cannot authorize training')
@@ -42,18 +42,18 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
         native=run_smoke(toolchain,output/'native_smoke');checks.update(native['checks'])
         torch.set_num_threads(1);torch.manual_seed(seed);model=ActorCritic(state_version);ppo=PPO(model,ppo_config)
         snapshot=output/'collector_initial.pt';torch.save({'model':model.state_dict(),'state_version':state_version},snapshot)
-        catalog=VideoCatalog(input_root,mode='mini',seed=20261111)
+        catalog=VideoCatalog(input_root,mode=dataset_mode,seed=20261111)
         catalog.check_available(('train','val'))
         checked={}
         for split in ('train','val'):
             checked[split]=[{'video':v,'sha256':digest(catalog.source(v))} for v in catalog.selected[split]]
-        atomic_json(output/'LOCKED_DATASET_VERIFIED.json',{'splits':checked,'test_used':False})
+        atomic_json(output/'LOCKED_DATASET_VERIFIED.json',{'splits':checked,'dataset_mode':dataset_mode,'test_used':False})
         def specs(videos,split,snapshot,model,tag):
             return [dict(input=str(input_root),output=str(output),tools=str(tools),encoder=str(toolchain['encoder']),decoder=str(toolchain['decoder']),
               snapshot=str(snapshot),model_sha256=model_hash(model),profile=asdict(profile),reward_config=asdict(reward_config),reward_scale=ppo_config.reward_scale,state_version=state_version,video=v,split=split,rate=120,price=1.,
               seed=seed+i,device=f'cuda:{i}',episode_id=f'{tag}_{i}',validation_gt=val_gt.get(v) if split=='val' else None,
               training_gt=train_gt.get(v) if split=='train' else None,importance_checkpoint=str(importance_checkpoint) if importance_checkpoint else None,
-              importance_sha256=imp_sha) for i,v in enumerate(videos)]
+              importance_sha256=imp_sha,dataset_mode=dataset_mode) for i,v in enumerate(videos)]
         train=collect(specs(catalog.selected['train'][:2],'train',snapshot,model,'mechanical_train'))
         if {r['device'] for r in train}!={'cuda:0','cuda:1'} or len({r['pid'] for r in train})!=2:raise ValueError('Two-GPU collection contract failed')
         checks['two_gpu_collectors']=True;checks['real_train_rollout']=True
@@ -70,9 +70,9 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
             for row in train:
                 for key in ('training_ap','anchor_training_ap'):
                     proof=row['result'][key]
-                    checks['training_gt_ap'] &= proof['protocol'] in (TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL) and coco_ap(proof['ground_truth'],proof['predictions'])==proof['metrics'] and proof['metrics']['ap50_95'] is not None
+                    checks['training_gt_ap'] &= proof['protocol'] in (TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL) and coco_ap(proof['ground_truth'],proof['predictions'])==proof['metrics'] and proof['metrics']['ap50_95'] is not None
                 if reward_config.gop_gt_rate:
-                    checks['training_gt_ap'] &= 'by_gop' in row['result'] and 'gop_gt_miou_f1' in row['result']
+                    checks['training_gt_ap'] &= 'by_gop' in row['result'] and reward_config.utility in row['result']
             checks['training_gt_ap']=bool(checks['training_gt_ap'])
         atomic_json(output/'PPO_MECHANICAL_UPDATE.json',{'before':before,'after':model_hash(model),'stats':stats,'ppo_config':asdict(ppo_config),'train_schedule':train_schedule,'scope':'one train-only update; not evidence of useful policy'})
         after=output/'mechanical_checkpoint.pt';prices=RatePrices();prices.update([r['result'] for r in train],config=reward_config)

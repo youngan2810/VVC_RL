@@ -75,6 +75,66 @@ def gt_multi_iou_f1(gt_boxes,pred_boxes,conf_thres=0.25):
     target=np.divide(kept,counts,out=np.zeros_like(kept),where=counts>0)
     return float(np.mean(f1s)),target,counts
 
+def gt_gop_ap50_95(frame_pairs):
+    """Exact 101-point COCO-style multi-IoU AP50:95 pooled across annotated frames in a GOP.
+
+    frame_pairs: sequence of (gt_boxes, pred_boxes) where gt_boxes is [[x1,y1,x2,y2],...]
+    and pred_boxes is [[x1,y1,x2,y2,score],...] (e.g. conf>=0.001).
+    Returns scalar in [0.0, 1.0]; GOPs with zero annotated cars return 1.0 (neutral delta vs anchor).
+    """
+    thresholds=np.linspace(0.50,0.95,10)
+    r_grid=np.linspace(0.0,1.0,101)
+    total_gt=0
+    pooled_scores=[]
+    pooled_tp=[[] for _ in range(len(thresholds))]
+    for gt_boxes,pred_boxes in frame_pairs:
+        gt=np.asarray(gt_boxes,np.float64).reshape(-1,4) if len(gt_boxes) else np.empty((0,4),np.float64)
+        pr=np.asarray(pred_boxes,np.float64).reshape(-1,5) if len(pred_boxes) else np.empty((0,5),np.float64)
+        total_gt+=len(gt)
+        if not len(pr):continue
+        order=np.argsort(-pr[:,4],kind='mergesort')
+        pr=pr[order]
+        scores=pr[:,4]
+        pooled_scores.append(scores)
+        if not len(gt):
+            zeros=np.zeros(len(pr),np.float64)
+            for ti in range(len(thresholds)):pooled_tp[ti].append(zeros)
+            continue
+        ix1=np.maximum(pr[:,None,0],gt[None,:,0]);iy1=np.maximum(pr[:,None,1],gt[None,:,1])
+        ix2=np.minimum(pr[:,None,2],gt[None,:,2]);iy2=np.minimum(pr[:,None,3],gt[None,:,3])
+        inter=np.maximum(0.0,ix2-ix1)*np.maximum(0.0,iy2-iy1)
+        area_p=np.maximum(0.0,pr[:,2]-pr[:,0])*np.maximum(0.0,pr[:,3]-pr[:,1])
+        area_g=np.maximum(0.0,gt[:,2]-gt[:,0])*np.maximum(0.0,gt[:,3]-gt[:,1])
+        iou=inter/np.maximum(area_p[:,None]+area_g[None,:]-inter,1e-12)
+        for ti,th in enumerate(thresholds):
+            tp=np.zeros(len(pr),np.float64)
+            used_g=set()
+            for pi in range(len(pr)):
+                best_g=-1;best_v=th-1e-12
+                for gi in range(len(gt)):
+                    if gi in used_g:continue
+                    v=float(iou[pi,gi])
+                    if v>=best_v:best_v=v;best_g=gi
+                if best_g>=0:
+                    used_g.add(best_g);tp[pi]=1.0
+            pooled_tp[ti].append(tp)
+    if total_gt==0:return 1.0
+    if not pooled_scores:return 0.0
+    all_scores=np.concatenate(pooled_scores)
+    g_order=np.argsort(-all_scores,kind='mergesort')
+    ranks=np.arange(1,len(all_scores)+1,dtype=np.float64)
+    aps=[]
+    for ti in range(len(thresholds)):
+        tp_s=np.concatenate(pooled_tp[ti])[g_order]
+        tp_cum=np.cumsum(tp_s)
+        rec=tp_cum/float(total_gt)
+        prec=tp_cum/ranks
+        prec_env=np.maximum.accumulate(prec[::-1])[::-1]
+        idx=np.searchsorted(rec,r_grid,side='left')
+        vals=np.where(idx<len(prec_env),prec_env[np.minimum(idx,len(prec_env)-1)],0.0)
+        aps.append(float(np.mean(vals)))
+    return float(np.clip(np.mean(aps),0.0,1.0))
+
 def summary(frames):
     if not frames:raise ValueError('No completed frames')
     tp,fp,fn=[sum(x[k] for x in frames) for k in ('tp','fp','fn')]

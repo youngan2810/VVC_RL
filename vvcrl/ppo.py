@@ -2,7 +2,7 @@ from dataclasses import asdict
 from pathlib import Path
 import numpy as np
 import torch
-from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,
+from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,is_d5,
                      BUDGET_VALUE_SCALE,resolve_ppo_config,grid_dims,
                      uses_isolated_clipping,uses_disjoint_critic,uses_budget_offset)
 
@@ -98,10 +98,11 @@ def head_diagnostics(out):
     return result
 
 def d5_head_diagnostics(out):
-    """Per-head pre-update diagnostics for D5's 3 structured heads (base, roi, bg)."""
+    """Per-head pre-update diagnostics for D5 (base, roi, bg) or D5.1 (roi, bg, gamma)."""
     result={}
     actions=out['factor_actions'].detach().cpu().numpy()
-    for i,(name,key) in enumerate((('base','base_logits'),('roi','roi_logits'),('bg','bg_logits'))):
+    heads=(('roi','roi_logits'),('bg','bg_logits'),('gamma','gamma_logits')) if 'gamma_logits' in out else (('base','base_logits'),('roi','roi_logits'),('bg','bg_logits'))
+    for i,(name,key) in enumerate(heads):
         p=out[key].softmax(-1).detach().cpu().numpy()
         chosen=actions[:,i];n_bins=p.shape[-1];mean=p.mean(axis=0)
         result[name]={'active_frames':int(len(p)),'mean_probabilities':mean.tolist(),
@@ -118,11 +119,18 @@ def policy_state_diagnostics(model,batch):
         g=torch.as_tensor(batch['g'],dtype=torch.float32)
         actions=torch.as_tensor(batch['actions'],dtype=torch.long)
         out=model.evaluate(x,g,actions)
-        if model.state_version==D5_STATE:
+        if is_d5(model.state_version):
             return d5_head_diagnostics(out)
         return {**head_diagnostics(out),'joint':joint_diagnostics(out)}
 
 def diagnostic_groups(model):
+    if model.state_version==D51_STATE:
+        groups={'actor_spatial':model.spatial,'actor_global':model.global_net,'actor_trunk':model.actor,
+                'roi_head':model.roi_head,'bg_head':model.bg_head,'gamma_head':model.gamma_head,
+                'skip_roi':model.skip_roi,'skip_bg':model.skip_bg,'skip_gamma':model.skip_gamma,
+                'critic_spatial':model.critic_spatial,'critic_global':model.critic_global,
+                'value_head':model.critic,'auxiliary':model.auxiliary}
+        return {k:list(v.parameters()) for k,v in groups.items()}
     if model.state_version==D5_STATE:
         groups={'actor_spatial':model.spatial,'actor_global':model.global_net,'actor_trunk':model.actor,
                 'base_head':model.base_head,'roi_head':model.roi_head,'bg_head':model.bg_head,
@@ -141,6 +149,11 @@ def norm_of(grads):
 
 def residual_mechanics_ok(model,stats):
     """Check policy-loss signal and parameter change, not useful learning."""
+    if model.state_version==D51_STATE:
+        for name in ('roi_head','bg_head','gamma_head','skip_roi','skip_bg','skip_gamma'):
+            if not (stats['module_diagnostics'][name]['policy_loss_grad_norm_mean']>0 and
+                    stats['module_diagnostics'][name]['parameter_max_change']>0):return False
+        return True
     if model.state_version==D5_STATE:
         for name in ('base_head','roi_head','bg_head'):
             if not (stats['module_diagnostics'][name]['policy_loss_grad_norm_mean']>0 and
@@ -204,9 +217,10 @@ class PPO:
             replay=m.evaluate(x,g,a)
             replay_error=float((replay['log_prob']-old_log).abs().max())
             value_error=float((replay['value']-torch.as_tensor(batch['value'])).abs().max())
-            if m.state_version==D5_STATE:
+            if is_d5(m.state_version):
                 learning['head_behavior_before_update']=d5_head_diagnostics(replay)
-                factor_probabilities=np.concatenate([replay[k].softmax(-1).cpu().numpy() for k in ('base_logits','roi_logits','bg_logits')],axis=-1)
+                head_keys=('roi_logits','bg_logits','gamma_logits') if m.state_version==D51_STATE else ('base_logits','roi_logits','bg_logits')
+                factor_probabilities=np.concatenate([replay[k].softmax(-1).cpu().numpy() for k in head_keys],axis=-1)
                 factor_actions=replay['factor_actions'].cpu().numpy()
                 factor_active=np.ones((len(x),3),dtype=bool)
             else:
@@ -243,7 +257,12 @@ class PPO:
                 returns_residual=residual_returns,advantage_monte_carlo=mc_advantage,
                 advantage_gae095=short_advantage)
         if not np.isfinite([replay_error,value_error]).all() or replay_error>2e-5 or value_error>2e-5:raise ValueError('Collector policy/value differs from optimizer before update')
-        actor_head_params=[m.base_head.weight,m.roi_head.weight,m.bg_head.weight] if m.state_version==D5_STATE else [m.actor.weight]
+        if m.state_version==D51_STATE:
+            actor_head_params=[m.roi_head.weight,m.bg_head.weight,m.gamma_head.weight,m.skip_roi.weight,m.skip_bg.weight,m.skip_gamma.weight]
+        elif m.state_version==D5_STATE:
+            actor_head_params=[m.base_head.weight,m.roi_head.weight,m.bg_head.weight]
+        else:
+            actor_head_params=[m.actor.weight]
         before_actor=[p.detach().clone() for p in actor_head_params];before_critic=m.critic[-1].weight.detach().clone();metrics=[];stopped=False
         groups=diagnostic_groups(m) if uses_disjoint_critic(m.state_version) else {}
         group_before={k:[p.detach().clone() for p in ps] for k,ps in groups.items()}
@@ -269,7 +288,7 @@ class PPO:
                 if not torch.isfinite(loss):raise ValueError('Nonfinite PPO objective')
                 policy_grads=torch.autograd.grad(policy,policy_params,retain_graph=True,allow_unused=True)
                 pg=dict(zip(map(id,policy_params),policy_grads))
-                policy_grad_norm=norm_of(pg.get(id(p)) for p in (actor_head_params if m.state_version==D5_STATE else m.actor.parameters()))
+                policy_grad_norm=norm_of(pg.get(id(p)) for p in (actor_head_params if is_d5(m.state_version) else m.actor.parameters()))
                 # Measure entropy separately, before clipping; no optimizer mutation.
                 eg={}
                 if groups:
