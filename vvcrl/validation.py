@@ -1,7 +1,7 @@
 """Useful-learning diagnostics use the same cap as the training objective."""
 import numpy as np
 from .config import DELTAS,D5_DELTAS,RewardConfig
-from .reward import bitrate_cap
+from .reward import strict_bitrate_cap
 
 def validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
     reward_config.validate();pairs=list(expected_pairs);expected=set(pairs);seen=set();detail=[]
@@ -10,7 +10,7 @@ def validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
         r=row['result'];key=(row['video'],r['rate'])
         if key not in expected or key in seen:raise ValueError('Unexpected or duplicate validation pair')
         if r.get('split')!='val':raise ValueError('Checkpoint selection requires validation only')
-        seen.add(key);cap=bitrate_cap(r['budget'],r['anchor_bits'],reward_config)
+        seen.add(key);cap=strict_bitrate_cap(r['budget'],r['anchor_bits'],reward_config)
         scores=[r['task_retention_f1_v2'],r['anchor_quality'],r.get('task_utility',r['task_retention_f1_v2']),r.get('anchor_task_utility',r['anchor_quality'])]
         if not np.isfinite(scores+[r['bits'],r['actual_kbps']]).all() or any(not 0<=s<=1 for s in scores) or min(r['bits'],r['actual_kbps'])<=0:raise ValueError('Invalid validation quality or bit accounting')
         for name in ('matched_iou_f1_v1','anchor_matched_iou_f1_v1'):

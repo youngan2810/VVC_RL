@@ -3,7 +3,7 @@ from pathlib import Path
 import json,subprocess,sys,time
 import numpy as np
 import torch
-from .config import Profile,PPOConfig,RewardConfig,atomic_json,digest,LEGACY_STATE,D5_STATE,D51_STATE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL
+from .config import Profile,PPOConfig,RewardConfig,atomic_json,digest,LEGACY_STATE,D5_STATE,D51_STATE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash
 from .ppo import PPO,residual_mechanics_ok
@@ -70,7 +70,7 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
             for row in train:
                 for key in ('training_ap','anchor_training_ap'):
                     proof=row['result'][key]
-                    checks['training_gt_ap'] &= proof['protocol'] in (TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL) and coco_ap(proof['ground_truth'],proof['predictions'])==proof['metrics'] and proof['metrics']['ap50_95'] is not None
+                    checks['training_gt_ap'] &= proof['protocol'] in (TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL) and coco_ap(proof['ground_truth'],proof['predictions'])==proof['metrics'] and proof['metrics']['ap50_95'] is not None
                 if reward_config.gop_gt_rate:
                     checks['training_gt_ap'] &= 'by_gop' in row['result'] and reward_config.utility in row['result']
             checks['training_gt_ap']=bool(checks['training_gt_ap'])

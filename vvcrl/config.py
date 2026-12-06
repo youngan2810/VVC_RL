@@ -8,6 +8,7 @@ TASK='task_retention_f1_v2'
 GT_TASK='car_detection_gt_ap50_95'
 D5_TASK='car_detection_gop_gt_miou_rate'
 D51_TASK='car_detection_gop_gt_ap_rate'
+D51B_TASK='car_detection_gop_gt_ap_relcap'
 UPSTREAM='1a4f83bd9feeb91c6792fb8e0676b1c8f3683d4f'
 DELTAS=(-2,-1,0,1,2)
 D5_DELTAS=(-4,-3,-2,-1,0,1,2,3,4,5,6)
@@ -34,23 +35,28 @@ D3_STATE='d3-online-budget-v1'
 D4_STATE='d4-budget-value-v1'
 D5_STATE='d5-qg64-detector-free-v1'
 D51_STATE='d51-qg64-ortho-focus-v1'
-D5_FAMILY=(D5_STATE,D51_STATE)
+D51B_STATE='d51b-qg64-ortho-split-v1'
+D5_FAMILY=(D5_STATE,D51_STATE,D51B_STATE)
+D51_FAMILY=(D51_STATE,D51B_STATE)
 ONLINE_STATES=(D3_STATE,D4_STATE)
 D_STATES=(D1_STATE,D1_ISOLATED_STATE,D2_STATE,D2_NEUTRAL_STATE,*ONLINE_STATES)
 REGION_STATES=(D2_STATE,D2_NEUTRAL_STATE,*ONLINE_STATES)
 ISOLATED_STATES=(D1_ISOLATED_STATE,*REGION_STATES)
 STATE_SHAPES={LEGACY_STATE:(8,15),FEEDBACK_STATE:(11,18),
               **{v:(11,18) for v in D_STATES},**{v:(11,20) for v in ONLINE_STATES},
-              D5_STATE:(9,23),D51_STATE:(9,23)}
+              D5_STATE:(9,23),D51_STATE:(9,23),D51B_STATE:(9,23)}
 BUDGET_VALUE_SCALE=100.
 D5_RATE_SAVE_COEF=0.08
 D51_RATE_SAVE_COEF=0.015
+D51B_RATE_SAVE_COEF=0.025
 D51_PPO_LR=3e-4
 D51_PPO_EPOCHS=4
 D51_GAE_LAMBDA=0.985
+D51B_ENTROPY_COEF=0.001
 
 def is_d5(version):return version in D5_FAMILY
-def is_d51(version):return version==D51_STATE
+def is_d51(version):return version in D51_FAMILY
+def is_d51b(version):return version==D51B_STATE
 def action_grid_size(version):return QG_SIZE if version in D5_FAMILY else CTU
 def grid_dims(version):return (QG_NY,QG_NX,QG_N) if version in D5_FAMILY else (NY,NX,N)
 def uses_online_budget(version):return version in ONLINE_STATES or version in D5_FAMILY
@@ -67,11 +73,14 @@ ONLINE_REWARD='task-budget-v4-online-soft-iou'
 GT_REWARD='task-budget-v5-online-gt-ap50-95'
 D5_REWARD='task-budget-v6-gop-gt-rate'
 D51_REWARD='task-budget-v7-gop-ap-rate'
+D51B_REWARD='task-budget-v8-gop-ap-relcap'
 COMBINED_REWARD='task-budget-v3-progressive-soft-iou'
 
 def validate_experiment(state_version,reward_config):
     state_shape(state_version);reward_config.validate()
-    if state_version==D51_STATE:
+    if state_version==D51B_STATE:
+        if reward_config.version not in (D51B_REWARD,D51_REWARD,D5_REWARD,GT_REWARD):raise ValueError('D5.1b requires a D5.1b/D5.1/D5/GT task reward')
+    elif state_version==D51_STATE:
         if reward_config.version not in (D51_REWARD,D5_REWARD,GT_REWARD):raise ValueError('D5.1 requires task-budget-v7-gop-ap-rate, task-budget-v6-gop-gt-rate or task-budget-v5-online-gt-ap50-95')
     elif state_version==D5_STATE:
         if reward_config.version not in (D5_REWARD,GT_REWARD):raise ValueError('D5 requires task-budget-v6-gop-gt-rate or task-budget-v5-online-gt-ap50-95')
@@ -85,7 +94,7 @@ def state_shape(version=LEGACY_STATE):
     if version not in STATE_SHAPES:raise ValueError('Unknown state schema: '+str(version))
     return STATE_SHAPES[version]
 
-REWARD_VERSIONS=('task-budget-v2','paired-linear-v1','task-budget-v3-progressive','task-budget-v2-soft-iou','task-budget-v3-progressive-soft-iou',ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD)
+REWARD_VERSIONS=('task-budget-v2','paired-linear-v1','task-budget-v3-progressive','task-budget-v2-soft-iou','task-budget-v3-progressive-soft-iou',ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD)
 UTILITY_SCHEMA='teacher-f1-and-matched-iou/1'
 
 @dataclass(frozen=True)
@@ -94,17 +103,19 @@ class RewardConfig:
     rate_tolerance:float=.02
     rate_save_coef:float=0.0
     @property
-    def progressive(self):return self.version in ('task-budget-v3-progressive','task-budget-v3-progressive-soft-iou',ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD)
+    def progressive(self):return self.version in ('task-budget-v3-progressive','task-budget-v3-progressive-soft-iou',ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD)
     @property
-    def online(self):return self.version in (ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD)
+    def online(self):return self.version in (ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD)
     @property
     def gt_ap(self):return self.version==GT_REWARD
     @property
-    def gop_gt_rate(self):return self.version in (D5_REWARD,D51_REWARD)
+    def gop_gt_rate(self):return self.version in (D5_REWARD,D51_REWARD,D51B_REWARD)
     @property
-    def gop_gt_ap(self):return self.version==D51_REWARD
+    def gop_gt_ap(self):return self.version in (D51_REWARD,D51B_REWARD)
     @property
-    def uses_train_gt(self):return self.version in (GT_REWARD,D5_REWARD,D51_REWARD)
+    def relative_train_cap(self):return self.version==D51B_REWARD
+    @property
+    def uses_train_gt(self):return self.version in (GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD)
     @property
     def utility(self):return 'gop_gt_ap50_95' if self.gop_gt_ap else ('gop_gt_miou_f1' if self.gop_gt_rate else ('gt_ap50_95' if self.gt_ap else ('matched_iou_f1_v1' if self.version.endswith('-soft-iou') else TASK)))
     def validate(self):
@@ -112,14 +123,15 @@ class RewardConfig:
             raise ValueError('Unknown reward version or invalid bitrate tolerance')
         if not math.isfinite(float(self.rate_save_coef)) or not 0.0<=self.rate_save_coef<=1.0:
             raise ValueError('Invalid rate_save_coef; expected finite value in [0, 1]')
-        if self.rate_save_coef>0 and self.version not in (D5_REWARD,D51_REWARD):
-            raise ValueError('rate_save_coef>0 is supported only for D5/D5.1 GOP-GT rate rewards')
+        if self.rate_save_coef>0 and self.version not in (D5_REWARD,D51_REWARD,D51B_REWARD):
+            raise ValueError('rate_save_coef>0 is supported only for D5/D5.1/D5.1b GOP-GT rate rewards')
         return self
 
 def resolve_reward_config(state_version=LEGACY_STATE,config=None):
     state_shape(state_version)
     if config is None:
-        if state_version==D51_STATE:config=RewardConfig(D51_REWARD,rate_save_coef=D51_RATE_SAVE_COEF)
+        if state_version==D51B_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D51B_RATE_SAVE_COEF)
+        elif state_version==D51_STATE:config=RewardConfig(D51_REWARD,rate_save_coef=D51_RATE_SAVE_COEF)
         elif state_version==D5_STATE:config=RewardConfig(D5_REWARD,rate_save_coef=D5_RATE_SAVE_COEF)
         else:config=RewardConfig(GT_REWARD if state_version==D4_STATE else
             ONLINE_REWARD if state_version==D3_STATE else COMBINED_REWARD if state_version in D_STATES else 'task-budget-v2')
@@ -159,7 +171,9 @@ def resolve_ppo_config(state_version=LEGACY_STATE,config=None):
     """
     state_shape(state_version)
     if config is None:
-        if state_version==D51_STATE:
+        if state_version==D51B_STATE:
+            config=PPOConfig(learning_rate=D51_PPO_LR,epochs=D51_PPO_EPOCHS,gae_lambda=D51_GAE_LAMBDA,entropy_coef=D51B_ENTROPY_COEF)
+        elif state_version==D51_STATE:
             config=PPOConfig(learning_rate=D51_PPO_LR,epochs=D51_PPO_EPOCHS,gae_lambda=D51_GAE_LAMBDA)
         else:
             config=PPOConfig(gae_lambda=1. if state_version==D4_STATE else .95)
@@ -250,5 +264,13 @@ D51_REWARD_PROTOCOL={
     'schema':'train-gop-gt-ap50-95-rate/1','split':'train','videos':16,
     'objective':'dense per-GOP GT COCO-101 AP50:95 (conf>=0.001) minus mild rate-saving and cap-overshoot cost',
     'task_reward':'per-GOP32 exact 101-point multi-IoU AP50:95 over annotated frames; telescopes to clip objective',
+    'actor_receives_gt':False,'actor_detector_free':True,'test_used':False,
+}
+
+D51B_REWARD_PROTOCOL={
+    **{k:VALIDATION_SELECTION[k] for k in ('class','confidence','nms_iou','max_dets','fp32','ap','ap_engine','annotation_sha256','mapping')},
+    'schema':'train-gop-gt-ap50-95-relcap/1','split':'train','videos':16,
+    'objective':'dense per-GOP GT COCO-101 AP50:95 (conf>=0.001) with anchor-safe train cap max(strict_cap, anchor_bits) and strict validation cap',
+    'task_reward':'per-GOP32 exact 101-point multi-IoU AP50:95; eliminates phantom train penalty when QPA anchor overshoots target',
     'actor_receives_gt':False,'actor_detector_free':True,'test_used':False,
 }

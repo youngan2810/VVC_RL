@@ -2,7 +2,7 @@ from dataclasses import asdict
 from pathlib import Path
 import numpy as np
 import torch
-from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,is_d5,
+from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d51,
                      BUDGET_VALUE_SCALE,resolve_ppo_config,grid_dims,
                      uses_isolated_clipping,uses_disjoint_critic,uses_budget_offset)
 
@@ -124,7 +124,7 @@ def policy_state_diagnostics(model,batch):
         return {**head_diagnostics(out),'joint':joint_diagnostics(out)}
 
 def diagnostic_groups(model):
-    if model.state_version==D51_STATE:
+    if is_d51(model.state_version):
         groups={'actor_spatial':model.spatial,'actor_global':model.global_net,'actor_trunk':model.actor,
                 'roi_head':model.roi_head,'bg_head':model.bg_head,'gamma_head':model.gamma_head,
                 'skip_roi':model.skip_roi,'skip_bg':model.skip_bg,'skip_gamma':model.skip_gamma,
@@ -149,7 +149,7 @@ def norm_of(grads):
 
 def residual_mechanics_ok(model,stats):
     """Check policy-loss signal and parameter change, not useful learning."""
-    if model.state_version==D51_STATE:
+    if is_d51(model.state_version):
         for name in ('roi_head','bg_head','gamma_head','skip_roi','skip_bg','skip_gamma'):
             if not (stats['module_diagnostics'][name]['policy_loss_grad_norm_mean']>0 and
                     stats['module_diagnostics'][name]['parameter_max_change']>0):return False
@@ -219,7 +219,7 @@ class PPO:
             value_error=float((replay['value']-torch.as_tensor(batch['value'])).abs().max())
             if is_d5(m.state_version):
                 learning['head_behavior_before_update']=d5_head_diagnostics(replay)
-                head_keys=('roi_logits','bg_logits','gamma_logits') if m.state_version==D51_STATE else ('base_logits','roi_logits','bg_logits')
+                head_keys=('roi_logits','bg_logits','gamma_logits') if is_d51(m.state_version) else ('base_logits','roi_logits','bg_logits')
                 factor_probabilities=np.concatenate([replay[k].softmax(-1).cpu().numpy() for k in head_keys],axis=-1)
                 factor_actions=replay['factor_actions'].cpu().numpy()
                 factor_active=np.ones((len(x),3),dtype=bool)
@@ -257,7 +257,7 @@ class PPO:
                 returns_residual=residual_returns,advantage_monte_carlo=mc_advantage,
                 advantage_gae095=short_advantage)
         if not np.isfinite([replay_error,value_error]).all() or replay_error>2e-5 or value_error>2e-5:raise ValueError('Collector policy/value differs from optimizer before update')
-        if m.state_version==D51_STATE:
+        if is_d51(m.state_version):
             actor_head_params=[m.roi_head.weight,m.bg_head.weight,m.gamma_head.weight,m.skip_roi.weight,m.skip_bg.weight,m.skip_gamma.weight]
         elif m.state_version==D5_STATE:
             actor_head_params=[m.base_head.weight,m.roi_head.weight,m.bg_head.weight]

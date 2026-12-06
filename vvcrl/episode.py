@@ -2,10 +2,10 @@ from dataclasses import asdict
 from pathlib import Path
 import hashlib,json,time,shutil,gzip
 import numpy as np
-from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,
+from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
                      UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,
-                     BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,
+                     BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
 from .state import StateBuilder
@@ -15,7 +15,7 @@ from .model import model_hash
 
 def cache_identity(source,profile,rate,encoder,detector_identity,boxes,reward_config=None):
     teacher_sha=hashlib.sha256(canonical(boxes).encode()).hexdigest()
-    tname=D51_TASK if reward_config is not None and reward_config.gop_gt_ap else (D5_TASK if reward_config is not None and reward_config.gop_gt_rate else (GT_TASK if reward_config is not None and reward_config.gt_ap else TASK))
+    tname=D51B_TASK if reward_config is not None and reward_config.relative_train_cap else (D51_TASK if reward_config is not None and reward_config.gop_gt_ap else (D5_TASK if reward_config is not None and reward_config.gop_gt_rate else (GT_TASK if reward_config is not None and reward_config.gt_ap else TASK)))
     return {'source_pixel_sha256':digest(source),'source_teacher_sha256':teacher_sha,'profile':asdict(profile),'rate':rate,'encoder_sha256':digest(encoder),'detector':detector_identity,'task':tname,'utility_schema':UTILITY_SCHEMA}
 
 def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profile,rate,folder,model=None,anchor=None,price=1.,deterministic=False,fixed=None,split='train',verify=True,reward_config=None,state_version=LEGACY_STATE,reward_scale=100.,validation_gt=None,training_gt=None,action_grid=None,importance_model=None):
@@ -41,7 +41,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     ap_key='training_ap' if split=='train' else 'validation_ap'
     if reward_config.uses_train_gt and gt is None:raise ValueError('GT reward requires authenticated labels for the same split; never fall back to teacher')
     if gt is not None:
-        expected_protocols=(TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL) if split=='train' else (VALIDATION_SELECTION,)
+        expected_protocols=(TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL) if split=='train' else (VALIDATION_SELECTION,)
         if gt['protocol'] not in expected_protocols:raise ValueError('GT task protocol/split differs')
         if hashlib.sha256(canonical(gt['frames']).encode()).hexdigest()!=gt['gt_sha256']:raise ValueError('GT task identity differs')
         ap_frames={f['poc']:f for f in gt['frames']}

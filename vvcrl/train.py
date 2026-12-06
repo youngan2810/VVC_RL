@@ -4,7 +4,7 @@ import itertools,json,time,uuid,math,sys
 import numpy as np
 import torch
 from .config import (Profile,PPOConfig,RewardConfig,RATES,atomic_json,digest,LEGACY_STATE,CHECKPOINT_SCHEMA,
-                     D_STATES,D5_STATE,D51_STATE,resolve_ppo_config,resolve_reward_config)
+                     D_STATES,D5_STATE,D51_STATE,is_d51,resolve_ppo_config,resolve_reward_config)
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash,state_dict_hash
 from .ppo import PPO,policy_state_diagnostics
@@ -166,7 +166,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
         prices=RatePrices(**state['prices']);pending=resume_progress(output,state)
         if pending and iteration%val_every:raise ValueError('Unexpected pending validation')
     catalog=VideoCatalog(input_root,mode=dataset_mode,seed=20261111);catalog.check_available(('train','val'))
-    allow_multi=(state_version==D51_STATE)
+    allow_multi=is_d51(state_version)
     needed_eps=episodes+clips_per_update*updates
     schedule=epoch_train_schedule(catalog.selected['train'],total_episodes=needed_eps,train_schedule=train_schedule,seed=seed) if allow_multi else (mixed_train_schedule(catalog.selected['train'],seed=seed) if train_schedule=='mixed' else list(itertools.product(catalog.selected['train'],RATES)))
     check_update_budget(iteration,episodes,updates,len(schedule),pending,clips_per_update=clips_per_update,allow_multi_epoch=allow_multi)
@@ -222,7 +222,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
             # Never advance the train schedule past an incomplete selection point.
             pending=not finish_validation()
             if pending:return {'iteration':iteration,'episodes':episodes,**selection_progress(best,bind),'validation_pending':True}
-        do_val0=(state_version==D51_STATE) if validate_initial is None else bool(validate_initial)
+        do_val0=is_d51(state_version) if validate_initial is None else bool(validate_initial)
         if do_val0 and not resume and iteration==0 and not pending:
             if not finish_validation():
                 return {'iteration':iteration,'episodes':episodes,**selection_progress(best,bind),'validation_pending':True}

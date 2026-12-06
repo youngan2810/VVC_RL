@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
-                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,is_d5,BUDGET_VALUE_SCALE,
+                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,is_d5,is_d51,is_d51b,BUDGET_VALUE_SCALE,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
                      uses_budget_offset,uses_disjoint_critic)
 
@@ -15,7 +15,7 @@ class ActorCritic(nn.Module):
         if state_version==D5_STATE:
             self._init_d5(spatial_channels,global_channels)
             return
-        if state_version==D51_STATE:
+        if is_d51(state_version):
             self._init_d51(spatial_channels,global_channels)
             return
         self.spatial=nn.Sequential(nn.Conv2d(8,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
@@ -106,22 +106,36 @@ class ActorCritic(nn.Module):
         self.gamma_head=nn.Linear(96,len(D51_GAMMA_BINS))
         for head in (self.roi_head,self.bg_head,self.gamma_head):
             nn.init.orthogonal_(head.weight,gain=.08);nn.init.zeros_(head.bias)
-        # Explicit state skip-connection: [low_t_ref, high_t, log_rate, pressure, headroom, imp_mean, imp_max, imp_frac]
-        # Soft analytic warm-start (target max_prob=0.60): T0..2 ref -> (-3, +4, 1.0), T3..5/non-ref -> (0, +6, 1.0).
-        self.skip_roi=nn.Linear(8,len(D51_ROI_BINS),bias=False)
-        self.skip_bg=nn.Linear(8,len(D51_BG_BINS),bias=False)
-        self.skip_gamma=nn.Linear(8,len(D51_GAMMA_BINS),bias=False)
+        # Explicit state skip-connection & soft analytic warm-start.
+        # D5.1 uses 8 shared control features; D5.1b splits into 16 orthogonal
+        # temporal-layer features [low_t_ref*f8, high_t*f8] to eliminate gradient
+        # interference between reference T0..2 (12.5%) and leaf T3..5 (87.5%).
+        skip_dim=16 if is_d51b(self.state_version) else 8
+        self.skip_roi=nn.Linear(skip_dim,len(D51_ROI_BINS),bias=False)
+        self.skip_bg=nn.Linear(skip_dim,len(D51_BG_BINS),bias=False)
+        self.skip_gamma=nn.Linear(skip_dim,len(D51_GAMMA_BINS),bias=False)
         with torch.no_grad():
             self.skip_roi.weight.zero_();self.skip_bg.weight.zero_();self.skip_gamma.weight.zero_()
-            roi_gap=math.log(1.5*(len(D51_ROI_BINS)-1))
-            bg_gap=math.log(1.5*(len(D51_BG_BINS)-1))
-            gamma_gap=math.log(1.5*(len(D51_GAMMA_BINS)-1))
-            self.skip_roi.weight[D51_ROI_BINS.index(-3),0]=roi_gap
-            self.skip_roi.weight[D51_ROI_BINS.index(0),1]=roi_gap
-            self.skip_bg.weight[D51_BG_BINS.index(4),0]=bg_gap
-            self.skip_bg.weight[D51_BG_BINS.index(6),1]=bg_gap
-            self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),0]=gamma_gap
-            self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),1]=gamma_gap
+            def _gap(p,k):return math.log((p/(1.0-p))*(k-1))
+            if is_d51b(self.state_version):
+                # Looser prior on T0..2 ref (0.50/0.50/0.55) to focus exploration on reference frames;
+                # firmer prior on T3..5 non-ref (0.65) to prevent wasteful bit drift on leaf frames.
+                self.skip_roi.weight[D51_ROI_BINS.index(-3),0]=_gap(0.50,len(D51_ROI_BINS))
+                self.skip_roi.weight[D51_ROI_BINS.index(0),8]=_gap(0.65,len(D51_ROI_BINS))
+                self.skip_bg.weight[D51_BG_BINS.index(4),0]=_gap(0.50,len(D51_BG_BINS))
+                self.skip_bg.weight[D51_BG_BINS.index(6),8]=_gap(0.65,len(D51_BG_BINS))
+                self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),0]=_gap(0.55,len(D51_GAMMA_BINS))
+                self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),8]=_gap(0.65,len(D51_GAMMA_BINS))
+            else:
+                roi_gap=_gap(0.60,len(D51_ROI_BINS))
+                bg_gap=_gap(0.60,len(D51_BG_BINS))
+                gamma_gap=_gap(0.60,len(D51_GAMMA_BINS))
+                self.skip_roi.weight[D51_ROI_BINS.index(-3),0]=roi_gap
+                self.skip_roi.weight[D51_ROI_BINS.index(0),1]=roi_gap
+                self.skip_bg.weight[D51_BG_BINS.index(4),0]=bg_gap
+                self.skip_bg.weight[D51_BG_BINS.index(6),1]=bg_gap
+                self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),0]=gamma_gap
+                self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),1]=gamma_gap
         # Disjoint Critic & action-conditioned QG64 Auxiliary retention head
         self.critic_spatial=nn.Sequential(
             nn.Conv2d(spatial_channels,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),
@@ -134,7 +148,7 @@ class ActorCritic(nn.Module):
         self.register_buffer('_d51_gamma',torch.tensor(D51_GAMMA_BINS,dtype=torch.float32),persistent=False)
 
     def actor_parameters(self):
-        if self.state_version==D51_STATE:
+        if is_d51(self.state_version):
             return [p for m in (self.spatial,self.global_net,self.actor,self.roi_head,self.bg_head,self.gamma_head,self.skip_roi,self.skip_bg,self.skip_gamma) for p in m.parameters()]
         if self.state_version==D5_STATE:
             return [p for m in (self.spatial,self.global_net,self.actor,self.base_head,self.roi_head,self.bg_head) for p in m.parameters()]
@@ -213,7 +227,7 @@ class ActorCritic(nn.Module):
         }
 
     def _evaluate_d51(self,x,g,actions=None,deterministic=False):
-        sc,gc=state_shape(D51_STATE)
+        sc,gc=state_shape(self.state_version)
         if x.ndim!=4 or x.shape[1:]!=(sc,QG_NY,QG_NX) or g.shape!=(len(x),gc):raise ValueError('D5.1 state shape mismatch')
         batch=len(x)
         z=self.spatial(x);gz=self.global_net(g)
@@ -226,7 +240,11 @@ class ActorCritic(nn.Module):
         ctx=torch.cat([wpool(z,w_hi),wpool(z,w_lo),gz,wpool(x,w_hi),wpool(x,w_lo),g],dim=1)
         h=self.actor(ctx)
         low_t_ref=((g[:,6]<=2.5/7.0)&(g[:,7]>0.5)).to(g.dtype)
-        s_ctrl=torch.stack([low_t_ref,1.0-low_t_ref,g[:,0],g[:,18],g[:,19],g[:,20],g[:,21],g[:,22]],dim=1)
+        if is_d51b(self.state_version):
+            f8=torch.stack([torch.ones_like(low_t_ref),g[:,0],g[:,18],g[:,19],g[:,20],g[:,21],g[:,22],g[:,5]],dim=1)
+            s_ctrl=torch.cat([low_t_ref[:,None]*f8,(1.0-low_t_ref)[:,None]*f8],dim=1)
+        else:
+            s_ctrl=torch.stack([low_t_ref,1.0-low_t_ref,g[:,0],g[:,18],g[:,19],g[:,20],g[:,21],g[:,22]],dim=1)
         lr=self.roi_head(h)+self.skip_roi(s_ctrl)
         lg=self.bg_head(h)+self.skip_bg(s_ctrl)
         lm=self.gamma_head(h)+self.skip_gamma(s_ctrl)
@@ -263,7 +281,7 @@ class ActorCritic(nn.Module):
     def evaluate(self,x,g,actions=None,deterministic=False):
         if self.state_version==D5_STATE:
             return self._evaluate_d5(x,g,actions,deterministic)
-        if self.state_version==D51_STATE:
+        if is_d51(self.state_version):
             return self._evaluate_d51(x,g,actions,deterministic)
         z,pool=self.features(x,g);batch=len(x)
         roi=(x[:,0]>0).reshape(batch,N)

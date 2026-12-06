@@ -1,9 +1,9 @@
 from pathlib import Path
 from dataclasses import replace
 import argparse,json
-from .config import (Profile,RewardConfig,PPOConfig,STATE_SHAPES,LEGACY_STATE,D5_STATE,D51_STATE,
-                     D5_REWARD,D51_REWARD,D5_RATE_SAVE_COEF,D51_RATE_SAVE_COEF,REWARD_VERSIONS,
-                     resolve_ppo_config,resolve_reward_config)
+from .config import (Profile,RewardConfig,PPOConfig,STATE_SHAPES,LEGACY_STATE,D5_STATE,D51_STATE,D51B_STATE,
+                     D5_REWARD,D51_REWARD,D51B_REWARD,D5_RATE_SAVE_COEF,D51_RATE_SAVE_COEF,D51B_RATE_SAVE_COEF,
+                     REWARD_VERSIONS,resolve_ppo_config,resolve_reward_config)
 
 def main():
     p=argparse.ArgumentParser(description='VVC QPA residual PPO; training is opt-in and full-preflight gated')
@@ -15,8 +15,9 @@ def main():
     p.add_argument('--seed',type=int,default=20261120)
     p.add_argument('--gamma',type=float,default=1.0)
     p.add_argument('--gae-lambda',type=float,default=None,help='D4: 1.0; D5.1: 0.985; D5/historical: 0.95')
-    p.add_argument('--learning-rate',type=float,default=None,help='Override PPO learning rate (D5.1 default 3e-4)')
-    p.add_argument('--ppo-epochs',type=int,default=None,help='Override PPO epochs per update (D5.1 default 4)')
+    p.add_argument('--learning-rate',type=float,default=None,help='Override PPO learning rate (D5.1/D5.1b default 3e-4)')
+    p.add_argument('--ppo-epochs',type=int,default=None,help='Override PPO epochs per update (D5.1/D5.1b default 4)')
+    p.add_argument('--entropy-coef',type=float,default=None,help='Override PPO entropy coefficient (D5.1b default 0.001)')
     p.add_argument('--state-version',choices=tuple(STATE_SHAPES),default=LEGACY_STATE)
     p.add_argument('--train-schedule',choices=['blocked','mixed'],default='mixed')
     p.add_argument('--dataset-mode',choices=['mini','full'],default='mini',help='Locked dataset split mode: mini (16/4) or full (65/7)')
@@ -48,14 +49,15 @@ def main():
         run_headroom_probe(a.output,t,a.input,a.tools,profile=profile,importance_checkpoint=a.importance_checkpoint,max_encodes=a.max_diagnostic_encodes,device=a.device,rate_tolerance=a.rate_tolerance);return
     reward_default=resolve_reward_config(a.state_version)
     rv=a.reward_version or reward_default.version
-    default_rsc=D51_RATE_SAVE_COEF if rv==D51_REWARD else (D5_RATE_SAVE_COEF if rv==D5_REWARD else 0.0)
+    default_rsc=D51B_RATE_SAVE_COEF if rv==D51B_REWARD else (D51_RATE_SAVE_COEF if rv==D51_REWARD else (D5_RATE_SAVE_COEF if rv==D5_REWARD else 0.0))
     rsc=default_rsc if a.rate_save_coef is None else a.rate_save_coef
     reward_config=resolve_reward_config(a.state_version,RewardConfig(rv,a.rate_tolerance,rate_save_coef=rsc))
     defaults=resolve_ppo_config(a.state_version)
     ppo_config=replace(defaults,gamma=a.gamma,
                        gae_lambda=defaults.gae_lambda if a.gae_lambda is None else a.gae_lambda,
                        learning_rate=defaults.learning_rate if a.learning_rate is None else a.learning_rate,
-                       epochs=defaults.epochs if a.ppo_epochs is None else a.ppo_epochs).validate()
+                       epochs=defaults.epochs if a.ppo_epochs is None else a.ppo_epochs,
+                       entropy_coef=defaults.entropy_coef if a.entropy_coef is None else a.entropy_coef).validate()
     if a.command=='preflight':
         from .preflight import full_preflight
         full_preflight(root,a.output,t,a.input,a.tools,profile,seed=a.seed,reward_config=reward_config,ppo_config=ppo_config,train_schedule=a.train_schedule,state_version=a.state_version,importance_checkpoint=a.importance_checkpoint,clips_per_update=a.clips_per_update,dataset_mode=a.dataset_mode);return

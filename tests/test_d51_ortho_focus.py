@@ -5,17 +5,17 @@ import tempfile,unittest
 import numpy as np
 import torch
 
-from vvcrl.config import (W,H,FB,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,D51_STATE,D51_REWARD,
-                          D51_RATE_SAVE_COEF,D51_PPO_LR,D51_PPO_EPOCHS,D51_GAE_LAMBDA,
+from vvcrl.config import (W,H,FB,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,D51_STATE,D51_REWARD,D51B_STATE,D51B_REWARD,
+                          D51_RATE_SAVE_COEF,D51B_RATE_SAVE_COEF,D51_PPO_LR,D51_PPO_EPOCHS,D51_GAE_LAMBDA,D51B_ENTROPY_COEF,
                           D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
-                          RewardConfig,PPOConfig,state_shape,is_d5,is_d51,
+                          RewardConfig,PPOConfig,state_shape,is_d5,is_d51,is_d51b,
                           resolve_reward_config,resolve_ppo_config,validate_experiment)
 from vvcrl.controls import qg64_importance_action,qg64_ortho_action,qg64_detector_free_temporal_action
 from vvcrl.importance import ImportanceNet
 from vvcrl.metrics import gt_gop_ap50_95,gt_multi_iou_f1,coco_ap
 from vvcrl.model import ActorCritic,model_hash
 from vvcrl.ppo import PPO,residual_mechanics_ok,d5_head_diagnostics
-from vvcrl.reward import reward,clip_objective,ProgressiveBudget,RatePrices
+from vvcrl.reward import reward,clip_objective,ProgressiveBudget,RatePrices,strict_bitrate_cap,bitrate_cap
 from vvcrl.state import StateBuilder
 from vvcrl.train import save_checkpoint,load_checkpoint,mixed_train_schedule,epoch_train_schedule,check_update_budget
 
@@ -211,6 +211,100 @@ class TestD51OrthoFocus(unittest.TestCase):
         check_update_budget(0,0,20,80,False,clips_per_update=8,allow_multi_epoch=True)
         with self.assertRaises(ValueError):
             check_update_budget(0,0,20,80,False,clips_per_update=8,allow_multi_epoch=False)
+
+    def test_d51b_relative_train_cap_eliminates_anchor_overshoot_penalty(self):
+        self.assertTrue(is_d5(D51B_STATE) and is_d51(D51B_STATE) and is_d51b(D51B_STATE))
+        rc_b=resolve_reward_config(D51B_STATE)
+        rc_old=resolve_reward_config(D51_STATE)
+        pc_b=resolve_ppo_config(D51B_STATE)
+        self.assertEqual(rc_b.version,D51B_REWARD)
+        self.assertAlmostEqual(rc_b.rate_save_coef,D51B_RATE_SAVE_COEF)
+        self.assertAlmostEqual(pc_b.entropy_coef,D51B_ENTROPY_COEF)
+        self.assertTrue(rc_b.relative_train_cap and not rc_old.relative_train_cap)
+        # Exact 00ce8219 120k scenario: QPA anchor overshoots target budget by +11.4%, RL saves -1.3% vs QPA
+        frames=64;gop=32;n_gops=2;budget=256000.0;price=1.0
+        anc_step=4456;anc_total=anc_step*frames # 285184 = 1.114 * budget
+        rl_step=4400;rl_total=rl_step*frames    # 281600 < anchor_bits!
+        obj_old=clip_objective(0.25,0.24,rl_total,anc_total,budget,price,rc_old)
+        obj_new=clip_objective(0.25,0.24,rl_total,anc_total,budget,price,rc_b)
+        self.assertLess(obj_old['bit_component'],-0.07) # phantom penalty in D5.1!
+        self.assertGreater(obj_new['bit_component'],0.0) # clean mild saving bonus in D5.1b!
+        self.assertEqual(obj_new['overshoot_fraction'],0.0)
+        # Strict validation cap remains completely unchanged (never relaxed!)
+        self.assertAlmostEqual(strict_bitrate_cap(budget,anc_total,rc_b),budget*1.02,places=6)
+        self.assertAlmostEqual(bitrate_cap(budget,anc_total,rc_b),float(anc_total),places=6)
+        # ProgressiveBudget telescoping identity holds exactly on anchor-overshoot clips
+        anchor={'bits':anc_total,'coding_order':list(range(frames)),
+                'by_poc':{str(k):{'bits':anc_step} for k in range(frames)},'by_gop':{'0':0.24,'1':0.24}}
+        pb=ProgressiveBudget(frames,budget,rc_b,anchor)
+        tot=0;raw_sum=0.0
+        for k in range(frames):
+            tot+=rl_step;ctx=pb.step(k,rl_step,tot)
+            is_end=(k+1)%gop==0
+            r=reward(0.25 if is_end else 0.0,0.24 if is_end else 0.0,rl_step,anc_step,frames,budget,price,
+                     config=rc_b,terminal=(k==frames-1),total_bits=tot,anchor_total_bits=anc_total,
+                     progress=ctx,gop_weight=(1.0/n_gops if is_end else 0.0))
+            raw_sum+=r['raw']
+        self.assertAlmostEqual(raw_sum,obj_new['raw'],places=10)
+
+    def test_d51b_split_temporal_skip_zero_gradient_interference_and_ppo(self):
+        rng=np.random.default_rng(17)
+        x_b=rng.uniform(0.0,1.0,(16,9,QG_NY,QG_NX)).astype(np.float32);x_b[:,6]=1.0
+        g_b=np.zeros((16,23),np.float32)
+        g_b[:,0]=np.linspace(-0.8,0.5,16);g_b[:,5]=0.5;g_b[:,14]=0.1;g_b[:,18]=0.01;g_b[:,19]=0.1
+        g_b[:,20]=0.25;g_b[:,21]=0.8;g_b[:,22]=0.3
+        for i in range(8):g_b[i,6]=(i%3)/7.0;g_b[i,7]=1.0
+        for i in range(8,16):g_b[i,6]=(3+(i%3))/7.0;g_b[i,7]=float(i%2)
+        for seed in range(5):
+            torch.manual_seed(seed)
+            m=ActorCritic(D51B_STATE).eval()
+            self.assertEqual(m.skip_roi.weight.shape,(len(D51_ROI_BINS),16))
+            out=m.evaluate(torch.from_numpy(x_b),torch.from_numpy(g_b),deterministic=True)
+            acts=out['actions'].numpy()
+            for i in range(8):
+                self.assertEqual(tuple(acts[i].tolist()),(D51_ROI_BINS.index(-3),D51_BG_BINS.index(4),D51_GAMMA_BINS.index(1.0)))
+            for i in range(8,16):
+                self.assertEqual(tuple(acts[i].tolist()),(D51_ROI_BINS.index(0),D51_BG_BINS.index(6),D51_GAMMA_BINS.index(1.0)))
+            # T0..2 prior is looser (~0.50) than T3..5 prior (~0.65)
+            p_bg=out['bg_logits'].softmax(-1).detach().numpy()
+            self.assertLess(float(p_bg[:8].max(-1).mean()),float(p_bg[8:].max(-1).mean())-0.08)
+        # Zero gradient interference between T0..2 (cols 0..7) and T3..5 (cols 8..15)
+        torch.manual_seed(3)
+        m=ActorCritic(D51B_STATE)
+        m.zero_grad()
+        out_hi=m.evaluate(torch.from_numpy(x_b[8:]),torch.from_numpy(g_b[8:]))
+        (out_hi['roi_logits'].sum()+out_hi['bg_logits'].sum()+out_hi['gamma_logits'].sum()).backward()
+        self.assertEqual(float(m.skip_roi.weight.grad[:,:8].abs().max()),0.0)
+        self.assertEqual(float(m.skip_bg.weight.grad[:,:8].abs().max()),0.0)
+        self.assertGreater(float(m.skip_roi.weight.grad[:,8:].abs().max()),0.0)
+        m.zero_grad()
+        out_lo=m.evaluate(torch.from_numpy(x_b[:8]),torch.from_numpy(g_b[:8]))
+        (out_lo['roi_logits'].sum()+out_lo['bg_logits'].sum()+out_lo['gamma_logits'].sum()).backward()
+        self.assertEqual(float(m.skip_roi.weight.grad[:,8:].abs().max()),0.0)
+        self.assertGreater(float(m.skip_roi.weight.grad[:,:8].abs().max()),0.0)
+        # Full PPO update & checkpoint round-trip
+        ppo=PPO(m)
+        self.assertAlmostEqual(ppo.config.entropy_coef,0.001)
+        n=64
+        x=np.tile(x_b,(4,1,1,1));g=np.tile(g_b,(4,1))
+        acts=[];lps=[];vals=[]
+        for i in range(n):
+            o=m.act(x[i],g[i],deterministic=False)
+            acts.append(o['actions']);lps.append(float(o['log_prob']));vals.append(float(o['value']))
+        done=np.zeros(n,dtype=bool);done[31]=True;done[63]=True
+        batch={'x':x,'g':g,'actions':np.asarray(acts,np.int64),'log_prob':np.asarray(lps,np.float32),
+               'value':np.asarray(vals,np.float32),'reward':rng.normal(0.3,0.8,n).astype(np.float32),'done':done,
+               'aux_target':np.full((n,QG_NY,QG_NX),0.5,np.float32),'aux_weight':np.ones((n,QG_NY,QG_NX),np.float32)}
+        stats=ppo.update(batch)
+        self.assertLess(stats['replay_logprob_error'],1e-5)
+        self.assertTrue(residual_mechanics_ok(m,stats))
+        with tempfile.TemporaryDirectory() as td:
+            ckpt=Path(td)/'d51b.pt'
+            bind={'state_version':D51B_STATE,'ppo':asdict(ppo.config),'source_sha256':'fixture'}
+            save_checkpoint(ckpt,m,ppo,RatePrices(),1,8,bind,None,20261120)
+            restored=ActorCritic(D51B_STATE);r_ppo=PPO(restored)
+            load_checkpoint(ckpt,restored,r_ppo,bind)
+            self.assertEqual(model_hash(restored),model_hash(m))
 
 
 if __name__=='__main__':

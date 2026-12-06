@@ -2,10 +2,16 @@
 import numpy as np
 from .config import RATES,RewardConfig
 
-def bitrate_cap(budget,anchor_bits,config=RewardConfig()):
+def strict_bitrate_cap(budget,anchor_bits,config=RewardConfig()):
     config.validate()
     if not np.isfinite([budget,anchor_bits]).all() or min(budget,anchor_bits)<=0:raise ValueError('Invalid bitrate cap')
     return (1+config.rate_tolerance)*min(budget,anchor_bits)
+
+def bitrate_cap(budget,anchor_bits,config=RewardConfig()):
+    cap=strict_bitrate_cap(budget,anchor_bits,config)
+    if config.relative_train_cap:
+        return float(max(cap,float(anchor_bits)))
+    return cap
 
 def clip_objective(score,anchor_score,bits,anchor_bits,budget,price,config=RewardConfig()):
     config.validate()
