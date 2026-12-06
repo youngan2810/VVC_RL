@@ -101,32 +101,42 @@ class ActorCritic(nn.Module):
         self.global_net=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
         ctx=32*2+64+spatial_channels*2+global_channels
         self.actor=nn.Sequential(nn.Linear(ctx,96),nn.Tanh())
-        self.roi_head=nn.Linear(96,len(D51_ROI_BINS))
-        self.bg_head=nn.Linear(96,len(D51_BG_BINS))
-        self.gamma_head=nn.Linear(96,len(D51_GAMMA_BINS))
-        for head in (self.roi_head,self.bg_head,self.gamma_head):
-            nn.init.orthogonal_(head.weight,gain=.08);nn.init.zeros_(head.bias)
-        # Explicit state skip-connection & soft analytic warm-start.
-        # D5.1 uses 8 shared control features; D5.1b splits into 16 orthogonal
-        # temporal-layer features [low_t_ref*f8, high_t*f8] to eliminate gradient
-        # interference between reference T0..2 (12.5%) and leaf T3..5 (87.5%).
-        skip_dim=16 if is_d51b(self.state_version) else 8
-        self.skip_roi=nn.Linear(skip_dim,len(D51_ROI_BINS),bias=False)
-        self.skip_bg=nn.Linear(skip_dim,len(D51_BG_BINS),bias=False)
-        self.skip_gamma=nn.Linear(skip_dim,len(D51_GAMMA_BINS),bias=False)
-        with torch.no_grad():
-            self.skip_roi.weight.zero_();self.skip_bg.weight.zero_();self.skip_gamma.weight.zero_()
-            def _gap(p,k):return math.log((p/(1.0-p))*(k-1))
-            if is_d51b(self.state_version):
-                # Looser prior on T0..2 ref (0.50/0.50/0.55) to focus exploration on reference frames;
-                # firmer prior on T3..5 non-ref (0.65) to prevent wasteful bit drift on leaf frames.
+        if is_d51b(self.state_version):
+            # Fully decoupled temporal-layer heads (lo: T0..2 ref, hi: T3..5/non-ref)
+            # so 87.5% leaf frames cannot overwrite 12.5% reference-frame heads via trunk heads
+            # and Adam normalizes step scale independently for each temporal tier.
+            self.roi_head=nn.Linear(96,len(D51_ROI_BINS))
+            self.bg_head=nn.Linear(96,len(D51_BG_BINS))
+            self.gamma_head=nn.Linear(96,len(D51_GAMMA_BINS))
+            self.roi_head_lo=nn.Linear(96,len(D51_ROI_BINS))
+            self.bg_head_lo=nn.Linear(96,len(D51_BG_BINS))
+            self.gamma_head_lo=nn.Linear(96,len(D51_GAMMA_BINS))
+            for head in (self.roi_head,self.bg_head,self.gamma_head,self.roi_head_lo,self.bg_head_lo,self.gamma_head_lo):
+                nn.init.orthogonal_(head.weight,gain=.08);nn.init.zeros_(head.bias)
+            self.skip_roi=nn.Linear(16,len(D51_ROI_BINS),bias=False)
+            self.skip_bg=nn.Linear(16,len(D51_BG_BINS),bias=False)
+            self.skip_gamma=nn.Linear(16,len(D51_GAMMA_BINS),bias=False)
+            with torch.no_grad():
+                self.skip_roi.weight.zero_();self.skip_bg.weight.zero_();self.skip_gamma.weight.zero_()
+                def _gap(p,k):return math.log((p/(1.0-p))*(k-1))
                 self.skip_roi.weight[D51_ROI_BINS.index(-3),0]=_gap(0.50,len(D51_ROI_BINS))
                 self.skip_roi.weight[D51_ROI_BINS.index(0),8]=_gap(0.65,len(D51_ROI_BINS))
                 self.skip_bg.weight[D51_BG_BINS.index(4),0]=_gap(0.50,len(D51_BG_BINS))
                 self.skip_bg.weight[D51_BG_BINS.index(6),8]=_gap(0.65,len(D51_BG_BINS))
                 self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),0]=_gap(0.55,len(D51_GAMMA_BINS))
                 self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),8]=_gap(0.65,len(D51_GAMMA_BINS))
-            else:
+        else:
+            self.roi_head=nn.Linear(96,len(D51_ROI_BINS))
+            self.bg_head=nn.Linear(96,len(D51_BG_BINS))
+            self.gamma_head=nn.Linear(96,len(D51_GAMMA_BINS))
+            for head in (self.roi_head,self.bg_head,self.gamma_head):
+                nn.init.orthogonal_(head.weight,gain=.08);nn.init.zeros_(head.bias)
+            self.skip_roi=nn.Linear(8,len(D51_ROI_BINS),bias=False)
+            self.skip_bg=nn.Linear(8,len(D51_BG_BINS),bias=False)
+            self.skip_gamma=nn.Linear(8,len(D51_GAMMA_BINS),bias=False)
+            with torch.no_grad():
+                self.skip_roi.weight.zero_();self.skip_bg.weight.zero_();self.skip_gamma.weight.zero_()
+                def _gap(p,k):return math.log((p/(1.0-p))*(k-1))
                 roi_gap=_gap(0.60,len(D51_ROI_BINS))
                 bg_gap=_gap(0.60,len(D51_BG_BINS))
                 gamma_gap=_gap(0.60,len(D51_GAMMA_BINS))
@@ -148,6 +158,8 @@ class ActorCritic(nn.Module):
         self.register_buffer('_d51_gamma',torch.tensor(D51_GAMMA_BINS,dtype=torch.float32),persistent=False)
 
     def actor_parameters(self):
+        if is_d51b(self.state_version):
+            return [p for m in (self.spatial,self.global_net,self.actor,self.roi_head,self.bg_head,self.gamma_head,self.roi_head_lo,self.bg_head_lo,self.gamma_head_lo,self.skip_roi,self.skip_bg,self.skip_gamma) for p in m.parameters()]
         if is_d51(self.state_version):
             return [p for m in (self.spatial,self.global_net,self.actor,self.roi_head,self.bg_head,self.gamma_head,self.skip_roi,self.skip_bg,self.skip_gamma) for p in m.parameters()]
         if self.state_version==D5_STATE:
@@ -241,13 +253,17 @@ class ActorCritic(nn.Module):
         h=self.actor(ctx)
         low_t_ref=((g[:,6]<=2.5/7.0)&(g[:,7]>0.5)).to(g.dtype)
         if is_d51b(self.state_version):
+            m_lo=low_t_ref[:,None];m_hi=1.0-m_lo
             f8=torch.stack([torch.ones_like(low_t_ref),g[:,0],g[:,18],g[:,19],g[:,20],g[:,21],g[:,22],g[:,5]],dim=1)
-            s_ctrl=torch.cat([low_t_ref[:,None]*f8,(1.0-low_t_ref)[:,None]*f8],dim=1)
+            s_ctrl=torch.cat([m_lo*f8,m_hi*f8],dim=1)
+            lr=m_lo*self.roi_head_lo(h)+m_hi*self.roi_head(h)+self.skip_roi(s_ctrl)
+            lg=m_lo*self.bg_head_lo(h)+m_hi*self.bg_head(h)+self.skip_bg(s_ctrl)
+            lm=m_lo*self.gamma_head_lo(h)+m_hi*self.gamma_head(h)+self.skip_gamma(s_ctrl)
         else:
             s_ctrl=torch.stack([low_t_ref,1.0-low_t_ref,g[:,0],g[:,18],g[:,19],g[:,20],g[:,21],g[:,22]],dim=1)
-        lr=self.roi_head(h)+self.skip_roi(s_ctrl)
-        lg=self.bg_head(h)+self.skip_bg(s_ctrl)
-        lm=self.gamma_head(h)+self.skip_gamma(s_ctrl)
+            lr=self.roi_head(h)+self.skip_roi(s_ctrl)
+            lg=self.bg_head(h)+self.skip_bg(s_ctrl)
+            lm=self.gamma_head(h)+self.skip_gamma(s_ctrl)
         dr=Categorical(logits=lr);dg=Categorical(logits=lg);dm=Categorical(logits=lm)
         if actions is None:
             ir=lr.argmax(-1) if deterministic else dr.sample()

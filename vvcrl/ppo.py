@@ -2,7 +2,7 @@ from dataclasses import asdict
 from pathlib import Path
 import numpy as np
 import torch
-from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d51,
+from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d51,is_d51b,
                      BUDGET_VALUE_SCALE,resolve_ppo_config,grid_dims,
                      uses_isolated_clipping,uses_disjoint_critic,uses_budget_offset)
 
@@ -130,6 +130,8 @@ def diagnostic_groups(model):
                 'skip_roi':model.skip_roi,'skip_bg':model.skip_bg,'skip_gamma':model.skip_gamma,
                 'critic_spatial':model.critic_spatial,'critic_global':model.critic_global,
                 'value_head':model.critic,'auxiliary':model.auxiliary}
+        if is_d51b(model.state_version):
+            groups.update(roi_head_lo=model.roi_head_lo,bg_head_lo=model.bg_head_lo,gamma_head_lo=model.gamma_head_lo)
         return {k:list(v.parameters()) for k,v in groups.items()}
     if model.state_version==D5_STATE:
         groups={'actor_spatial':model.spatial,'actor_global':model.global_net,'actor_trunk':model.actor,
@@ -150,7 +152,9 @@ def norm_of(grads):
 def residual_mechanics_ok(model,stats):
     """Check policy-loss signal and parameter change, not useful learning."""
     if is_d51(model.state_version):
-        for name in ('roi_head','bg_head','gamma_head','skip_roi','skip_bg','skip_gamma'):
+        names=('roi_head','bg_head','gamma_head','skip_roi','skip_bg','skip_gamma')
+        if is_d51b(model.state_version):names=(*names,'roi_head_lo','bg_head_lo','gamma_head_lo')
+        for name in names:
             if not (stats['module_diagnostics'][name]['policy_loss_grad_norm_mean']>0 and
                     stats['module_diagnostics'][name]['parameter_max_change']>0):return False
         return True
@@ -259,6 +263,8 @@ class PPO:
         if not np.isfinite([replay_error,value_error]).all() or replay_error>2e-5 or value_error>2e-5:raise ValueError('Collector policy/value differs from optimizer before update')
         if is_d51(m.state_version):
             actor_head_params=[m.roi_head.weight,m.bg_head.weight,m.gamma_head.weight,m.skip_roi.weight,m.skip_bg.weight,m.skip_gamma.weight]
+            if is_d51b(m.state_version):
+                actor_head_params+=[m.roi_head_lo.weight,m.bg_head_lo.weight,m.gamma_head_lo.weight]
         elif m.state_version==D5_STATE:
             actor_head_params=[m.base_head.weight,m.roi_head.weight,m.bg_head.weight]
         else:
