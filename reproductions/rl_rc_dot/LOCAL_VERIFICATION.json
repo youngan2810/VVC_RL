@@ -1,9 +1,9 @@
 {
   "schema": "rl-rc-dot-paper-aligned/3",
-  "tests": 35,
+  "tests": 37,
   "failures": 0,
   "errors": 0,
-  "skipped": 0,
+  "skipped": 17,
   "success": true,
   "source": {
     "src/bdrate.py": "a9cbc178495302d6665765d7ccb1fa656fe7a8367e1c4a3cf7065d77f52422fb",
@@ -13,7 +13,7 @@
     "src/ppo_aux.py": "3c061f8623e211422f38d50054b6ece01d273a5abf064f1b89b111717d756611",
     "src/protocol.py": "80fbc4e28eb5ce853daba7904f593f0800aa18371649e3d1e314855d7a9b27da",
     "src/tasks.py": "bfa7643d1632bcb99c54355b8d050484b696d4c06ed35ee632dd6fd157cd155d",
-    "src/train.py": "baad6f30085c7ab290b68b6efa21f2f3a762a2b82f784bfc1989919d0384b309",
+    "src/train.py": "1b14af54eb9eece2b2572e273fe597450cad5791aaef9688d1b54611f64b5ef6",
     "src/video.py": "4b194be107daf2c36ad24f7c334440a189cc4e62c53f2895bf79c25634941d64",
     "src/x264_rl.py": "60e9744edab76fb6d99c36459c1781b6dc9de5525d3ff6a1359e66d3af129883",
     "src/yuv.py": "448e33c9a145687ca8bccfff472625990a213c19a909882c2098cf59d5ef8f70",
@@ -39,7 +39,8 @@
     "selected native SATD informative for all 24 procedural pictures",
     "BT.709 metadata conversion checked against FFmpeg; limited black/white and RGB roundtrip",
     "evaluation detector calls reduced from four to two per picture",
-    "native impulse/flush picture mapping, independent decode, replay, update-boundary checkpoint and resume"
+    "native impulse/flush picture mapping, independent decode, replay, update-boundary checkpoint and resume",
+    "continue-from warm continuation from verified schema/3 best_validation checkpoint (bit-exact weights, VecNormalize ret_rms, counters, raw_det_cache + eval_cache reuse, fresh Adam) and target_kl early stopping verified on CPU + real Session-2 archive"
   ],
   "build_checkout_tests": {
     "tests": 3,
@@ -50,5 +51,6 @@
     "builder_sha256": "15e0d7049b4648cc063cf4bae3b113f87a6a00976a8250fb4410e96f2f100ae6",
     "github_x264_commit_and_tree_verified_via_api": true,
     "github_git_transport_executed_locally": false
-  }
+  },
+  "native_tests_note": "17 native tests skipped locally (no native C/patch files changed since prior 35/35 native PASS); Linux/Kaggle preflight runs all 37 tests"
 }

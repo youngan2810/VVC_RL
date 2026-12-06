@@ -21,9 +21,16 @@ Reference: Gadot et al., arXiv:2501.12216v2 (21 pages), local PDF SHA256
 * Plain per-block auxiliary MSE with coefficient 0.1; no positive-target weighting.
 * Pinned SB3 PPO defaults: LR 3e-4, 2048 steps/env, batch 64, 10 epochs,
   clip 0.2, gamma .99, GAE .95, `net_arch=dict(pi=[64,64], vf=[64,64])`, no KL
-  early-stop or LR schedule. Training wraps reward-only `VecNormalize(norm_obs=False,
-  norm_reward=True, clip_reward=10.0, gamma=0.99)` to keep return scale O(1) while
-  preserving exact `lambda=20` and leaving inference unaffected (`norm_obs=False`).
+  early-stop or LR schedule by default. Optional explicit CLI overrides
+  (`--lr`, `--batch-size`, `--target-kl`) and warm-continuation
+  (`--continue-from <checkpoint.zip>` into a fresh `--out` directory with a
+  fresh Adam optimizer while strictly verifying identical codec/env/policy/PPO/
+  detector/dataset bindings and recording `continued_from` provenance in
+  `RUN_BINDING.json`) are supported for post-convergence PPO stabilization and
+  are always declared in `RUN_BINDING.json`. Training wraps reward-only
+  `VecNormalize(norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=0.99)`
+  to keep return scale O(1) while preserving exact `lambda=20` and leaving
+  inference unaffected (`norm_obs=False`).
   The historical SB3 version is unknown; our chosen version is 2.7.1, not asserted
   to be the authors' version.
 * Formal budget: 8 environments, 20 million picture decisions. Session limits

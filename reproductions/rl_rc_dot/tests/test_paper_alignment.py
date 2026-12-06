@@ -244,6 +244,146 @@ class LearningContracts(unittest.TestCase):
             with self.assertRaises(ValueError):load_model(path,device="cpu")
         m.env.close()
 
+    def test_continue_from_preserves_weights_vecnorm_counters_and_resets_optimizer(self):
+        from stable_baselines3.common.vec_env import VecMonitor, VecNormalize
+        from train import (
+            _eval_cache_key, _legacy_eval_cache_key, _export_vecnorm,
+            continue_from_parent, load_model, save_model,
+            seed_caches_from_parent, validate_continue_parent,
+        )
+        src_now = source_binding()
+        parent_src = dict(src_now)
+        parent_src["src/train.py"] = "0" * 64  # Simulate prior Phase-1 train.py commit
+        base_invariants = {
+            "schema": SCHEMA,
+            "runtime": {"python": "3.11"},
+            "binary_sha256": "b" * 64,
+            "pixel_tools": {"ffmpeg_sha256": "f" * 64},
+            "state_transform": "st-v3",
+            "detector_weights_sha256": "w" * 64,
+            "dataset": {"videos": {"train": [], "val": []}, "missing": {"train": [], "val": []}},
+            "reward": "paper-r",
+            "reward_normalization": "vecnorm-r",
+            "architecture": "arch-v3",
+            "x264_commit": "c" * 40,
+        }
+        parent_binding = {
+            **base_invariants,
+            "source": parent_src,
+            "settings": {"timesteps": 20_000_000, "n_envs": 8, "seed": 0,
+                         "act_h": 5, "act_w": 7, "allow_incomplete_val": False, "val_every": 200_000},
+        }
+        child_binding = {
+            **base_invariants,
+            "source": src_now,
+            "settings": {"timesteps": 20_000_000, "n_envs": 8, "seed": 0,
+                         "act_h": 5, "act_w": 7, "allow_incomplete_val": False, "val_every": 200_000,
+                         "lr": 1e-4, "batch_size": 4, "target_kl": 0.05},
+        }
+        vn1 = VecNormalize(VecMonitor(DummyVecEnv([Tiny])), norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=0.99)
+        env1 = BlockRewardVecWrapper(vn1, (20, 30))
+        vn2 = VecNormalize(VecMonitor(DummyVecEnv([Tiny])), norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=0.99)
+        env2 = BlockRewardVecWrapper(vn2, (20, 30))
+        try:
+            parent = AuxPPO("MultiInputPolicy", env1, n_steps=8, batch_size=4, n_epochs=2,
+                            learning_rate=3e-4, device="cpu", seed=19,
+                            policy_kwargs={"features_extractor_class": StatsCNNExtractor,
+                                           "net_arch": {"pi": [64, 64], "vf": [64, 64]}})
+            parent.paper_binding = parent_binding
+            parent.learn(8)
+            parent.num_timesteps = 2_555_904
+            parent.paper_iterations = 156
+            parent._n_updates = 1560
+            parent.paper_selection = {"best_score": -8.81, "last_validation": 2_555_904}
+            vn1.ret_rms.mean = 1255.25
+            vn1.ret_rms.var = 223244.0
+            vn1.ret_rms.count = 2_555_904.0
+
+            with tempfile.TemporaryDirectory() as td:
+                parent_dir = Path(td) / "parent_run"
+                child_dir = Path(td) / "child_run"
+                parent_dir.mkdir()
+                child_dir.mkdir()
+                parent_ckpt = parent_dir / "best_validation.zip"
+                save_model(parent, parent_ckpt)
+
+                # Seed dummy raw_det_cache and legacy eval_cache in parent_dir
+                raw_key = "abcd1234abcd1234"
+                (parent_dir / "raw_det_cache" / raw_key).mkdir(parents=True)
+                (parent_dir / "raw_det_cache" / raw_key / "vid1.npz").write_bytes(b"npz-bytes")
+                legacy_eval = parent_dir / "eval_cache" / _legacy_eval_cache_key(parent_binding)
+                legacy_eval.mkdir(parents=True)
+                (legacy_eval / "baseline_1.json").write_text('{"kbps": 120.0}', encoding="utf8")
+
+                # Compatible parent passes; mismatched non-train.py source or binary fails
+                pb, pident, _ = validate_continue_parent(parent_ckpt, child_binding)
+                self.assertEqual(pb, parent_binding)
+
+                bad_binding = json.loads(json.dumps(child_binding))
+                bad_binding["source"]["src/policy.py"] = "1" * 64
+                with self.assertRaises(ValueError):
+                    validate_continue_parent(parent_ckpt, bad_binding)
+
+                bad_bin = json.loads(json.dumps(child_binding))
+                bad_bin["binary_sha256"] = "9" * 64
+                with self.assertRaises(ValueError):
+                    validate_continue_parent(parent_ckpt, bad_bin)
+
+                # Seed caches from parent -> child
+                seed_caches_from_parent(parent_dir, pb, child_dir, child_binding, raw_key)
+                self.assertTrue((child_dir / "raw_det_cache" / raw_key / "vid1.npz").is_file())
+                self.assertTrue((child_dir / "eval_cache" / _eval_cache_key(child_binding) / "baseline_1.json").is_file())
+
+                # Construct fresh child model with stabilized PPO settings & load parent state
+                child = AuxPPO("MultiInputPolicy", env2, n_steps=8, batch_size=4, n_epochs=2,
+                               learning_rate=1e-4, target_kl=0.05, device="cpu", seed=7,
+                               policy_kwargs={"features_extractor_class": StatsCNNExtractor,
+                                              "net_arch": {"pi": [64, 64], "vf": [64, 64]}})
+                child.paper_binding = child_binding
+                sel = continue_from_parent(child, env2, parent_ckpt, pident, "cpu")
+
+                # Bit-exact predictions + restored counters/selection/vecnorm + clean Adam optimizer
+                obs = env2.reset()
+                np.testing.assert_array_equal(
+                    parent.predict(obs, deterministic=True)[0],
+                    child.predict(obs, deterministic=True)[0],
+                )
+                self.assertEqual(child.num_timesteps, 2_555_904)
+                self.assertEqual(child.paper_iterations, 156)
+                self.assertEqual(child._n_updates, 1560)
+                self.assertEqual(sel, {"best_score": -8.81, "last_validation": 2_555_904})
+                self.assertAlmostEqual(_export_vecnorm(env2)["var"], 223244.0)
+                self.assertEqual(child.policy.optimizer.state_dict()["state"], {})
+                self.assertAlmostEqual(child.policy.optimizer.param_groups[0]["lr"], 1e-4)
+                self.assertAlmostEqual(child.target_kl, 0.05)
+
+                # Step forward without resetting num_timesteps, save, and strict-reload
+                child.learn(8, reset_num_timesteps=False)
+                self.assertEqual(child.num_timesteps, 2_555_912)
+                self.assertEqual(child.paper_iterations, 157)
+                child_ckpt = child_dir / "latest.zip"
+                save_model(child, child_ckpt)
+                reloaded = load_model(child_ckpt, env=env2, device="cpu")
+                self.assertEqual(reloaded.num_timesteps, 2_555_912)
+                self.assertAlmostEqual(reloaded.target_kl, 0.05)
+                self.assertEqual(reloaded.batch_size, 4)
+        finally:
+            env1.close()
+            env2.close()
+
+    def test_target_kl_early_stops_before_kl_explosion(self):
+        env = BlockRewardVecWrapper(DummyVecEnv([Tiny]), (20, 30))
+        try:
+            m = AuxPPO("MultiInputPolicy", env, n_steps=16, batch_size=8, n_epochs=25,
+                       learning_rate=5e-2, target_kl=0.05, device="cpu", seed=13, verbose=0,
+                       policy_kwargs={"features_extractor_class": StatsCNNExtractor,
+                                      "net_arch": {"pi": [64, 64], "vf": [64, 64]}})
+            m.learn(16)
+            self.assertLess(m._n_updates, 25)
+            self.assertLess(m.logger.name_to_value["train/approx_kl"], 1.0)
+        finally:
+            env.close()
+
     def test_auxiliary_has_no_zero_target_downweight(self):
         with self.assertRaises(ValueError):
             AuxPPO("MultiInputPolicy",DummyVecEnv([Tiny]),aux_empty_weight=.05)
