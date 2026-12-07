@@ -255,7 +255,7 @@ def _eval_worker_batch(batch_spec):
             work_dir = Path(item['work_dir'])
             if work_dir.exists():
                 shutil.rmtree(work_dir)
-            work_dir.mkdir(parents=True, exist_ok=True)
+            work_dir.parent.mkdir(parents=True, exist_ok=True)
             source = Path(item['yuv_path'])
             gt_frames = item['gt']['frames']
             ap_frames = {int(f['poc']): f for f in gt_frames}
@@ -366,7 +366,9 @@ def _eval_worker_batch(batch_spec):
                 results.append(payload)
                 if idx_i % 5 == 0 or idx_i == len(pending):
                     mins = (time.perf_counter() - t_shard) / 60.0
-                    print(f'TEST30_PROGRESS [{device}] method={method} {idx_i}/{len(pending)} ({mins:.1f} min) last={video}@{rate}k kbps={actual_kbps:.1f} ap95={clip_ap["ap50_95"]:.4f}', flush=True)
+                    ap95_v = clip_ap.get('ap50_95')
+                    ap95_s = f'{ap95_v:.4f}' if ap95_v is not None else 'None'
+                    print(f'TEST30_PROGRESS [{device}] method={method} {idx_i}/{len(pending)} ({mins:.1f} min) last={video}@{rate}k kbps={actual_kbps:.1f} ap95={ap95_s}', flush=True)
             finally:
                 if proc is not None:
                     proc.close()
@@ -377,7 +379,8 @@ def _eval_worker_batch(batch_spec):
                     shutil.rmtree(work_dir, ignore_errors=True)
         return results
     finally:
-        detector.close()
+        if hasattr(detector, 'close'):
+            detector.close()
 
 
 def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
@@ -450,7 +453,8 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
             pv = per_video[v]
             if pv['bits_q']:
                 db = float(np.mean([100.0 * (bm / bq - 1.0) for bm, bq in zip(pv['bits_m'], pv['bits_q'])]))
-                da = float(np.mean([(am - aq) * 100.0 for am, aq in zip(pv['ap95_m'], pv['ap95_q'])]))
+                diffs = [(am - aq) * 100.0 for am, aq in zip(pv['ap95_m'], pv['ap95_q']) if am is not None and aq is not None]
+                da = float(np.mean(diffs)) if diffs else None
                 video_table.append({'video': v, 'mean_delta_bitrate_pct': db, 'mean_delta_ap50_95_pp': da, 'caps_passed': sum(pv['caps']), 'caps_total': len(pv['caps'])})
 
         method_summaries[m] = {
