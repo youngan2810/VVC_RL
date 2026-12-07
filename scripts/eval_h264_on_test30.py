@@ -38,21 +38,41 @@ def _policy_weights_sha256(model):
     return h.hexdigest()
 
 
-def verify_and_load_h264_policy(ckpt_path, h264_src, device='cuda:0', expected_sha256=None):
-    """Verify H.264 checkpoint sidecar SHA256/binding and load frozen AuxPPO."""
+EXPECTED_POLICY_PTH_SHA256 = '8a389893f1106d67f58539a15e0d88d62cc3ad989a469d608dd6adfe3e95fcfc'
+EXPECTED_DATA_SHA256 = '757d7f4cddf3881fa0b863ea038a139e99f6f5172468e14fa563ee2c0058c99c'
+
+
+def verify_sb3_zip_members(ckpt_path, expected_policy_sha=None, expected_data_sha=None):
+    """Verify exact cryptographic SHA256 of policy.pth & data inside an SB3 zip.
+
+    Works identically for intact best_validation.zip AND zips repacked after
+    Kaggle auto-unzips uploaded .zip files.
+    """
+    with zipfile.ZipFile(ckpt_path) as z:
+        pol_sha = hashlib.sha256(z.read('policy.pth')).hexdigest()
+        data_bytes = z.read('data')
+        data_sha = hashlib.sha256(data_bytes).hexdigest()
+        data = json.loads(data_bytes)
+    if expected_policy_sha and pol_sha != expected_policy_sha:
+        raise ValueError(f'policy.pth SHA256 mismatch: {pol_sha} != {expected_policy_sha}')
+    if expected_data_sha and data_sha != expected_data_sha:
+        raise ValueError(f'data SHA256 mismatch: {data_sha} != {expected_data_sha}')
+    return pol_sha, data_sha, data
+
+
+def verify_and_load_h264_policy(ckpt_path, h264_src, device='cuda:0', expected_sha256=None,
+                                expected_policy_sha=EXPECTED_POLICY_PTH_SHA256,
+                                expected_data_sha=EXPECTED_DATA_SHA256):
+    """Verify H.264 checkpoint weights/binding and load frozen AuxPPO."""
     p = Path(ckpt_path).resolve()
     ident_p = p.with_suffix('.identity.json')
     if not ident_p.is_file():
         raise ValueError('Missing H.264 checkpoint identity sidecar: ' + str(ident_p))
     ident = json.loads(ident_p.read_text(encoding='utf8'))
     file_sha = digest(p)
-    if ident.get('model_sha256') != file_sha:
-        raise ValueError(f'H.264 checkpoint SHA256 mismatch: {file_sha} != {ident.get("model_sha256")}')
-    if expected_sha256 and file_sha != expected_sha256:
+    pol_sha, data_sha, data = verify_sb3_zip_members(p, expected_policy_sha, expected_data_sha)
+    if expected_sha256 and file_sha != expected_sha256 and not expected_policy_sha:
         raise ValueError(f'H.264 checkpoint SHA256 differs from pin: {file_sha} != {expected_sha256}')
-
-    with zipfile.ZipFile(p) as z:
-        data = json.loads(z.read('data'))
     binding = data.get('paper_binding', {})
     if ident.get('binding') != binding:
         raise ValueError('H.264 checkpoint binding mismatch with identity sidecar')
@@ -75,7 +95,7 @@ def verify_and_load_h264_policy(ckpt_path, h264_src, device='cuda:0', expected_s
     model.policy.eval()
     act_h = int(binding.get('settings', {}).get('act_h', 5))
     act_w = int(binding.get('settings', {}).get('act_w', 7))
-    return model, (act_h, act_w), ident, file_sha
+    return model, (act_h, act_w), ident, pol_sha
 
 
 def _eval_h264_worker_batch(batch_spec):
@@ -380,17 +400,21 @@ def main():
     if not lib_dst.is_file() or digest(lib_dst) != lib_sha:
         shutil.copy2(lib_src, lib_dst)
 
-    # Verify checkpoint sidecar & weights before starting any worker
-    ckpt_sha = digest(Path(a.checkpoint).resolve())
-    if a.expected_ckpt_sha256 and ckpt_sha != a.expected_ckpt_sha256:
-        raise ValueError(f'H.264 checkpoint SHA256 mismatch: {ckpt_sha} != {a.expected_ckpt_sha256}')
-    ident = json.loads(Path(a.checkpoint).with_suffix('.identity.json').read_text(encoding='utf8'))
-    if ident.get('model_sha256') != ckpt_sha:
-        raise ValueError('H.264 checkpoint identity SHA256 mismatch')
+    # Verify checkpoint internal weights (policy.pth & data) and sidecar binding
+    ckpt_p = Path(a.checkpoint).resolve()
+    ckpt_sha = digest(ckpt_p)
+    pol_sha, data_sha, ckpt_data = verify_sb3_zip_members(
+        ckpt_p, EXPECTED_POLICY_PTH_SHA256, EXPECTED_DATA_SHA256
+    )
+    ident = json.loads(ckpt_p.with_suffix('.identity.json').read_text(encoding='utf8'))
+    if ident.get('binding') != ckpt_data.get('paper_binding'):
+        raise ValueError('H.264 checkpoint binding mismatch with identity sidecar')
+    if int(ckpt_data.get('num_timesteps', -1)) != int(ident.get('timesteps', -2)):
+        raise ValueError('H.264 checkpoint timesteps mismatch with identity sidecar')
 
     t_start = time.perf_counter()
     print('=== H.264 HELD-OUT TEST30 EVALUATION (READ-ONLY, LOCKED GT COCO) ===', flush=True)
-    print(f'Checkpoint: {a.checkpoint} (updates={ident.get("updates")}, steps={ident.get("timesteps")}, sha256={ckpt_sha[:12]}...)', flush=True)
+    print(f'Checkpoint: {a.checkpoint} (updates={ident.get("updates")}, steps={ident.get("timesteps")}, policy_sha={pol_sha[:12]}...)', flush=True)
     print(f'librlxd.so: {lib_dst} (sha256={lib_sha[:12]}...)', flush=True)
 
     test_gt = load_test30_ground_truth(a.input, frames=a.frames)
