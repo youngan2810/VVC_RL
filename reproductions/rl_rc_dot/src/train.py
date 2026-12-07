@@ -339,7 +339,7 @@ def main():
     binding={"schema":SCHEMA,"source":source,"runtime":runtime,"binary_sha256":sha(binary),
         "pixel_tools":pixel_binding(),
         "state_transform":"mb-clip[0,5000]/5000(energy,inv_qscale,intra_cost,propagate_cost);global-ordinal-log1p-div8;bits-log1p-relative-clip-budget;SATD-log1p-per-MB-div8/1",
-        "action_mapping":f"actor-tanh-mean-in[-1,1];grid-{args.act_h}x{args.act_w};scale-{args.max_qp_delta};bicubic-upsample-to-20x30",
+        "action_mapping":f"actor-tanh-mean-in[-1,1];log_std_init=-0.5;grid-{args.act_h}x{args.act_w};scale-{args.max_qp_delta};bicubic-upsample-to-20x30",
         "detector_weights_sha256":sha(args.detector_weights),"dataset":dataset,"settings":settings,
         "reward":"-|log(cumulative_average_kbps/target)|+20*Precision",
         "reward_normalization":"VecNormalize(norm_obs=False,norm_reward=True,clip_reward=10.0,gamma=0.99)",
@@ -402,7 +402,8 @@ def main():
                 learning_rate=args.lr,batch_size=args.batch_size,target_kl=target_kl,
                 policy_kwargs={"features_extractor_class":StatsCNNExtractor,
                     "features_extractor_kwargs":{"latent_dim":64},
-                    "net_arch":{"pi":[64,64],"vf":[64,64]}},
+                    "net_arch":{"pi":[64,64],"vf":[64,64]},
+                    "log_std_init":-0.5},
                 aux_loss_coef=.1,mb_shape=(20,30))
             model.paper_iterations=0;model.paper_binding=binding
             if args.continue_from:
