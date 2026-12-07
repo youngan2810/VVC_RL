@@ -16,7 +16,7 @@ import gymnasium as gym
 from gymnasium import spaces
 import torch
 torch.set_num_threads(1)
-from policy import StatsCNNExtractor
+from policy import StatsCNNExtractor, TanhMeanMultiInputPolicy
 from ppo_aux import AuxPPO, BlockRewardVecWrapper
 from stable_baselines3.common.vec_env import DummyVecEnv
 from protocol import SCHEMA, checkpoint_binding, source_binding
@@ -24,9 +24,9 @@ from env import RLRCEncoderEnv
 from tasks import precision_recall, detection_reward_per_block
 
 class Tiny(gym.Env):
-    observation_space = spaces.Dict({"mb":spaces.Box(-10,10,(4,20,30),np.float32),
+    observation_space = spaces.Dict({"mb":spaces.Box(0,1,(4,20,30),np.float32),
                                      "global":spaces.Box(-10,10,(16,),np.float32)})
-    action_space = spaces.Box(-10,10,(35,),np.float32)
+    action_space = spaces.Box(-1,1,(24,),np.float32)
     def reset(self,seed=None,options=None):
         super().reset(seed=seed);self.t=0
         return {"mb":np.zeros((4,20,30),np.float32),"global":np.zeros(16,np.float32)},{}
@@ -37,7 +37,7 @@ class Tiny(gym.Env):
 
 def model():
     e=BlockRewardVecWrapper(DummyVecEnv([Tiny]),(20,30))
-    m=AuxPPO("MultiInputPolicy",e,n_steps=8,batch_size=4,n_epochs=1,device="cpu",seed=19,
+    m=AuxPPO(TanhMeanMultiInputPolicy,e,n_steps=8,batch_size=4,n_epochs=1,device="cpu",seed=19,
         policy_kwargs={"features_extractor_class":StatsCNNExtractor,
             "net_arch":{"pi":[64,64],"vf":[64,64]}})
     m.paper_binding={"schema":SCHEMA,"source":source_binding(),"test_fixture":True}
@@ -129,39 +129,85 @@ class LearningContracts(unittest.TestCase):
 
     def test_architecture_and_global_path(self):
         m=model();fe=m.policy.features_extractor
+        # Author guidance: CNN kernel sequence 3x3 / 4x4 / 3x3
+        convs=[layer for layer in fe.cnn if isinstance(layer,torch.nn.Conv2d)]
+        self.assertEqual([c.kernel_size for c in convs],[(3,3),(4,4),(3,3)])
         self.assertIsInstance(fe.fc[-1],torch.nn.Tanh)
         self.assertIsInstance(fe.fc[-2],torch.nn.LayerNorm)
         self.assertIsInstance(fe.spatial_fc[-2],torch.nn.LayerNorm)
         self.assertEqual(fe.spatial_fc[0].in_features,16*19*29)
+        # Author guidance: actor outputs Tanh-bounded mean in (-1, 1) + learned std
+        self.assertIsInstance(m.policy.action_net[-1],torch.nn.Tanh)
         x={"mb":torch.zeros(2,4,20,30),"global":torch.zeros(2,16)}
         a=fe(x);x["global"][1]=1;b=fe(x)
         self.assertFalse(torch.equal(b[0],b[1]));self.assertTrue(torch.all(b.abs()<=1))
+        extreme={"mb":np.ones((1,4,20,30),np.float32),"global":np.full((1,16),50.0,np.float32)}
+        act,_=m.predict(extreme,deterministic=True)
+        self.assertEqual(act.shape,(1,24))
+        self.assertTrue(np.all(np.abs(act)<1.0))
         m.env.close()
+
+    def test_v4_mb_clip_scale_and_cubic_upsampling(self):
+        env=RLRCEncoderEnv([np.zeros(480*320*3//2,np.uint8)]*4,480,320,
+                           target_bitrate_kbps=120,task="roi",act_res=(4,6),max_qp_delta=8.0)
+        self.assertEqual(env.action_space.shape,(24,))
+        st_low={
+            "energy":np.full((20,30),500.0,np.float32),
+            "inv_qscale":np.full((20,30),250.0,np.float32),
+            "intra_cost":np.full((20,30),1000.0,np.float32),
+            "propagate_cost":np.full((20,30),2500.0,np.float32),
+        }
+        st_high={
+            "energy":np.full((20,30),9000.0,np.float32),
+            "inv_qscale":np.full((20,30),-10.0,np.float32),
+            "intra_cost":np.full((20,30),5000.0,np.float32),
+            "propagate_cost":np.full((20,30),100.0,np.float32),
+        }
+        mb_low=env._mb_maps(st_low); mb_high=env._mb_maps(st_high)
+        self.assertEqual(mb_low.shape,(4,20,30))
+        np.testing.assert_allclose(mb_low[0],0.1,atol=1e-6)
+        np.testing.assert_allclose(mb_low[1],0.05,atol=1e-6)
+        np.testing.assert_allclose(mb_low[2],0.2,atol=1e-6)
+        np.testing.assert_allclose(mb_low[3],0.5,atol=1e-6)
+        # Clips to [0, 5000] -> [0, 1] and preserves cross-frame absolute magnitude
+        np.testing.assert_allclose(mb_high[0],1.0,atol=1e-6)
+        np.testing.assert_allclose(mb_high[1],0.0,atol=1e-6)
+        self.assertGreater(float(mb_high[0].mean()),float(mb_low[0].mean()))
+        # Constant field preserved exactly by bicubic upsampling
+        up_const=env._upsample_action(np.full(24,0.5,np.float32))
+        self.assertEqual(up_const.shape,(20,30))
+        np.testing.assert_allclose(up_const,4.0,atol=1e-5)
+        # Non-constant grid stays bounded in [-max_qp_delta, +max_qp_delta]
+        grid=np.linspace(-1.0,1.0,24,dtype=np.float32)
+        up_grad=env._upsample_action(grid)
+        self.assertEqual(up_grad.shape,(20,30))
+        self.assertTrue(np.all(up_grad>=-8.0) and np.all(up_grad<=8.0))
+        self.assertGreater(float(up_grad[-1,-1]),float(up_grad[0,0]))
 
     def test_high_return_scale_preserves_tanh_gradients_across_updates(self):
         """Regression guard for the Kaggle V2 Update-2 shared-trunk Tanh collapse."""
         from stable_baselines3.common.vec_env import VecMonitor, VecNormalize
         from train import _export_vecnorm, _restore_vecnorm
         class HighReturnEnv(gym.Env):
-            observation_space = spaces.Dict({"mb":spaces.Box(-10,10,(4,20,30),np.float32),
+            observation_space = spaces.Dict({"mb":spaces.Box(0,1,(4,20,30),np.float32),
                                              "global":spaces.Box(-10,10,(16,),np.float32)})
-            action_space = spaces.Box(-10,10,(35,),np.float32)
+            action_space = spaces.Box(-1,1,(24,),np.float32)
             def reset(self,seed=None,options=None):
                 super().reset(seed=seed);self.t=0;self.rng=np.random.default_rng(7)
                 return self._obs(),{}
             def _obs(self):
-                return {"mb":self.rng.standard_normal((4,20,30)).astype(np.float32),
+                return {"mb":self.rng.uniform(0.0,1.0,(4,20,30)).astype(np.float32),
                         "global":np.linspace(0.1,0.9,16,dtype=np.float32)}
             def step(self,a):
                 self.t+=1
                 # Realistic Kaggle scale: r ~ 14/step over long episodes (G_t ~ 1000).
-                r = 14.0 - 0.1 * float(np.mean(np.square(np.tanh(a))))
+                r = 14.0 - 0.1 * float(np.mean(np.square(a)))
                 br = np.zeros((20,30),np.float32); br[8:12,10:18] = 1.0
                 return self._obs(),r,self.t==256,False,{"block_reward":br}
         base = DummyVecEnv([HighReturnEnv])
         vn = VecNormalize(VecMonitor(base),norm_obs=False,norm_reward=True,clip_reward=10.0,gamma=0.99)
         env = BlockRewardVecWrapper(vn,(20,30))
-        m = AuxPPO("MultiInputPolicy",env,n_steps=128,batch_size=32,n_epochs=10,device="cpu",seed=11,
+        m = AuxPPO(TanhMeanMultiInputPolicy,env,n_steps=128,batch_size=32,n_epochs=10,device="cpu",seed=11,
             policy_kwargs={"features_extractor_class":StatsCNNExtractor,
                 "features_extractor_kwargs":{"latent_dim":64},
                 "net_arch":{"pi":[64,64],"vf":[64,64]}},
@@ -188,16 +234,17 @@ class LearningContracts(unittest.TestCase):
             actions,values,lp=m.policy(x)
             v,again,entropy=m.policy.evaluate_actions(x,actions)
         torch.testing.assert_close(lp,again);torch.testing.assert_close(values,v)
-        self.assertEqual(tuple(actions.shape),(1,35));self.assertTrue(torch.isfinite(entropy).all())
+        self.assertEqual(tuple(actions.shape),(1,24));self.assertTrue(torch.isfinite(entropy).all())
         with tempfile.TemporaryDirectory() as td:
             p=Path(td)/"model.zip";m.save(p)
             self.assertEqual(checkpoint_binding(p),m.paper_binding)
             n=AuxPPO.load(p,device="cpu")
+            self.assertIsInstance(n.policy,TanhMeanMultiInputPolicy)
             np.testing.assert_array_equal(m.predict(o,deterministic=True)[0],n.predict(o,deterministic=True)[0])
         m.env.close()
 
     def test_real_short_ppo_updates_actor_and_auxiliary(self):
-        m=model();actor=m.policy.action_net.weight.detach().clone();aux=m.policy.reward_head[0].weight.detach().clone()
+        m=model();actor=m.policy.action_net[0].weight.detach().clone();aux=m.policy.reward_head[0].weight.detach().clone()
         from train import RolloutDiagnostics
         class LoggedRollout(RolloutDiagnostics):
             def _on_rollout_end(self):
@@ -205,7 +252,7 @@ class LearningContracts(unittest.TestCase):
                 self.recorded=dict(self.logger.name_to_value)
         callback=LoggedRollout()
         m.learn(16,callback=callback)  # CPU fixture, not video training.
-        self.assertFalse(torch.equal(actor,m.policy.action_net.weight))
+        self.assertFalse(torch.equal(actor,m.policy.action_net[0].weight))
         self.assertFalse(torch.equal(aux,m.policy.reward_head[0].weight))
         self.assertTrue(all(torch.isfinite(p).all() for p in m.policy.parameters()))
         self.assertIn("gradient/policy_shared_norm",m.logger.name_to_value)
@@ -259,25 +306,28 @@ class LearningContracts(unittest.TestCase):
             "runtime": {"python": "3.11"},
             "binary_sha256": "b" * 64,
             "pixel_tools": {"ffmpeg_sha256": "f" * 64},
-            "state_transform": "st-v3",
+            "state_transform": "st-v4",
+            "action_mapping": "am-v4",
             "detector_weights_sha256": "w" * 64,
             "dataset": {"videos": {"train": [], "val": []}, "missing": {"train": [], "val": []}},
             "reward": "paper-r",
             "reward_normalization": "vecnorm-r",
-            "architecture": "arch-v3",
+            "architecture": "arch-v4",
             "x264_commit": "c" * 40,
         }
         parent_binding = {
             **base_invariants,
             "source": parent_src,
             "settings": {"timesteps": 20_000_000, "n_envs": 8, "seed": 0,
-                         "act_h": 5, "act_w": 7, "allow_incomplete_val": False, "val_every": 200_000},
+                         "act_h": 4, "act_w": 6, "max_qp_delta": 8.0,
+                         "allow_incomplete_val": False, "val_every": 200_000},
         }
         child_binding = {
             **base_invariants,
             "source": src_now,
             "settings": {"timesteps": 20_000_000, "n_envs": 8, "seed": 0,
-                         "act_h": 5, "act_w": 7, "allow_incomplete_val": False, "val_every": 200_000,
+                         "act_h": 4, "act_w": 6, "max_qp_delta": 8.0,
+                         "allow_incomplete_val": False, "val_every": 200_000,
                          "lr": 1e-4, "batch_size": 4, "target_kl": 0.05},
         }
         vn1 = VecNormalize(VecMonitor(DummyVecEnv([Tiny])), norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=0.99)
@@ -285,7 +335,7 @@ class LearningContracts(unittest.TestCase):
         vn2 = VecNormalize(VecMonitor(DummyVecEnv([Tiny])), norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=0.99)
         env2 = BlockRewardVecWrapper(vn2, (20, 30))
         try:
-            parent = AuxPPO("MultiInputPolicy", env1, n_steps=8, batch_size=4, n_epochs=2,
+            parent = AuxPPO(TanhMeanMultiInputPolicy, env1, n_steps=8, batch_size=4, n_epochs=2,
                             learning_rate=3e-4, device="cpu", seed=19,
                             policy_kwargs={"features_extractor_class": StatsCNNExtractor,
                                            "net_arch": {"pi": [64, 64], "vf": [64, 64]}})
@@ -329,13 +379,17 @@ class LearningContracts(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_continue_parent(parent_ckpt, bad_bin)
 
-                # Seed caches from parent -> child
+                # Seed caches from parent -> child (also verify eval_cache skipped on mismatched binary)
                 seed_caches_from_parent(parent_dir, pb, child_dir, child_binding, raw_key)
                 self.assertTrue((child_dir / "raw_det_cache" / raw_key / "vid1.npz").is_file())
                 self.assertTrue((child_dir / "eval_cache" / _eval_cache_key(child_binding) / "baseline_1.json").is_file())
+                child_bad_bin = Path(td) / "child_bad_bin"
+                child_bad_bin.mkdir()
+                seed_caches_from_parent(parent_dir, pb, child_bad_bin, bad_bin, raw_key)
+                self.assertFalse((child_bad_bin / "eval_cache").exists())
 
                 # Construct fresh child model with stabilized PPO settings & load parent state
-                child = AuxPPO("MultiInputPolicy", env2, n_steps=8, batch_size=4, n_epochs=2,
+                child = AuxPPO(TanhMeanMultiInputPolicy, env2, n_steps=8, batch_size=4, n_epochs=2,
                                learning_rate=1e-4, target_kl=0.05, device="cpu", seed=7,
                                policy_kwargs={"features_extractor_class": StatsCNNExtractor,
                                               "net_arch": {"pi": [64, 64], "vf": [64, 64]}})
@@ -374,7 +428,7 @@ class LearningContracts(unittest.TestCase):
     def test_target_kl_early_stops_before_kl_explosion(self):
         env = BlockRewardVecWrapper(DummyVecEnv([Tiny]), (20, 30))
         try:
-            m = AuxPPO("MultiInputPolicy", env, n_steps=16, batch_size=8, n_epochs=25,
+            m = AuxPPO(TanhMeanMultiInputPolicy, env, n_steps=16, batch_size=8, n_epochs=25,
                        learning_rate=5e-2, target_kl=0.05, device="cpu", seed=13, verbose=0,
                        policy_kwargs={"features_extractor_class": StatsCNNExtractor,
                                       "net_arch": {"pi": [64, 64], "vf": [64, 64]}})
@@ -519,11 +573,11 @@ class CausalNativeContracts(unittest.TestCase):
             def __init__(self):self.calls=0
             def detect(self,rgb):self.calls+=1;return np.array([[5,5,20,20,.9,2]],np.float32)
         class Policy:
-            def predict(self,obs,deterministic=True):return np.zeros(35,np.float32),None
+            def predict(self,obs,deterministic=True):return np.zeros(24,np.float32),None
         frames=[np.concatenate([np.full(480*320,64+i,np.uint8),np.full(480*320//2,128,np.uint8)]) for i in range(16)]
         for policy in (None,Policy()):
             det=Detector()
-            r=evaluate.encode_collect(frames,480,320,120,"car",det,model=policy,device="cpu")
+            r=evaluate.encode_collect(frames,480,320,120,"car",det,model=policy,act_res=(4,6),max_qp_delta=8.0,device="cpu")
             self.assertEqual(det.calls,32)  # raw + recon once; no discarded env reward
             self.assertTrue(r["independent_decode_verified"])
             self.assertEqual(r["n_frames"],16)
@@ -535,23 +589,23 @@ class CausalNativeContracts(unittest.TestCase):
         w,h,n=480,320,37;rng=np.random.default_rng(31)
         base=rng.integers(16,236,(h,w),np.uint8)
         frames=[np.concatenate([np.roll(base,i,axis=1).ravel(),np.full(w*h//2,128,np.uint8)]) for i in range(n)]
-        env=RLRCEncoderEnv(frames,w,h,task="roi",act_res=(5,7),lambda_task=1)
+        env=RLRCEncoderEnv(frames,w,h,task="roi",act_res=(4,6),max_qp_delta=8.0,lambda_task=1)
         env.keep_recons=True;packets=[];rewards=[];targets={3,35};done=False
         try:
             obs,_=env.reset()
             for i in range(n):
                 self.assertAlmostEqual(float(obs["global"][1]),np.log1p(i)/8.0,places=6)
                 self.assertAlmostEqual(float(obs["global"][12]),i/n,places=6)
-                action=np.full(35,np.arctanh(.5) if i in targets else 0,np.float32)
+                action=np.full(24,0.5 if i in targets else 0.0,np.float32)
                 obs,r,done,_,info=env.step(action)
                 self.assertEqual(info["picture"],i);self.assertEqual(done,i==n-1)
-                expected=6. if i in targets else 0.
+                expected=4.0 if i in targets else 0.0
                 np.testing.assert_allclose(env.recon_history[i][0]["qp_map"],expected,atol=1e-5)
                 packets.append(info["stream_bytes"]);rewards.append(r)
                 self.assertEqual(info["block_reward"].shape,(20,30))
             self.assertEqual(sum(map(len,packets))*8,env.total_bits)
             self.assertAlmostEqual(sum(rewards),env.episode_reward)
-            with self.assertRaises(RuntimeError):env.step(np.zeros(35,np.float32))
+            with self.assertRaises(RuntimeError):env.step(np.zeros(24,np.float32))
             import shutil
             ffmpeg=shutil.which("ffmpeg")
             if ffmpeg is None:

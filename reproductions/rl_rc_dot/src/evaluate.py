@@ -78,7 +78,7 @@ class EvalCache:
 
 
 def encode_collect(frames, w, h, bitrate, task, detector, model=None,
-                   act_res=(5, 7), device="cuda", cache=None,
+                   act_res=(4, 6), max_qp_delta=8.0, device="cuda", cache=None,
                    stream_path=None, max_frames=None):
     """Faithfully encode with the policy and collect per-frame PSNR + task.
 
@@ -94,7 +94,8 @@ def encode_collect(frames, w, h, bitrate, task, detector, model=None,
             return hit
 
     env = RLRCEncoderEnv(frames, w, h, target_bitrate_kbps=bitrate, task=task,
-                         act_res=act_res, detector=detector, device=device,
+                         act_res=act_res, max_qp_delta=max_qp_delta,
+                         detector=detector, device=device,
                          use_baseline=False, bypass_hook=vanilla,
                          reward_mode="paper", compute_reward=False)
     env.keep_recons = True
@@ -213,9 +214,11 @@ def eval_stream(frames, args, detector, model, act_res, cache=None,
     base = {k: [] for k in keys}
     ours = {k: [] for k in keys}
     max_frames = args.max_frames or None
+    max_qp_delta = float(getattr(args, "max_qp_delta", 8.0))
     for br in args.bitrates:
         b = encode_collect(frames, args.width, args.height, br, args.task,
                            detector, model=None, act_res=act_res,
+                           max_qp_delta=max_qp_delta,
                            device=args.device, cache=cache,
                            stream_path=stream_path, max_frames=max_frames)
         for k in keys:
@@ -227,6 +230,7 @@ def eval_stream(frames, args, detector, model, act_res, cache=None,
         if model is not None:
             o = encode_collect(frames, args.width, args.height, br, args.task,
                                detector, model=model, act_res=act_res,
+                               max_qp_delta=max_qp_delta,
                                device=args.device, cache=cache,
                                stream_path=stream_path, max_frames=max_frames)
             for k in keys:
@@ -312,8 +316,9 @@ def main():
     ap.add_argument("--bitrates", nargs="+", type=int,
                     default=[50, 80, 120, 160, 200])
     ap.add_argument("--model", default="runs/car_full/rl_rc_dot.zip")
-    ap.add_argument("--act-h", type=int, default=5)
-    ap.add_argument("--act-w", type=int, default=7)
+    ap.add_argument("--act-h", type=int, default=4)
+    ap.add_argument("--act-w", type=int, default=6)
+    ap.add_argument("--max-qp-delta", type=float, default=8.0)
     ap.add_argument("--max-frames", type=int, default=0,
                     help="cap frames per stream (0 = all; formal eval uses 0)")
     ap.add_argument("--max-streams", type=int, default=0,
@@ -339,6 +344,8 @@ def main():
         raise ValueError("Encoder/FFmpeg identity differs from training")
     if (args.act_h,args.act_w) != (model_binding["settings"]["act_h"],model_binding["settings"]["act_w"]):
         raise ValueError("Action resolution differs from checkpoint")
+    if float(args.max_qp_delta) != float(model_binding["settings"].get("max_qp_delta", 8.0)):
+        raise ValueError("max_qp_delta differs from checkpoint")
     if sha(args.detector_weights) != model_binding["detector_weights_sha256"]:
         raise ValueError("Detector differs from training")
     detector = CarDetector(device=args.device)

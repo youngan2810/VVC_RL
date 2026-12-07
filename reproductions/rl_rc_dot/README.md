@@ -12,10 +12,14 @@ Reference: Gadot et al., arXiv:2501.12216v2 (21 pages), local PDF SHA256
 ## Paper-defined elements
 
 * x264 medium, lookahead 10, 480x320, 16x16 MBs, target range 50-200 kbps.
-* Figure 7: three compact Conv/ReLU layers (3x3/4x4, stride 1) -> spatial
-  FC/LayerNorm/ReLU -> concatenate global statistics -> shared FC64/LayerNorm/Tanh
-  -> three distinct FC networks (SB3 default actor `pi=[64,64]`, critic `vf=[64,64]`,
-  and two-FC macro-block reward head; Appendix 7.1.2).
+* Figure 7 + direct author guidance (Schema `/4`): per-MB lookahead maps
+  `(energy, inv_qscale, intra_cost, propagate_cost)` clipped to `[0, 5000]` and
+  scaled to `[0, 1]` -> three compact Conv/ReLU layers (`3x3 / 4x4 / 3x3`,
+  stride 1) -> spatial FC128/LayerNorm/ReLU -> concatenate global statistics ->
+  shared FC64/LayerNorm/Tanh -> three distinct FC networks: actor `pi=[64,64]`
+  with `Tanh`-bounded mean in `(-1, 1)` + learned `log_std` (`4x6` coarse grid,
+  coarsening factor 5, bicubic upsampling to `20x30`, default `±8` QP delta),
+  critic `vf=[64,64]`, and two-FC macro-block reward head (Appendix 7.1.2).
 * Reward: `-|log(cumulative_average_kbps/target)| + 20 * Precision`.
   Raw-frame detector outputs are pseudo-GT. No human GT is used.
 * Plain per-block auxiliary MSE with coefficient 0.1; no positive-target weighting.
@@ -78,10 +82,10 @@ These are NOT claimed to match unpublished settings:
 | Choice in this branch | Author detail still needed |
 | --- | --- |
 | x264 `0480cb0`, no B frames, one encoder thread, ABR, 8-bit I420, 30 fps | Revision, full parameter dump, threading and reordering |
-| Action 5x7, tanh x12, bilinear interpolation; conv widths 16/32/16, spatial FC128+LN, shared FC64+LN+Tanh | Exact action range/resolution/transformation and all hidden dimensions |
+| Action `4x6` (coarsening factor 5 per author guidance), actor `Tanh` mean in `(-1, 1)` + learned std, `±8` QP delta (`--max-qp-delta`), bicubic upsampling; conv widths `16/32/16` (`3x3/4x4/3x3`), spatial FC128+LN, shared FC64+LN+Tanh | Exact QP-delta multiplier (`max_qp_delta`) and exact hidden channel widths |
 | Legacy YOLOv5 v7.0 `915bbf2`, public yolov5n.pt SHA `4f180cf23ba0717ada0badd6c685026d73d48f184d00fc159c2641284b2ac0a3`, conf .25, NMS .45, input640/maxDet300 | Exact detector revision/weights/thresholds/preprocessing |
 | FFmpeg converts from input matrix/range metadata to BT.601 limited I420; detector RGB expands limited range consistently | Exact author colour/scaling settings; unspecified input metadata still uses FFmpeg's fallback |
-| Native AC energy; per-MB z-score; `log1p(ordinal)/8`, cumulative bits/whole-clip target budget, `log1p(SATD/MB)/8`; fractional progress retained separately | Feature definitions, normalization and time convention |
+| Native AC energy, `i_inv_qscale_factor`, `i_intra_cost`, `i_propagate_cost` clipped to `[0, 5000]` and scaled to `[0, 1]` (per author guidance); `log1p(ordinal)/8`, cumulative bits/whole-clip target budget, `log1p(SATD/MB)/8`; fractional progress retained separately | Exact C-level lookahead field scaling and global feature transforms |
 | IoU .5 greedy one-to-one box matching; assign local precision to all MBs overlapped by each predicted box; empty block=0, empty/empty frame Precision=1 | Block attribution and empty-case conventions |
 | Per-video micro P/R, mean frame PSNR; upstream linear log-rate BD helper, report valid/NA counts | Exact aggregation/interpolator and treatment of nonmonotonic curves |
 | SB3 default `pi=[64,64]` / `vf=[64,64]` heads + two-FC auxiliary head on the shared latent; reward-only `VecNormalize` during training; evaluation Gaussian mean/mode (`deterministic=True`); minimum finite mean Val Precision BD over every available Val video | Head depth/width, return scaling, inference and checkpoint-selection protocol |
@@ -92,7 +96,25 @@ PSNR and actual bitrate. A paper-like saving is an observed outcome, never an
 acceptance rule or tuning target. NA cases and nonmonotonic curves are disclosed.
 Do not change these choices based on Test outcomes.
 
-## Audit corrections before training (Schema `/3`)
+## Audit corrections before training (Schema `/3` & Schema `/4`)
+
+Schema `/4` incorporates direct author reproduction guidance on top of Schema `/3`
+while strictly rejecting checkpoints from `/1`, `/2`, and `/3`:
+
+* **Per-MB lookahead normalization:** Clips `(energy, inv_qscale, intra_cost,
+  propagate_cost)` to `[0, 5000]` and scales to `[0, 1]` (replacing V3's
+  per-frame z-score, which discarded cross-frame scene complexity contrast).
+* **Action space & interpolation:** Uses coarsening factor 5 (`4x6 = 24` dims on
+  the `20x30` MB grid) with bicubic upsampling (`cv2.INTER_CUBIC`), `Tanh`-bounded
+  actor mean (`TanhMeanMultiInputPolicy`) + learned `log_std` inside `Box(-1, 1)`,
+  and default `--max-qp-delta 8.0` (avoiding V3's `±12` PSNR degradation and
+  unbounded-mean saturation drift).
+* **CNN kernel order & PPO stability:** Sets conv kernels to `3x3 / 4x4 / 3x3`
+  (preserving LayerNorm + orthogonal init + reward-only `VecNormalize`), defaults
+  to `--batch-size 256 --target-kl 0.05` (preventing V3's post-2.56M KL explosion
+  from step 0), and supports `--seed-cache-from` to safely reuse verified
+  `raw_det_cache` and baseline `eval_cache` across clean fresh V4 runs without
+  ever loading V3 weights.
 
 Schema `/3` intentionally rejects checkpoints/preflight from `/1` and `/2` after
 diagnosing two fatal bugs in the real 2-update Kaggle `/2` run:

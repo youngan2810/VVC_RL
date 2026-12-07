@@ -200,14 +200,10 @@ class TestFlushRewardInReturn(unittest.TestCase):
 
 
 class TestActionSquash(unittest.TestCase):
-    def test_squash_bounded_and_smooth(self):
-        raw = np.array([-10.0, -1.0, 0.0, 1.0, 10.0], np.float32)
+    def test_squash_bounded_to_unit_interval(self):
+        raw = np.array([-10.0, -0.5, 0.0, 0.5, 10.0], np.float32)
         s = squash_action(raw)
-        self.assertTrue(np.all(s >= -1.0) and np.all(s <= 1.0))
-        self.assertAlmostEqual(float(s[2]), 0.0, places=5)
-        # No hard clip discontinuity at ±1 of raw: tanh(1) < 1.
-        self.assertLess(abs(s[3]), 1.0)
-        self.assertGreater(abs(s[0]), abs(s[1]))
+        np.testing.assert_allclose(s, [-1.0, -0.5, 0.0, 0.5, 1.0], atol=1e-6)
 
 
 @unittest.skipUnless(os.path.isfile(os.path.join(ROOT,"src","librlxd.so")), "Native x264 not built")
@@ -328,10 +324,10 @@ class TestRobustRewardMode(unittest.TestCase):
         # Hold actions/encoder outputs fixed; compare only the penalty term.
         # Different actions change rate-control cost, so their total rewards
         # need not be ordered by the regularizer alone.
-        penalized = episode_return(5.0, 1.0)
-        unpenalized = episode_return(5.0, 0.0)
+        penalized = episode_return(0.5, 1.0)
+        unpenalized = episode_return(0.5, 0.0)
         self.assertAlmostEqual(penalized - unpenalized,
-            -len(frames)*float(np.tanh(np.float32(5.0))**2), places=4)
+            -len(frames) * (0.5 ** 2), places=4)
 
 
 

@@ -20,7 +20,7 @@ ROOT=Path(__file__).resolve().parent.parent
 sys.path.insert(0,str(ROOT/"src"))
 from protocol import SCHEMA, X264, RATES, sha, atomic, source_binding, runtime_binding, data_binding, checkpoint_binding, pixel_binding
 from env import RLRCEncoderEnv
-from policy import StatsCNNExtractor
+from policy import StatsCNNExtractor, TanhMeanMultiInputPolicy
 from ppo_aux import AuxPPO, BlockRewardVecWrapper
 from video import StreamWindowSampler
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor, VecNormalize
@@ -66,17 +66,19 @@ def parser():
     ap.add_argument("--ffmpeg",default="ffmpeg")
     ap.add_argument("--out",required=True)
     ap.add_argument("--resume",default="",help="Matching run's latest.zip; full run directory required")
-    ap.add_argument("--continue-from",default="",help="Compatible schema/3 checkpoint (e.g. best_validation.zip) to warm-continue into a fresh --out dir with new PPO optimizer settings")
+    ap.add_argument("--continue-from",default="",help="Compatible schema/4 checkpoint (e.g. best_validation.zip) to warm-continue into a fresh --out dir with new PPO optimizer settings")
+    ap.add_argument("--seed-cache-from",default="",help="Optional prior run directory (e.g. V3 run/) to reuse verified raw_det_cache & baseline eval_cache for a fresh V4 run; never loads weights")
     ap.add_argument("--timesteps",type=int,default=20_000_000,help="Fixed TOTAL horizon, including resumed steps")
     ap.add_argument("--n-envs",type=int,default=8)
     ap.add_argument("--env-devices",nargs="+",default=["cuda:0"])
     ap.add_argument("--device",default="cuda:0")
     ap.add_argument("--seed",type=int,default=0)
-    ap.add_argument("--act-h",type=int,default=5)
-    ap.add_argument("--act-w",type=int,default=7)
+    ap.add_argument("--act-h",type=int,default=4)
+    ap.add_argument("--act-w",type=int,default=6)
+    ap.add_argument("--max-qp-delta",type=float,default=8.0,help="Delta-QP scale applied to [-1, 1] action grid")
     ap.add_argument("--lr",type=float,default=3e-4,help="PPO Adam learning rate (paper/SB3 default 3e-4)")
-    ap.add_argument("--batch-size",type=int,default=64,help="PPO minibatch size (paper/SB3 default 64)")
-    ap.add_argument("--target-kl",type=float,default=0.0,help="Optional PPO KL early-stop threshold; <=0 disables")
+    ap.add_argument("--batch-size",type=int,default=256,help="PPO minibatch size (256 stabilizes 16384-step rollouts)")
+    ap.add_argument("--target-kl",type=float,default=0.05,help="Optional PPO KL early-stop threshold; <=0 disables")
     ap.add_argument("--allow-incomplete-val",action="store_true")
     ap.add_argument("--val-every",type=int,default=200_000)
     ap.add_argument("--checkpoint-every-updates",type=int,default=25)
@@ -92,7 +94,8 @@ def make_env(args,rank,raw_cache_dir=""):
     device=args.env_devices[rank%len(args.env_devices)]
     def create():
         return RLRCEncoderEnv(None,480,320,target_bitrate_kbps=120,task="car",
-            lambda_task=20,act_res=(args.act_h,args.act_w),frames_provider=sampler.sample,
+            lambda_task=20,act_res=(args.act_h,args.act_w),max_qp_delta=args.max_qp_delta,
+            frames_provider=sampler.sample,
             bitrate_range=(50,200),device=device,reward_mode="paper",
             raw_cache_dir=raw_cache_dir)
     return create
@@ -186,12 +189,12 @@ def validate_continue_parent(path, expected_binding):
         raise ValueError("Continue-from checkpoint step identity mismatch")
     for key in (
         "schema", "runtime", "binary_sha256", "pixel_tools",
-        "state_transform", "detector_weights_sha256", "dataset",
+        "state_transform", "action_mapping", "detector_weights_sha256", "dataset",
         "reward", "reward_normalization", "architecture", "x264_commit",
     ):
         if parent_binding.get(key) != expected_binding.get(key):
             raise ValueError(f"Continue-from incompatible on '{key}'")
-    for skey in ("act_h", "act_w", "allow_incomplete_val"):
+    for skey in ("act_h", "act_w", "max_qp_delta", "allow_incomplete_val"):
         if parent_binding.get("settings", {}).get(skey) != expected_binding["settings"][skey]:
             raise ValueError(f"Continue-from incompatible on settings['{skey}']")
     parent_non_train = {k: v for k, v in parent_binding.get("source", {}).items() if k != "src/train.py"}
@@ -202,7 +205,12 @@ def validate_continue_parent(path, expected_binding):
 
 
 def seed_caches_from_parent(parent_dir, parent_binding, out, binding, raw_cache_key):
-    """Copy verified raw_det_cache and baseline eval_cache into a fresh continued run."""
+    """Copy verified raw_det_cache and baseline eval_cache into a fresh run.
+
+    raw_det_cache is keyed strictly by (detector_weights_sha256, pixel_tools).
+    baseline eval_cache is copied only when (binary_sha256, pixel_tools,
+    detector_weights_sha256, x264_commit) match identically.
+    """
     parent_dir = Path(parent_dir)
     out = Path(out)
     src_raw = parent_dir / "raw_det_cache" / raw_cache_key
@@ -213,16 +221,20 @@ def seed_caches_from_parent(parent_dir, parent_binding, out, binding, raw_cache_
             dst = dst_raw / item.name
             if not dst.exists():
                 shutil.copy2(item, dst)
-    dst_eval = out / "eval_cache" / _eval_cache_key(binding)
-    for cand_key in (_eval_cache_key(parent_binding), _legacy_eval_cache_key(parent_binding)):
-        src_eval = parent_dir / "eval_cache" / cand_key
-        if src_eval.is_dir():
-            dst_eval.mkdir(parents=True, exist_ok=True)
-            for item in src_eval.glob("*.json"):
-                dst = dst_eval / item.name
-                if not dst.exists():
-                    shutil.copy2(item, dst)
-            break
+    if parent_binding is not None and all(
+        parent_binding.get(k) == binding.get(k)
+        for k in ("binary_sha256", "pixel_tools", "detector_weights_sha256", "x264_commit")
+    ):
+        dst_eval = out / "eval_cache" / _eval_cache_key(binding)
+        for cand_key in (_eval_cache_key(parent_binding), _legacy_eval_cache_key(parent_binding)):
+            src_eval = parent_dir / "eval_cache" / cand_key
+            if src_eval.is_dir():
+                dst_eval.mkdir(parents=True, exist_ok=True)
+                for item in src_eval.glob("*.json"):
+                    dst = dst_eval / item.name
+                    if not dst.exists():
+                        shutil.copy2(item, dst)
+                break
 
 
 def continue_from_parent(model, venv, parent_path, parent_ident, device):
@@ -268,7 +280,8 @@ def validation(model,args,out):
         for rate in RATES:
             for name,policy in (("x264",None),("h264_rl",model)):
                 r=encode_collect(frames,480,320,rate,"car",detector,model=policy,
-                    act_res=(args.act_h,args.act_w),device=args.device,cache=cache,
+                    act_res=(args.act_h,args.act_w),max_qp_delta=args.max_qp_delta,
+                    device=args.device,cache=cache,
                     stream_path=str(path),max_frames=None)
                 if r["n_frames"]!=len(frames): raise RuntimeError("Validation picture coverage differs")
                 rows[name].append(r);points.append({"video":video,"target_kbps":rate,"method":name,**r})
@@ -301,8 +314,8 @@ def main():
     if args.session_updates<0 or args.session_hours<0:raise ValueError("Negative session limit")
     if args.resume and args.continue_from:
         raise ValueError("--resume and --continue-from are mutually exclusive")
-    if args.lr<=0 or args.batch_size<=0:
-        raise ValueError("Invalid positive PPO lr/batch_size")
+    if args.lr<=0 or args.batch_size<=0 or args.max_qp_delta<=0:
+        raise ValueError("Invalid positive PPO lr/batch_size/max_qp_delta")
     if args.target_kl<0:
         raise ValueError("Negative target_kl")
     os.environ["RLRC_YOLO_REPO"]=str(Path(args.detector_repo).resolve())
@@ -320,15 +333,17 @@ def main():
     if not dataset["videos"]["val"]:raise ValueError("No validation data")
     target_kl=float(args.target_kl) if args.target_kl>0 else None
     settings={k:v for k,v in vars(args).items() if k in (
-        "timesteps","n_envs","seed","act_h","act_w","allow_incomplete_val","val_every","lr","batch_size")}
+        "timesteps","n_envs","seed","act_h","act_w","max_qp_delta",
+        "allow_incomplete_val","val_every","lr","batch_size")}
     settings["target_kl"]=target_kl
     binding={"schema":SCHEMA,"source":source,"runtime":runtime,"binary_sha256":sha(binary),
         "pixel_tools":pixel_binding(),
-        "state_transform":"ordinal-log1p-div8;bits-log1p-relative-clip-budget;SATD-log1p-per-MB-div8/1",
+        "state_transform":"mb-clip[0,5000]/5000(energy,inv_qscale,intra_cost,propagate_cost);global-ordinal-log1p-div8;bits-log1p-relative-clip-budget;SATD-log1p-per-MB-div8/1",
+        "action_mapping":f"actor-tanh-mean-in[-1,1];grid-{args.act_h}x{args.act_w};scale-{args.max_qp_delta};bicubic-upsample-to-20x30",
         "detector_weights_sha256":sha(args.detector_weights),"dataset":dataset,"settings":settings,
         "reward":"-|log(cumulative_average_kbps/target)|+20*Precision",
         "reward_normalization":"VecNormalize(norm_obs=False,norm_reward=True,clip_reward=10.0,gamma=0.99)",
-        "architecture":"Figure7-CNN-16-32-16-LN-spatialFC128-concat-global-LN-FC64-Tanh-SB3-default-pi64x64-vf64x64",
+        "architecture":"AuthorGuidance-CNN-16-32-16(3x3,4x4,3x3)-LN-spatialFC128-concat-global-LN-FC64-Tanh-pi64x64-TanhMean-vf64x64-aux128",
         "x264_commit":X264,
         "horizon_rounding":"SB3 complete rollouts may exceed requested horizon by < n_envs*2048",
         "resume":"post-update model/optimizer/vecnorm, fresh encoder episodes; not bit-exact uninterrupted trajectory"}
@@ -363,6 +378,11 @@ def main():
         "pixel_tools":binding["pixel_tools"]},sort_keys=True).encode()).hexdigest()[:16]
     if args.continue_from:
         seed_caches_from_parent(parent_path.parent,parent_binding,out,binding,raw_cache_key)
+    elif args.seed_cache_from and not args.resume:
+        cache_src=Path(args.seed_cache_from).resolve()
+        src_bind_path=cache_src/"RUN_BINDING.json"
+        src_bind=json.loads(src_bind_path.read_text()) if src_bind_path.is_file() else None
+        seed_caches_from_parent(cache_src,src_bind,out,binding,raw_cache_key)
     raw_cache_dir=str(out/"raw_det_cache"/raw_cache_key)
     envs=[make_env(args,i,raw_cache_dir=raw_cache_dir) for i in range(args.n_envs)]
     base=SubprocVecEnv(envs,start_method="spawn") if args.n_envs>1 else DummyVecEnv(envs)
@@ -375,9 +395,10 @@ def main():
             _restore_vecnorm(venv,getattr(model,"paper_vecnorm",None))
             if model.num_timesteps>=args.timesteps:raise ValueError("Fixed global horizon already reached")
         else:
-            # Paper Appendix 7.1.2 + 7.7: SB3 default PPO with three distinct FC
-            # networks on the 64-dim latent (pi=[64,64], vf=[64,64], reward_head).
-            model=AuxPPO("MultiInputPolicy",venv,device=args.device,seed=args.seed,verbose=1,
+            # Author guidance + Appendix 7.1.2 + 7.7: 3-layer CNN (3x3/4x4/3x3)
+            # + 2x64 MLP heads (pi=[64,64] with Tanh mean + learned std,
+            # vf=[64,64], and auxiliary block-reward head).
+            model=AuxPPO(TanhMeanMultiInputPolicy,venv,device=args.device,seed=args.seed,verbose=1,
                 learning_rate=args.lr,batch_size=args.batch_size,target_kl=target_kl,
                 policy_kwargs={"features_extractor_class":StatsCNNExtractor,
                     "features_extractor_kwargs":{"latent_dim":64},

@@ -41,12 +41,12 @@ def main():
     cases = []
     for native in (True, False):
         env = RLRCEncoderEnv(frames,w,h,target_bitrate_kbps=120,task="car",
-            lambda_task=20,detector=detector,act_res=(5,7),bypass_hook=native)
+            lambda_task=20,detector=detector,act_res=(4,6),max_qp_delta=8.0,bypass_hook=native)
         env.keep_recons = True
         obs,_ = env.reset(); packets=[]; done=False; pictures=[]; total_reward=0.
         try:
             while not done:
-                a = np.zeros(35,np.float32) if native else np.full(35,(-1 if env.t%2 else 1),np.float32)
+                a = np.zeros(24,np.float32) if native else np.full(24,(-1.0 if env.t%2 else 1.0),np.float32)
                 obs,r,done,_,info=env.step(a)
                 packets.append(info["stream_bytes"]);pictures.append(info["picture"]);total_reward+=r
             stream=b"".join(packets)

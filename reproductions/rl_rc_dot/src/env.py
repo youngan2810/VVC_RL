@@ -1,15 +1,15 @@
-"""Gymnasium environment for RL-RC-DoT.
+"""Gymnasium environment for RL-RC-DoT (Schema /4 — author-guidance aligned).
 
 MDP formulation (one time-step = one frame):
   * state : dict with
-      - "mb"      : (C, mb_h, mb_w) per-MB encoder statistics of the frame that
-                    is about to be encoded (energy, inter/lowres cost, propagate
-                    cost, inverse-qscale) from the x264 lookahead/mbtree.
-      - "global"  : (G,) global encoder statistics (QP, bit-rate error, frame
+      - "mb"      : (4, mb_h, mb_w) per-MB x264 lookahead statistics
+                    (energy, inv_qscale, intra_cost, propagate_cost), each
+                    clipped to [0, 5000] and scaled to [0, 1].
+      - "global"  : (16,) global encoder statistics (QP, bit-rate error, frame
                     type, MB-type percentages, PSNR, SSIM, bit split, ...)
-  * action: (act_h, act_w) continuous map in a wide finite Box (SB3 requirement);
-            tanh-squashed to [-1, 1] then scaled by max_qp_delta and bilinearly
-            upsampled so the encoder sees a smooth bounded delta-QP map.
+  * action: (act_h, act_w) continuous map in [-1, 1] (default 4x6 = coarsening
+            factor 5 on 20x30 MBs; policy outputs Tanh-bounded mean + learned
+            std), scaled by max_qp_delta and bicubically upsampled to (20, 30).
   * reward: r = r_bitrate + lambda * r_task [+ optional action regularisers]
       Modes:
         - paper  : r_task = precision (paper Sec. 5.1)
@@ -43,9 +43,9 @@ N_GLOBAL = 16              # see _global_vec()
 
 
 def squash_action(raw_action):
-    """Map unbounded policy output -> [-1, 1] with tanh (PPO-consistent)."""
+    """Bound action to [-1, 1]; actor mean is already Tanh-bounded in policy."""
     a = np.asarray(raw_action, dtype=np.float32)
-    return np.tanh(a).astype(np.float32)
+    return np.clip(a, -1.0, 1.0).astype(np.float32)
 
 
 class RLRCEncoderEnv(gym.Env):
@@ -57,12 +57,12 @@ class RLRCEncoderEnv(gym.Env):
                  target_bitrate_kbps=100,
                  task="car",             # "car" or "roi"
                  lambda_task=1.0,
-                 act_res=(4, 4),         # coarse action resolution (h, w)
+                 act_res=(4, 6),         # coarse action resolution (h, w); factor 5 on 20x30
                  fps=30,
                  preset="medium",
                  detector=None,          # shared CarDetector (optional)
                  saliency_maps=None,     # list of (H,W) saliency for "roi"
-                 max_qp_delta=12.0,
+                 max_qp_delta=8.0,
                  device="cuda",
                  frames_provider=None,   # callable -> fresh list of frames
                  bitrate_range=None,     # (lo, hi) kbps; sample per episode
@@ -118,15 +118,15 @@ class RLRCEncoderEnv(gym.Env):
         self.mb_h = (height + 15) // 16
 
         self.observation_space = spaces.Dict({
-            "mb": spaces.Box(-np.inf, np.inf,
+            "mb": spaces.Box(0.0, 1.0,
                              shape=(N_MB_FEATURES, self.mb_h, self.mb_w),
                              dtype=np.float32),
             "global": spaces.Box(-np.inf, np.inf, shape=(N_GLOBAL,),
                                  dtype=np.float32),
         })
-        # Finite Box required by SB3, but wide enough that the hard clip is
-        # rarely active; the encoder receives tanh(action) in (-1, 1).
-        self.action_space = spaces.Box(-10.0, 10.0,
+        # Author guidance: action in [-1, 1] per coarse-grid block (actor outputs
+        # Tanh mean + learned std; SB3 clips Gaussian samples to [-1, 1]).
+        self.action_space = spaces.Box(-1.0, 1.0,
                                        shape=(self.act_h * self.act_w,),
                                        dtype=np.float32)
         self.keep_recons = False
@@ -193,37 +193,25 @@ class RLRCEncoderEnv(gym.Env):
         return g
 
     def _mb_maps(self, st):
-        """(C, mb_h, mb_w) per-MB features, normalised (paper Table 5)."""
-        e = st["energy"]
-        ic = st["intra_cost"]
-        p = st["propagate_cost"]
-        q = st["inv_qscale"]
-        def norm(x):
-            x = np.log1p(np.maximum(x, 0))
-            return (x - x.mean()) / (x.std() + 1e-6)
+        """(4, mb_h, mb_w) per-MB lookahead stats clipped to [0, 5000] and scaled to [0, 1]."""
+        def scale(x):
+            return np.clip(np.asarray(x, dtype=np.float32), 0.0, 5000.0) / 5000.0
         mb = np.stack([
-            norm(e), norm(ic), norm(p), (q - q.mean()) / (q.std() + 1e-6),
+            scale(st["energy"]),
+            scale(st["inv_qscale"]),
+            scale(st["intra_cost"]),
+            scale(st["propagate_cost"]),
         ], axis=0).astype(np.float32)
         return mb
 
     def _upsample_action(self, action):
-        """Tanh-squash + bilinear upsample flat action -> (mb_h, mb_w) delta-QP."""
+        """Clip action to [-1, 1], rescale to delta-QP, and bicubic upsample to (mb_h, mb_w)."""
+        import cv2
         a = squash_action(action).reshape(self.act_h, self.act_w)
         self._last_action_flat = a.ravel().copy()
-        a = a * self.max_qp_delta
-        ys = (np.arange(self.mb_h) + 0.5) * self.act_h / self.mb_h - 0.5
-        xs = (np.arange(self.mb_w) + 0.5) * self.act_w / self.mb_w - 0.5
-        y0 = np.clip(np.floor(ys).astype(int), 0, self.act_h - 1)
-        y1 = np.clip(y0 + 1, 0, self.act_h - 1)
-        x0 = np.clip(np.floor(xs).astype(int), 0, self.act_w - 1)
-        x1 = np.clip(x0 + 1, 0, self.act_w - 1)
-        wy = (ys - y0).clip(0, 1)[:, None]
-        wx = (xs - x0).clip(0, 1)[None, :]
-        Ia, Ib = a[y0], a[y1]
-        top = Ia[:, x0] * (1 - wx) + Ia[:, x1] * wx
-        bot = Ib[:, x0] * (1 - wx) + Ib[:, x1] * wx
-        up = top * (1 - wy) + bot * wy
-        return up.astype(np.float32)
+        a_qp = (a * self.max_qp_delta).astype(np.float32)
+        up = cv2.resize(a_qp, (self.mb_w, self.mb_h), interpolation=cv2.INTER_CUBIC)
+        return np.clip(up, -self.max_qp_delta, self.max_qp_delta).astype(np.float32)
 
     def _action_regulariser(self):
         """Optional robust-mode penalties on the squashed action map."""

@@ -1,19 +1,19 @@
 {
-  "schema": "rl-rc-dot-paper-aligned/3",
-  "tests": 37,
+  "schema": "rl-rc-dot-paper-aligned/4",
+  "tests": 38,
   "failures": 0,
   "errors": 0,
   "skipped": 17,
   "success": true,
   "source": {
     "src/bdrate.py": "a9cbc178495302d6665765d7ccb1fa656fe7a8367e1c4a3cf7065d77f52422fb",
-    "src/env.py": "267cf2303926280b6d7770cb739051c7c9f57871a3bcc6b10a3ef10e7b438b89",
-    "src/evaluate.py": "00e5b16768ddfd49d6bc48d8d7035e67a0eb0031624dc30ac63cf4ea3f392f8b",
-    "src/policy.py": "90fb7ad345c555945aa60b17888f40127a83ec0f426cf6b7e1456fdce5799ba3",
+    "src/env.py": "23d41bf685c68bedba83dcfde6f6cba84f490a51729fd95fb6aabe8bb8e2992d",
+    "src/evaluate.py": "f88c6565ac70172399a34c40e31b07cf7726effac3438bb3b00217471228537d",
+    "src/policy.py": "c2a5e27ca161f13c40c6891a68cf620c6590de0a83b93087f9ead8a07732a9ba",
     "src/ppo_aux.py": "3c061f8623e211422f38d50054b6ece01d273a5abf064f1b89b111717d756611",
-    "src/protocol.py": "80fbc4e28eb5ce853daba7904f593f0800aa18371649e3d1e314855d7a9b27da",
+    "src/protocol.py": "4959449af501550c248c014f83ccbacbc1e2819c5c899036bf9f0aefbda2de2c",
     "src/tasks.py": "bfa7643d1632bcb99c54355b8d050484b696d4c06ed35ee632dd6fd157cd155d",
-    "src/train.py": "1b14af54eb9eece2b2572e273fe597450cad5791aaef9688d1b54611f64b5ef6",
+    "src/train.py": "2e4cb27a9d46aa22f409f453ef6ee528858d0cafd9b0bc467aa645a2c79c8c20",
     "src/video.py": "4b194be107daf2c36ad24f7c334440a189cc4e62c53f2895bf79c25634941d64",
     "src/x264_rl.py": "60e9744edab76fb6d99c36459c1781b6dc9de5525d3ff6a1359e66d3af129883",
     "src/yuv.py": "448e33c9a145687ca8bccfff472625990a213c19a909882c2098cf59d5ef8f70",
@@ -40,7 +40,8 @@
     "BT.709 metadata conversion checked against FFmpeg; limited black/white and RGB roundtrip",
     "evaluation detector calls reduced from four to two per picture",
     "native impulse/flush picture mapping, independent decode, replay, update-boundary checkpoint and resume",
-    "continue-from warm continuation from verified schema/3 best_validation checkpoint (bit-exact weights, VecNormalize ret_rms, counters, raw_det_cache + eval_cache reuse, fresh Adam) and target_kl early stopping verified on CPU + real Session-2 archive"
+    "continue-from warm continuation from verified schema/3 best_validation checkpoint (bit-exact weights, VecNormalize ret_rms, counters, raw_det_cache + eval_cache reuse, fresh Adam) and target_kl early stopping verified on CPU + real Session-2 archive",
+    "Schema /4 author-guidance alignment: MB clip [0,5000]/5000 (energy,inv_qscale,intra_cost,propagate_cost), 4x6 grid (coarsening factor 5) + bicubic upsampling + max_qp_delta=8, CNN 3x3/4x4/3x3 + TanhMeanMultiInputPolicy, batch_size=256 + target_kl=0.05, --seed-cache-from safe cache reuse"
   ],
   "build_checkout_tests": {
     "tests": 3,
@@ -52,5 +53,5 @@
     "github_x264_commit_and_tree_verified_via_api": true,
     "github_git_transport_executed_locally": false
   },
-  "native_tests_note": "17 native tests skipped locally (no native C/patch files changed since prior 35/35 native PASS); Linux/Kaggle preflight runs all 37 tests"
+  "native_tests_note": "17 native tests skipped locally (no native C/patch files changed since prior 35/35 native PASS); Linux/Kaggle preflight runs all 38 tests"
 }
