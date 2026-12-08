@@ -5,7 +5,7 @@ from .config import (W,H,CTU,NX,NY,QG_SIZE,QG_NY,QG_NX,FB,LEGACY_STATE,FEEDBACK_
                      RewardConfig,ONLINE_REWARD,resolve_reward_config)
 from .locked.method import boxes_checked
 from .reward import online_cap
-from .importance import ctu128_to_qg64
+from .importance import ImportanceNetV2QG64,ctu128_to_qg64,luma_local_activity_qg64
 
 def areas(grid=CTU):
     ny=(H+grid-1)//grid;nx=(W+grid-1)//grid
@@ -52,7 +52,10 @@ class StateBuilder:
         y_u8=self.raw[p,:W*H]
         prev_y_u8=self.raw[p-1,:W*H] if p else None
         if self.importance_model is not None:
-            p_imp=self.importance_model.predict(y_u8,prev_y_u8,qp_ctu,act_norm)
+            if isinstance(self.importance_model,ImportanceNetV2QG64):
+                p_imp=self.importance_model.predict_yuv(self.raw[p],prev_y_u8,luma_local_activity_qg64(y_u8))
+            else:
+                p_imp=self.importance_model.predict(y_u8,prev_y_u8,qp_ctu,act_norm)
         else:
             p_imp=_analytic_importance_prior(y_u8,act_qg)
         p_imp=np.clip(np.asarray(p_imp,np.float32).reshape(QG_NY,QG_NX),0.0,1.0)

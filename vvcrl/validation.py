@@ -38,7 +38,7 @@ def rollout_summary(rows):
     if not rows:return {'clips':0}
     results=[x['result'] for x in rows]
     bins=D5_DELTAS if any(r.get('action_grid')==64 for r in results) else DELTAS
-    return {'clips':len(rows),'mean_task_gain':float(np.mean([r['clip_objective']['task_component'] for r in results])),
+    out={'clips':len(rows),'mean_task_gain':float(np.mean([r['clip_objective']['task_component'] for r in results])),
         'mean_bitrate_component':float(np.mean([r['clip_objective']['bit_component'] for r in results])),
         'mean_raw_return':float(np.mean([r['raw_return'] for r in results])),
         'within_cap_fraction':float(np.mean([r['clip_objective']['within_cap'] for r in results])),
@@ -47,6 +47,18 @@ def rollout_summary(rows):
         'requested_action_distribution':{str(d):float(np.mean([r['requested_action_distribution'].get(str(d),0) for r in results])) for d in bins},
         'effective_qg_candidate_counts':{str(d):sum(r['action_audit']['effective_delta_histogram'].get(str(d),0) for r in results) for d in bins},
         'nonzero_requests_zeroed':sum(r['action_audit']['nonzero_requests_zeroed'] for r in results)}
+    dt_vals=[(r['native_encode_ms_total']/r['anchor_native_encode_ms_total']-1.0)*100.0 for r in results if (r.get('native_encode_ms_total') or 0)>0 and (r.get('anchor_native_encode_ms_total') or 0)>0]
+    if dt_vals:out['mean_delta_encode_time_pct_vs_qpa']=float(np.mean(dt_vals))
+    psnr_vals=[r['psnr_y_10bit']-r['anchor_psnr_y_10bit'] for r in results if r.get('psnr_y_10bit') is not None and r.get('anchor_psnr_y_10bit') is not None]
+    if psnr_vals:out['mean_delta_psnr_db_vs_qpa']=float(np.mean(psnr_vals))
+    p_diags=[r['partition_action_diagnostics'] for r in results if 'partition_action_diagnostics' in r]
+    if p_diags:
+        out['partition_action_summary']={
+            'fraction_p_bg_on':float(np.mean([d['fraction_p_bg_on'] for d in p_diags])),
+            'fraction_p_roi_on':float(np.mean([d['fraction_p_roi_on'] for d in p_diags])),
+            'joint_mode_fractions':{k:float(np.mean([d['joint_mode_fractions'][k] for d in p_diags])) for k in p_diags[0]['joint_mode_fractions']},
+        }
+    return out
 
 
 def rd_validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
@@ -105,6 +117,21 @@ def rd_validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
     report['eligible_checkpoint']=bool(report['feasible'] and valid and rate< -1e-9 and quality>1e-9)
     report['selection_reason']=('bitrate_cap_failed' if not report['feasible'] else
         'undefined_rd_overlap' if not valid else 'improving_rd' if report['eligible_checkpoint'] else 'no_joint_rd_improvement')
+    enc_ms=[x['result']['native_encode_ms_per_frame'] for x in rows if (x['result'].get('native_encode_ms_per_frame') or 0)>0]
+    if enc_ms:report['mean_native_encode_ms_per_frame']=float(np.mean(enc_ms))
+    dt_vals=[(x['result']['native_encode_ms_total']/x['result']['anchor_native_encode_ms_total']-1.0)*100.0
+             for x in rows if (x['result'].get('native_encode_ms_total') or 0)>0 and (x['result'].get('anchor_native_encode_ms_total') or 0)>0]
+    if dt_vals:report['mean_delta_encode_time_pct_vs_qpa']=float(np.mean(dt_vals))
+    psnr_vals=[x['result']['psnr_y_10bit']-x['result']['anchor_psnr_y_10bit']
+               for x in rows if x['result'].get('psnr_y_10bit') is not None and x['result'].get('anchor_psnr_y_10bit') is not None]
+    if psnr_vals:report['mean_delta_psnr_db_vs_qpa']=float(np.mean(psnr_vals))
+    p_diags=[x['result']['partition_action_diagnostics'] for x in rows if 'partition_action_diagnostics' in x['result']]
+    if p_diags:
+        report['partition_action_summary']={
+            'fraction_p_bg_on':float(np.mean([d['fraction_p_bg_on'] for d in p_diags])),
+            'fraction_p_roi_on':float(np.mean([d['fraction_p_roi_on'] for d in p_diags])),
+            'joint_mode_fractions':{k:float(np.mean([d['joint_mode_fractions'][k] for d in p_diags])) for k in p_diags[0]['joint_mode_fractions']},
+        }
     return report
 
 

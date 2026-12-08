@@ -4,7 +4,8 @@ import hashlib,json,time,shutil,gzip
 import numpy as np
 from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
-                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,
+                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,
+                     D7_PBG_BINS,D7_PROI_BINS,
                      BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
@@ -74,19 +75,21 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     try:
         for k in range(profile.frames):
             obs=proc.observation();started=time.perf_counter();x,g=state.build(obs);poc=obs['poc'];occupancies.append(x[0].ravel().copy());timing['state']+=time.perf_counter()-started;started=time.perf_counter()
+            part_modes=None
             if fixed is not None:
                 requested=np.asarray(fixed(obs))
                 if requested.size!=n_cells or requested.dtype.kind not in 'iu' or (requested<min_d).any() or (requested>max_d).any():
                     raise ValueError(f'Fixed control requires {n_cells} legal integer residuals in [{min_d},{max_d}]')
                 delta=requested.astype(np.int64).reshape(n_cells);actions=delta-min_d;lp=value=0.
             elif model is None:
-                delta=np.zeros(n_cells,np.int64);actions=(np.zeros(3,np.int64) if is_d5(state_version) else np.full(n_cells,2,np.int64));lp=value=0.
+                delta=np.zeros(n_cells,np.int64);actions=(np.zeros(5,np.int64) if is_d7(state_version) else (np.zeros(3,np.int64) if is_d5(state_version) else np.full(n_cells,2,np.int64)));lp=value=0.
             else:
                 out=model.act(x,g,deterministic)
                 actions=out['actions']
                 delta=out['deltas'] if is_d5(state_version) else (actions-2)
+                part_modes=out.get('part_modes')
                 lp=float(out['log_prob']);value=float(out['value'])
-            timing['decision']+=time.perf_counter()-started;started=time.perf_counter();outcome,recon=proc.step(delta);timing['encode_handshake']+=time.perf_counter()-started
+            timing['decision']+=time.perf_counter()-started;started=time.perf_counter();outcome,recon=(proc.step(delta,part_modes=part_modes) if part_modes is not None else proc.step(delta));timing['encode_handshake']+=time.perf_counter()-started
             started=time.perf_counter();yuv8=np.minimum(255,(recon.astype(np.uint32)+2)>>2).astype(np.uint8);pred=detector(yuv8);timing['decoded_detector']+=time.perf_counter()-started;metrics=task(boxes[poc],pred)
             aux_t=metrics['aux_target'];aux_w=metrics['aux_weight']
             if is_d5(state_version):
@@ -141,6 +144,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                 rec_extra=dict(log_probability=lp,value=value,entropy_mean=float(out['entropy_mean']))
                 if is_d5(state_version):
                     rec_extra['factor_actions']=out['factor_actions'].tolist()
+                    if part_modes is not None:rec_extra['requested_part_modes']=part_modes.tolist()
                 else:
                     rec_extra['logits']=out['logits'].tolist()
                 record.update(**rec_extra)
@@ -175,9 +179,23 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
         result['mean_action_entropy']=float(np.mean([r['entropy_mean'] for r in records])) if model is not None else None
         if uses_budget_offset(state_version) and model is not None:
             result['value_budget_identity_error']=max(r['value_budget_identity_error'] for r in records)
+        psnr_y=10*np.log10(1023**2/max(np.mean([r['mse_y_10bit'] for r in records]),1e-30))
         result.update(identity=identity,state_version=state_version,action_grid=grid,split=split,rate=rate,budget=state.budget,by_poc=by_poc,coding_order=[r['poc'] for r in records],model_sha256=before,deterministic=deterministic,
           anchor_bits=anchor['bits'] if anchor is not None else result['bits'],anchor_quality=anchor['task_retention_f1_v2'] if anchor is not None else result['task_retention_f1_v2'],
-          psnr_y_10bit=10*np.log10(1023**2/max(np.mean([r['mse_y_10bit'] for r in records]),1e-30)))
+          psnr_y_10bit=psnr_y,
+          anchor_psnr_y_10bit=anchor.get('psnr_y_10bit') if anchor is not None else psnr_y,
+          anchor_native_encode_ms_total=anchor.get('native_encode_ms_total') if anchor is not None else result.get('native_encode_ms_total'))
+        if is_d7(state_version) and model is not None:
+            fa=np.asarray([r['factor_actions'] for r in records],np.int64)
+            pm_all=np.concatenate([np.asarray(r['requested_part_modes'],np.int64) for r in records])
+            pbg_vals=np.asarray(D7_PBG_BINS,np.int64)[fa[:,3]]
+            proi_vals=np.asarray(D7_PROI_BINS,np.int64)[fa[:,4]]
+            result['partition_action_diagnostics']={
+                'fraction_p_bg_on':float(np.mean(pbg_vals>0)),
+                'fraction_p_roi_on':float(np.mean(proi_vals>0)),
+                'joint_mode_fractions':{f'({b},{r})':float(np.mean((pbg_vals==b)&(proi_vals==r))) for b in D7_PBG_BINS for r in D7_PROI_BINS},
+                'cell_mode_histogram':{str(m):float(np.mean(pm_all==m)) for m in (-1,0,2)},
+            }
         if by_gop:
             result['by_gop']=by_gop
             if reward_config.gop_gt_ap:

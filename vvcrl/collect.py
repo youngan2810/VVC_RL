@@ -10,7 +10,7 @@ from .model import ActorCritic,model_hash
 from .data import DETECTOR_ID,open_detector,prepared_clip
 from .episode import run_episode,verified_result,cache_identity
 from .controls import roi_action,roi_pair_action,qg64_roi_pair_action,qg64_temporal_action,qg64_detector_free_temporal_action
-from .importance import load_importance
+from .importance import ImportanceNetV2QG64,load_importance,luma_local_activity_qg64
 
 def anchor_episode(spec,detector,source,boxes,profile):
     key=hashlib.sha256(canonical({'video':spec['video'],'split':spec['split'],'decoder':digest(spec['decoder']),'pixel':digest(source),'teacher_sha256':hashlib.sha256(canonical(boxes).encode()).hexdigest(),'frames':profile.frames,'rate':spec['rate'],'encoder':digest(spec['encoder']),'detector':DETECTOR_ID,'profile':asdict(profile),'task':'task_retention_f1_v2','utility_schema':UTILITY_SCHEMA,'reward':spec.get('reward_config',{}),'reward_scale':spec.get('reward_scale',100.),'validation_gt':spec.get('validation_gt'),'training_gt':spec.get('training_gt')}).encode()).hexdigest()
@@ -74,9 +74,12 @@ def _worker(spec):
             def _df_temp(obs):
                 p=obs['poc']
                 y_cur=ctrl_raw[p,:W*H];y_prev=ctrl_raw[p-1,:W*H] if p>0 else None
-                act=np.asarray(obs['activity'],np.float32)
-                act=np.clip(np.log((act+1e-6)/(np.median(act)+1e-6)),-4,4)/4
-                p_imp=imp_model.predict(y_cur,y_prev,obs['qp'],act)
+                if isinstance(imp_model,ImportanceNetV2QG64):
+                    p_imp=imp_model.predict_yuv(ctrl_raw[p],y_prev,luma_local_activity_qg64(y_cur))
+                else:
+                    act=np.asarray(obs['activity'],np.float32)
+                    act=np.clip(np.log((act+1e-6)/(np.median(act)+1e-6)),-4,4)/4
+                    p_imp=imp_model.predict(y_cur,y_prev,obs['qp'],act)
                 return qg64_detector_free_temporal_action(p_imp,obs['temporal_layer'],obs['reference'])
             fixed=_df_temp;policy=None;ctrl_grid=64
         elif control!='ppo':raise ValueError('Unknown diagnostic control')

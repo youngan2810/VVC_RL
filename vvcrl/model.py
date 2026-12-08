@@ -3,8 +3,9 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
-                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,is_d5,is_d51,is_d51b,BUDGET_VALUE_SCALE,
+                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,is_d5,is_d51,is_d51b,is_d7,BUDGET_VALUE_SCALE,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
+                     D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,
                      uses_budget_offset,uses_disjoint_critic)
 
 class ActorCritic(nn.Module):
@@ -125,6 +126,26 @@ class ActorCritic(nn.Module):
                 self.skip_bg.weight[D51_BG_BINS.index(6),8]=_gap(0.65,len(D51_BG_BINS))
                 self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),0]=_gap(0.55,len(D51_GAMMA_BINS))
                 self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),8]=_gap(0.65,len(D51_GAMMA_BINS))
+            if is_d7(self.state_version):
+                # Conflict-free binary Partition heads (p_bg in {0,2}, p_roi in {0,1}),
+                # split across temporal tiers (lo: T0..2 ref, hi: T3..5/non-ref).
+                self.pbg_head=nn.Linear(96,len(D7_PBG_BINS))
+                self.proi_head=nn.Linear(96,len(D7_PROI_BINS))
+                self.pbg_head_lo=nn.Linear(96,len(D7_PBG_BINS))
+                self.proi_head_lo=nn.Linear(96,len(D7_PROI_BINS))
+                for head in (self.pbg_head,self.proi_head,self.pbg_head_lo,self.proi_head_lo):
+                    nn.init.orthogonal_(head.weight,gain=.08);nn.init.zeros_(head.bias)
+                self.skip_pbg=nn.Linear(16,len(D7_PBG_BINS),bias=False)
+                self.skip_proi=nn.Linear(16,len(D7_PROI_BINS),bias=False)
+                with torch.no_grad():
+                    self.skip_pbg.weight.zero_();self.skip_proi.weight.zero_()
+                    # Evidence-driven Val4 warm-start:
+                    # lo (T0..2 ref): keep clean Inter BG (p_bg=0, 0.65) + unlock ROI RDO (p_roi=1, 0.65)
+                    # hi (T3..5 leaf): prune BG MTT (p_bg=2, 0.60) + mild ROI unlock (p_roi=1, 0.55)
+                    self.skip_pbg.weight[D7_PBG_BINS.index(0),0]=_gap(0.65,len(D7_PBG_BINS))
+                    self.skip_proi.weight[D7_PROI_BINS.index(1),0]=_gap(0.65,len(D7_PROI_BINS))
+                    self.skip_pbg.weight[D7_PBG_BINS.index(2),8]=_gap(0.60,len(D7_PBG_BINS))
+                    self.skip_proi.weight[D7_PROI_BINS.index(1),8]=_gap(0.55,len(D7_PROI_BINS))
         else:
             self.roi_head=nn.Linear(96,len(D51_ROI_BINS))
             self.bg_head=nn.Linear(96,len(D51_BG_BINS))
@@ -152,12 +173,21 @@ class ActorCritic(nn.Module):
             nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
         self.critic_global=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
         self.critic=nn.Sequential(nn.Linear(32+64,64),nn.Tanh(),nn.Linear(64,1))
-        self.auxiliary=nn.Sequential(nn.Conv2d(97,32,1),nn.Tanh(),nn.Conv2d(32,1,1))
+        aux_in=98 if is_d7(self.state_version) else 97
+        self.auxiliary=nn.Sequential(nn.Conv2d(aux_in,32,1),nn.Tanh(),nn.Conv2d(32,1,1))
         self.register_buffer('_d51_roi',torch.tensor(D51_ROI_BINS,dtype=torch.float32),persistent=False)
         self.register_buffer('_d51_bg',torch.tensor(D51_BG_BINS,dtype=torch.float32),persistent=False)
         self.register_buffer('_d51_gamma',torch.tensor(D51_GAMMA_BINS,dtype=torch.float32),persistent=False)
+        if is_d7(self.state_version):
+            self.register_buffer('_d7_pbg',torch.tensor(D7_PBG_BINS,dtype=torch.long),persistent=False)
+            self.register_buffer('_d7_proi',torch.tensor(D7_PROI_BINS,dtype=torch.long),persistent=False)
 
     def actor_parameters(self):
+        if is_d7(self.state_version):
+            return [p for m in (self.spatial,self.global_net,self.actor,
+                                self.roi_head,self.bg_head,self.gamma_head,self.pbg_head,self.proi_head,
+                                self.roi_head_lo,self.bg_head_lo,self.gamma_head_lo,self.pbg_head_lo,self.proi_head_lo,
+                                self.skip_roi,self.skip_bg,self.skip_gamma,self.skip_pbg,self.skip_proi) for p in m.parameters()]
         if is_d51b(self.state_version):
             return [p for m in (self.spatial,self.global_net,self.actor,self.roi_head,self.bg_head,self.gamma_head,self.roi_head_lo,self.bg_head_lo,self.gamma_head_lo,self.skip_roi,self.skip_bg,self.skip_gamma) for p in m.parameters()]
         if is_d51(self.state_version):
@@ -265,6 +295,48 @@ class ActorCritic(nn.Module):
             lg=self.bg_head(h)+self.skip_bg(s_ctrl)
             lm=self.gamma_head(h)+self.skip_gamma(s_ctrl)
         dr=Categorical(logits=lr);dg=Categorical(logits=lg);dm=Categorical(logits=lm)
+        if is_d7(self.state_version):
+            lpb=m_lo*self.pbg_head_lo(h)+m_hi*self.pbg_head(h)+self.skip_pbg(s_ctrl)
+            lpr=m_lo*self.proi_head_lo(h)+m_hi*self.proi_head(h)+self.skip_proi(s_ctrl)
+            dpb=Categorical(logits=lpb);dpr=Categorical(logits=lpr)
+            if actions is None:
+                ir=lr.argmax(-1) if deterministic else dr.sample()
+                ig=lg.argmax(-1) if deterministic else dg.sample()
+                im=lm.argmax(-1) if deterministic else dm.sample()
+                ipb=lpb.argmax(-1) if deterministic else dpb.sample()
+                ipr=lpr.argmax(-1) if deterministic else dpr.sample()
+                actions=torch.stack([ir,ig,im,ipb,ipr],dim=-1)
+            else:
+                if actions.dtype!=torch.long or actions.shape!=(batch,5):raise ValueError('D7 requires (B, 5) integer factor actions')
+                ir,ig,im,ipb,ipr=actions[:,0],actions[:,1],actions[:,2],actions[:,3],actions[:,4]
+                if ((ir<0)|(ir>=len(D51_ROI_BINS))|(ig<0)|(ig>=len(D51_BG_BINS))|(im<0)|(im>=len(D51_GAMMA_BINS))|
+                    (ipb<0)|(ipb>=len(D7_PBG_BINS))|(ipr<0)|(ipr>=len(D7_PROI_BINS))).any():
+                    raise ValueError('D7 factor action index out of range')
+            logp=dr.log_prob(ir)+dg.log_prob(ig)+dm.log_prob(im)+dpb.log_prob(ipb)+dpr.log_prob(ipr)
+            ent_joint=dr.entropy()+dg.entropy()+dm.entropy()+dpb.entropy()+dpr.entropy()
+            d_roi=self._d51_roi.to(x.device)[ir][:,None,None]
+            d_bg=self._d51_bg.to(x.device)[ig][:,None,None]
+            d_gamma=self._d51_gamma.to(x.device)[im][:,None,None]
+            p_eff=torch.where(p_imp>0.0,p_imp.clamp_min(1e-6).pow(d_gamma),torch.zeros_like(p_imp))
+            deltas=torch.round(p_eff*d_roi+(1.0-p_eff)*d_bg).clamp(-4.0,6.0).to(torch.long).reshape(batch,QG_N)
+            p_bg_val=self._d7_pbg.to(x.device)[ipb][:,None,None]
+            p_roi_val=self._d7_proi.to(x.device)[ipr][:,None,None]
+            pm=torch.zeros((batch,QG_NY,QG_NX),dtype=torch.long,device=x.device)
+            pm=torch.where(p_eff<D7_BG_THRESH,p_bg_val.expand_as(pm),pm)
+            pm=torch.where(p_eff>=D7_ROI_THRESH,-p_roi_val.expand_as(pm),pm)
+            part_modes=pm.reshape(batch,QG_N)
+            cz,cpool=self._features(x,g,self.critic_spatial,self.critic_global)
+            delta_map=(deltas.to(x.dtype)/6.0).reshape(batch,1,QG_NY,QG_NX)
+            part_map=(part_modes.to(x.dtype)/2.0).reshape(batch,1,QG_NY,QG_NX)
+            aux=self.auxiliary(torch.cat([cz,delta_map,part_map],dim=1)).squeeze(1)
+            value_residual=self.critic(cpool).squeeze(-1);value_offset=self.value_budget_offset(g)
+            return {
+                'actions':actions,'deltas':deltas,'part_modes':part_modes,'log_prob':logp,'value':value_residual+value_offset,
+                'value_residual':value_residual,'value_budget_offset':value_offset,
+                'entropy_joint':ent_joint,'entropy_mean':ent_joint/5.0,
+                'roi_logits':lr,'bg_logits':lg,'gamma_logits':lm,'pbg_logits':lpb,'proi_logits':lpr,
+                'factor_actions':actions,'aux_logits':aux,
+            }
         if actions is None:
             ir=lr.argmax(-1) if deterministic else dr.sample()
             ig=lg.argmax(-1) if deterministic else dg.sample()

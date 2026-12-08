@@ -2,7 +2,7 @@ from dataclasses import asdict
 from pathlib import Path
 import numpy as np
 import torch
-from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d51,is_d51b,
+from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d51,is_d51b,is_d7,
                      BUDGET_VALUE_SCALE,resolve_ppo_config,grid_dims,
                      uses_isolated_clipping,uses_disjoint_critic,uses_budget_offset)
 
@@ -98,10 +98,15 @@ def head_diagnostics(out):
     return result
 
 def d5_head_diagnostics(out):
-    """Per-head pre-update diagnostics for D5 (base, roi, bg) or D5.1 (roi, bg, gamma)."""
+    """Per-head pre-update diagnostics for D5 (base, roi, bg), D5.1 (roi, bg, gamma), or D7 (+ p_bg, p_roi)."""
     result={}
     actions=out['factor_actions'].detach().cpu().numpy()
-    heads=(('roi','roi_logits'),('bg','bg_logits'),('gamma','gamma_logits')) if 'gamma_logits' in out else (('base','base_logits'),('roi','roi_logits'),('bg','bg_logits'))
+    if 'pbg_logits' in out:
+        heads=(('roi','roi_logits'),('bg','bg_logits'),('gamma','gamma_logits'),('p_bg','pbg_logits'),('p_roi','proi_logits'))
+    elif 'gamma_logits' in out:
+        heads=(('roi','roi_logits'),('bg','bg_logits'),('gamma','gamma_logits'))
+    else:
+        heads=(('base','base_logits'),('roi','roi_logits'),('bg','bg_logits'))
     for i,(name,key) in enumerate(heads):
         p=out[key].softmax(-1).detach().cpu().numpy()
         chosen=actions[:,i];n_bins=p.shape[-1];mean=p.mean(axis=0)
@@ -132,6 +137,10 @@ def diagnostic_groups(model):
                 'value_head':model.critic,'auxiliary':model.auxiliary}
         if is_d51b(model.state_version):
             groups.update(roi_head_lo=model.roi_head_lo,bg_head_lo=model.bg_head_lo,gamma_head_lo=model.gamma_head_lo)
+        if is_d7(model.state_version):
+            groups.update(pbg_head=model.pbg_head,proi_head=model.proi_head,
+                          pbg_head_lo=model.pbg_head_lo,proi_head_lo=model.proi_head_lo,
+                          skip_pbg=model.skip_pbg,skip_proi=model.skip_proi)
         return {k:list(v.parameters()) for k,v in groups.items()}
     if model.state_version==D5_STATE:
         groups={'actor_spatial':model.spatial,'actor_global':model.global_net,'actor_trunk':model.actor,
@@ -154,6 +163,7 @@ def residual_mechanics_ok(model,stats):
     if is_d51(model.state_version):
         names=('roi_head','bg_head','gamma_head','skip_roi','skip_bg','skip_gamma')
         if is_d51b(model.state_version):names=(*names,'roi_head_lo','bg_head_lo','gamma_head_lo')
+        if is_d7(model.state_version):names=(*names,'pbg_head','proi_head','pbg_head_lo','proi_head_lo','skip_pbg','skip_proi')
         for name in names:
             if not (stats['module_diagnostics'][name]['policy_loss_grad_norm_mean']>0 and
                     stats['module_diagnostics'][name]['parameter_max_change']>0):return False
@@ -223,10 +233,10 @@ class PPO:
             value_error=float((replay['value']-torch.as_tensor(batch['value'])).abs().max())
             if is_d5(m.state_version):
                 learning['head_behavior_before_update']=d5_head_diagnostics(replay)
-                head_keys=('roi_logits','bg_logits','gamma_logits') if is_d51(m.state_version) else ('base_logits','roi_logits','bg_logits')
+                head_keys=('roi_logits','bg_logits','gamma_logits','pbg_logits','proi_logits') if is_d7(m.state_version) else (('roi_logits','bg_logits','gamma_logits') if is_d51(m.state_version) else ('base_logits','roi_logits','bg_logits'))
                 factor_probabilities=np.concatenate([replay[k].softmax(-1).cpu().numpy() for k in head_keys],axis=-1)
                 factor_actions=replay['factor_actions'].cpu().numpy()
-                factor_active=np.ones((len(x),3),dtype=bool)
+                factor_active=np.ones((len(x),len(head_keys)),dtype=bool)
             else:
                 learning['head_behavior_before_update']=head_diagnostics(replay)
                 learning['joint_behavior_before_update']=joint_diagnostics(replay,raw_advantage)
@@ -265,6 +275,8 @@ class PPO:
             actor_head_params=[m.roi_head.weight,m.bg_head.weight,m.gamma_head.weight,m.skip_roi.weight,m.skip_bg.weight,m.skip_gamma.weight]
             if is_d51b(m.state_version):
                 actor_head_params+=[m.roi_head_lo.weight,m.bg_head_lo.weight,m.gamma_head_lo.weight]
+            if is_d7(m.state_version):
+                actor_head_params+=[m.pbg_head.weight,m.proi_head.weight,m.pbg_head_lo.weight,m.proi_head_lo.weight,m.skip_pbg.weight,m.skip_proi.weight]
         elif m.state_version==D5_STATE:
             actor_head_params=[m.base_head.weight,m.roi_head.weight,m.bg_head.weight]
         else:
