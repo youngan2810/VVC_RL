@@ -48,6 +48,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "EncCu.h"
 
 #include "EncModeCtrl.h"
+#include "VvcRlSession.h"
 #include "CommonLib/RdCost.h"
 #include "CommonLib/CodingStructure.h"
 #include "CommonLib/Picture.h"
@@ -628,12 +629,32 @@ bool EncModeCtrl::trySplit( const EncTestMode& encTestmode, const CodingStructur
   }
 
   const PartSplit split = getPartSplit( encTestmode );
-  if( !partitioner.canSplit( split, cs ) || skipScore >= 2 || ( skipScore == 1 && m_ComprCUCtxList.size() == 2 ) )
+  int rlPart = 0;
+  if( VvcRl::has_part() && isLuma( partitioner.chType ) )
+  {
+    const CompArea& la = partitioner.currArea().Y();
+    rlPart = VvcRl::part_mode( slice.poc, la.x, la.y, la.width, la.height );
+  }
+  if( !partitioner.canSplit( split, cs ) || ( rlPart >= 0 && ( skipScore >= 2 || ( skipScore == 1 && m_ComprCUCtxList.size() == 2 ) ) ) )
   {
     if( split == CU_HORZ_SPLIT ) cuECtx.didHorzSplit = false;
     if( split == CU_VERT_SPLIT ) cuECtx.didVertSplit = false;
     if( split == CU_QUAD_SPLIT ) cuECtx.didQuadSplit = false;
     return false;
+  }
+  if( rlPart > 0 && bestCS && bestCS->cost < MAX_DOUBLE )
+  {
+    const uint32_t minDim = std::min( partitioner.currArea().lumaSize().width, partitioner.currArea().lumaSize().height );
+    const bool prune = ( rlPart >= 3 && minDim <= 32 )
+                    || ( rlPart == 2 && minDim <= 32 && split != CU_QUAD_SPLIT )
+                    || ( rlPart == 1 && minDim <= 32 && ( split == CU_TRIH_SPLIT || split == CU_TRIV_SPLIT ) );
+    if( prune )
+    {
+      if( split == CU_HORZ_SPLIT ) cuECtx.didHorzSplit = false;
+      if( split == CU_VERT_SPLIT ) cuECtx.didVertSplit = false;
+      if( split == CU_QUAD_SPLIT ) cuECtx.didQuadSplit = false;
+      return false;
+    }
   }
 
   if( isChroma( partitioner.chType ) && !cuECtx.doHorChromaSplit && ( split == CU_HORZ_SPLIT || split == CU_TRIH_SPLIT ) )
@@ -656,7 +677,7 @@ bool EncModeCtrl::trySplit( const EncTestMode& encTestmode, const CodingStructur
     return false;
   }
 
-  if( m_pcEncCfg->m_contentBasedFastQtbt )
+  if( rlPart >= 0 && m_pcEncCfg->m_contentBasedFastQtbt )
   {
     const CompArea& currArea = partitioner.currArea().Y();
     int cuHeight  = currArea.height;
@@ -688,7 +709,7 @@ bool EncModeCtrl::trySplit( const EncTestMode& encTestmode, const CodingStructur
     }
   }
 
-  if( m_pcEncCfg->m_qtbttSpeedUp > 1 )
+  if( rlPart >= 0 && m_pcEncCfg->m_qtbttSpeedUp > 1 )
   {
     const int availDepth = cs.pcv->getMaxMTTDepth( slice, partitioner.chType ) - partitioner.currMtDepth;
     if( bestCU && bestCU->skip && availDepth <= ( 3 - m_skipThresholdE0023FastEnc ) && !isModeSplit( lastTestmode ) && split != CU_QUAD_SPLIT )
@@ -696,7 +717,7 @@ bool EncModeCtrl::trySplit( const EncTestMode& encTestmode, const CodingStructur
       return false;
     }
   }
-  if( bestCU && bestCU->skip && bestCU->mtDepth >= m_skipThresholdE0023FastEnc && !isModeSplit( lastTestmode ) )
+  if( rlPart >= 0 && bestCU && bestCU->skip && bestCU->mtDepth >= m_skipThresholdE0023FastEnc && !isModeSplit( lastTestmode ) )
   {
     return false;
   }
@@ -747,7 +768,7 @@ bool EncModeCtrl::trySplit( const EncTestMode& encTestmode, const CodingStructur
         return false;
       }
 
-      if( m_pcEncCfg->m_qtbttSpeedUp > 1 )
+      if( rlPart >= 0 && m_pcEncCfg->m_qtbttSpeedUp > 1 )
       {
         //unsigned maxBTD = cs.pcv->getMaxMTTDepth( slice, partitioner.chType );
         if( /*maxBTD == 1 && */cuECtx.didHorzSplit && cuECtx.didVertSplit && cuECtx.bestCostHorzSplit > cuECtx.bestCostVertSplit )
@@ -761,7 +782,7 @@ bool EncModeCtrl::trySplit( const EncTestMode& encTestmode, const CodingStructur
         return false;
       }
 
-      if (m_pcEncCfg->m_fastTTSplit && cuECtx.bestCostHorzSplit < MAX_DOUBLE)
+      if (rlPart >= 0 && m_pcEncCfg->m_fastTTSplit && cuECtx.bestCostHorzSplit < MAX_DOUBLE)
       {
         if (cuECtx.bestCostBeforeSplit < MAX_DOUBLE && (cuECtx.bestCostHorzSplit > m_pcEncCfg->m_fastTT_th * cuECtx.bestCostBeforeSplit))
         {
@@ -779,7 +800,7 @@ bool EncModeCtrl::trySplit( const EncTestMode& encTestmode, const CodingStructur
         return false;
       }
 
-      if( m_pcEncCfg->m_qtbttSpeedUp > 1 )
+      if( rlPart >= 0 && m_pcEncCfg->m_qtbttSpeedUp > 1 )
       {
         //unsigned maxBTD = cs.pcv->getMaxMTTDepth( slice, partitioner.chType );
         if( /*maxBTD == 1 && */cuECtx.didHorzSplit && cuECtx.didVertSplit && cuECtx.bestCostHorzSplit < cuECtx.bestCostVertSplit )
@@ -793,7 +814,7 @@ bool EncModeCtrl::trySplit( const EncTestMode& encTestmode, const CodingStructur
         return false;
       }
 
-      if (m_pcEncCfg->m_fastTTSplit && cuECtx.bestCostVertSplit < MAX_DOUBLE)
+      if (rlPart >= 0 && m_pcEncCfg->m_fastTTSplit && cuECtx.bestCostVertSplit < MAX_DOUBLE)
       {
         if (cuECtx.bestCostBeforeSplit < MAX_DOUBLE && (cuECtx.bestCostVertSplit > m_pcEncCfg->m_fastTT_th * cuECtx.bestCostBeforeSplit))
         {

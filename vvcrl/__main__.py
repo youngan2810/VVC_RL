@@ -7,7 +7,7 @@ from .config import (Profile,RewardConfig,PPOConfig,STATE_SHAPES,LEGACY_STATE,D5
 
 def main():
     p=argparse.ArgumentParser(description='VVC QPA residual PPO; training is opt-in and full-preflight gated')
-    p.add_argument('command',choices=['native-smoke','preflight','train-mini','diagnose','export','import','train-importance','headroom-probe'])
+    p.add_argument('command',choices=['native-smoke','preflight','train-mini','diagnose','export','import','train-importance','train-importance-v2-qg64','headroom-probe'])
     p.add_argument('--output',required=True);p.add_argument('--toolchain');p.add_argument('--input',default='/kaggle/input');p.add_argument('--tools',default='/kaggle/working/vvc_rl_tools')
     p.add_argument('--frames',type=int,default=256);p.add_argument('--preflight');p.add_argument('--updates',type=int,default=10);p.add_argument('--val-every',type=int,default=5);p.add_argument('--hours',type=float,default=10)
     p.add_argument('--reward-version',choices=REWARD_VERSIONS,default=None,help='D4: GT clip AP; D5: per-GOP GT multi-IoU F1; D5.1: per-GOP GT AP50:95')
@@ -38,6 +38,9 @@ def main():
     if a.command=='train-importance':
         from .importance import train_importance_model
         train_importance_model(a.input,a.output,frames=a.frames,epochs=a.importance_epochs,seed=a.seed,device=a.device,dataset_mode=a.dataset_mode);return
+    if a.command=='train-importance-v2-qg64':
+        from .importance import train_importance_v2_qg64_model
+        train_importance_v2_qg64_model(a.input,a.output,frames=a.frames,epochs=a.importance_epochs,seed=a.seed,device=a.device,dataset_mode=a.dataset_mode);return
     if not a.toolchain:p.error('--toolchain required')
     t=json.loads(Path(a.toolchain).read_text());root=Path(__file__).resolve().parents[1]
     if a.command=='native-smoke':

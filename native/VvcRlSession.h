@@ -3,6 +3,7 @@
 // The existing QG/lambda path stays in QpaProbe.h; this adds observation/outcome IO.
 // Supports both legacy CTU128 (12 deltas in [-2, 2]) and QG64 (40 deltas in [-4, 6])
 // selected explicitly via VVCRL_ACTION_GRID={ctu128|qg64}.
+#include <atomic>
 #include <chrono>
 #include <algorithm>
 #include <cmath>
@@ -26,12 +27,16 @@ struct Session {
   std::mutex mutex;
   std::map<int,std::vector<double>> activity;
   std::vector<int> actions;
+  std::vector<int> part_modes;
+  std::atomic<bool> any_part{false};
+  std::chrono::steady_clock::time_point encode_start{};
   int seq=0,poc=-1,width=0,height=0,ctu=0;
   int action_grid=128,min_delta=-2,max_delta=2;
   uint64_t bits=0;
   bool pending=false;
 };
 inline Session& state(){static Session s;return s;}
+inline bool has_part(){return state().any_part.load(std::memory_order_acquire);}
 inline std::string path(const std::string& n){return std::string(env("VVCRL_SESSION_DIR"))+"/"+n;}
 inline void atomic(const std::string& name,const Json& j){
   const std::string p=path(name),tmp=p+".tmp";
@@ -74,13 +79,42 @@ template<class SliceT,class CfgT> inline void before(const SliceT& slice,const C
     std::ifstream f(action,std::ios::binary);
     if(f){f>>a;break;}
     if(std::chrono::steady_clock::now()>deadline)throw std::runtime_error("Timed out waiting for RL action");
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
   }
   if(a.at("episode").get<std::string>()!=env("VVCRL_EPISODE") || a.at("k").get<int>()!=s.seq || a.at("poc").get<int>()!=s.poc)
     throw std::runtime_error("RL action identity mismatch");
   s.actions=a.at("deltas").get<std::vector<int>>();
   if(s.actions.size()!=size_t(n_act))throw std::runtime_error("RL action shape mismatch");
   for(int d:s.actions)if(d < s.min_delta || d > s.max_delta)throw std::runtime_error("RL delta outside integer bins");
+  s.part_modes.assign(size_t(n_act),0);
+  bool has_nonzero_part=false;
+  if(a.contains("part_modes")){
+    s.part_modes=a.at("part_modes").get<std::vector<int>>();
+    if(s.part_modes.size()!=size_t(n_act))throw std::runtime_error("RL part_modes shape mismatch");
+    for(int m:s.part_modes){
+      if(m < -2 || m > 3)throw std::runtime_error("RL part_mode outside [-2, 3]");
+      if(m!=0)has_nonzero_part=true;
+    }
+  }
+  s.any_part.store(has_nonzero_part,std::memory_order_release);
+  s.encode_start=std::chrono::steady_clock::now();
+}
+inline int part_mode(int poc,int x,int y,int w,int h){
+  auto& s=state();
+  if(!s.any_part.load(std::memory_order_acquire))return 0;
+  if(!s.pending || poc!=s.poc || x<0 || y<0 || w<=0 || h<=0 || x>=s.width || y>=s.height)return 0;
+  const int g=s.action_grid;
+  const int nx=(s.width+g-1)/g;
+  const int right=std::min(s.width,x+w),bottom=std::min(s.height,y+h);
+  // Conservative min-aggregation: any overlap with ROI (<0) or Guard Band (0)
+  // NEVER gets pruned (>0). Only pure-BG CUs return >0.
+  int best=3;
+  bool found=false;
+  for(int cy=y/g;cy<=(bottom-1)/g;++cy)for(int cx=x/g;cx<=(right-1)/g;++cx){
+    const size_t idx=size_t(cy*nx+cx);
+    if(idx<s.part_modes.size()){best=std::min(best,s.part_modes[idx]);found=true;}
+  }
+  return found?best:0;
 }
 inline int delta(int poc,int x,int y,int w,int h){
   auto& s=state();std::lock_guard<std::mutex> lock(s.mutex);
@@ -109,9 +143,11 @@ template<class PicT,class AuT> inline void after(const PicT& pic,const AuT& au){
     bytes+=(longCode?4:3)+unit->m_nalUnitData.str().size();first=false;
   }
   if(!bytes){throw std::runtime_error("Empty RL AU");}
+  const double encode_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-s.encode_start).count();
   s.bits+=bytes*8;
   atomic("out_"+std::to_string(s.seq)+".json",{{"schema","vvc-rl-online/1"},{"episode",env("VVCRL_EPISODE")},
-    {"k",s.seq},{"poc",s.poc},{"bits",bytes*8},{"bits_total",s.bits}});
-  s.activity.erase(s.poc);s.actions.clear();s.pending=false;++s.seq;
+    {"k",s.seq},{"poc",s.poc},{"bits",bytes*8},{"bits_total",s.bits},{"encode_ms",encode_ms}});
+  s.any_part.store(false,std::memory_order_release);
+  s.activity.erase(s.poc);s.actions.clear();s.part_modes.clear();s.pending=false;++s.seq;
 }
 } }

@@ -1673,7 +1673,17 @@ void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&
   }
 
   // RD check for sub partitioned coding structure.
-  xCheckBestMode( tempCS, bestCS, partitioner, encTestMode, m_EDO );
+  const double rlRawCost = tempCS->cost;
+  bool rlBiased = false;
+  if( VvcRl::has_part() && isLuma( partitioner.chType ) && bestCS->cost < MAX_DOUBLE && tempCS->cost < MAX_DOUBLE && !partitioner.isSplitImplicit( split, *tempCS ) )
+  {
+    const CompArea& la = partitioner.currArea().Y();
+    const int rlPart = VvcRl::part_mode( tempCS->slice->poc, la.x, la.y, la.width, la.height );
+    const double rlScale = (rlPart == 1) ? 1.15 : (rlPart == 2) ? 1.20 : (rlPart == -2) ? 0.92 : 1.0;
+    if( rlScale != 1.0 ) { tempCS->cost = rlRawCost * rlScale; rlBiased = true; }
+  }
+  const bool rlPicked = xCheckBestMode( tempCS, bestCS, partitioner, encTestMode, m_EDO );
+  if( rlBiased && rlPicked ) bestCS->cost = rlRawCost;
 
   if( isAffMVInfoSaved )
   {

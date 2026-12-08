@@ -9,7 +9,7 @@ class NativeProcess:
     def __init__(self,encoder,source,folder,profile,rate,timeout=300,*,feedback=False,action_grid=CTU):
         if action_grid not in (CTU,QG_SIZE):raise ValueError('Unsupported native action grid: '+str(action_grid))
         self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=False)
-        self.profile=profile.validate();self.rate=rate;self.timeout=timeout;self.k=0;self.bits=0;self.seen=set();self.episode=uuid.uuid4().hex
+        self.profile=profile.validate();self.rate=rate;self.timeout=timeout;self.k=0;self.bits=0;self.encode_ms_total=0.0;self.seen=set();self.episode=uuid.uuid4().hex
         self.action_grid=action_grid
         self.expected_n=QG_NY*QG_NX if action_grid==QG_SIZE else NY*NX
         self.min_delta,self.max_delta=(-4,6) if action_grid==QG_SIZE else (-2,2)
@@ -31,14 +31,14 @@ class NativeProcess:
             if self.process.poll() is not None:
                 self.logfile.flush();raise RuntimeError(f'Encoder exited before {p.name}: '+self.log.read_text(errors='replace')[-3000:])
             if time.monotonic()>deadline:raise TimeoutError('Native handshake timeout: '+p.name)
-            time.sleep(.002)
+            time.sleep(.0005)
         # Windows can briefly deny opening a just-renamed file. The producer
         # publishes atomically, so retry sharing violations, never partial JSON.
         while True:
             try:msg=json.loads(p.read_text(encoding='utf-8'));break
             except PermissionError:
                 if time.monotonic()>deadline:raise
-                time.sleep(.002)
+                time.sleep(.0005)
         if msg.get('schema')!='vvc-rl-online/1' or msg.get('episode')!=self.episode or msg.get('k')!=self.k:raise ValueError('Native message identity mismatch')
         return msg
     def observation(self):
@@ -46,16 +46,23 @@ class NativeProcess:
         if msg['bits_before']!=self.bits or msg['poc'] in self.seen:raise ValueError('Noncausal native state or duplicate POC')
         if msg.get('action_grid',CTU)!=self.action_grid:raise ValueError('Native action_grid differs from requested grid')
         self.current=msg;return msg
-    def step(self,deltas):
+    def step(self,deltas,part_modes=None):
         d=np.asarray(deltas)
         if d.size!=self.expected_n or not np.isfinite(d).all() or (d!=np.round(d)).any() or (d<self.min_delta).any() or (d>self.max_delta).any():
             raise ValueError(f'Not {self.expected_n} legal integer deltas in [{self.min_delta},{self.max_delta}]')
-        atomic_json(self.bridge/f'action_{self.k}.json',{'episode':self.episode,'k':self.k,'poc':self.current['poc'],'deltas':d.astype(int).ravel().tolist()})
+        payload={'episode':self.episode,'k':self.k,'poc':self.current['poc'],'deltas':d.astype(int).ravel().tolist()}
+        if part_modes is not None:
+            pm=np.asarray(part_modes)
+            if pm.size!=self.expected_n or not np.isfinite(pm).all() or (pm!=np.round(pm)).any() or (pm<-2).any() or (pm>3).any():
+                raise ValueError(f'Not {self.expected_n} legal integer part_modes in [-2, 3]')
+            payload['part_modes']=pm.astype(int).ravel().tolist()
+        atomic_json(self.bridge/f'action_{self.k}.json',payload)
         out=self._wait('out')
         if out['poc']!=self.current['poc'] or out['bits']<=0 or out['bits_total']!=self.bits+out['bits']:raise ValueError('Native AU accounting mismatch')
         p=self.recon/f"{out['poc']}.yuv";b=p.read_bytes()
         if len(b)!=FB*2:raise ValueError('Native reconstruction shape/bitdepth mismatch')
         if self.feedback is not None:out['winning_qp']=self.feedback.completed(out['poc']).tolist()
+        self.encode_ms_total+=float(out.get('encode_ms',0.0))
         self.bits=out['bits_total'];self.seen.add(out['poc']);self.k+=1
         return out,np.frombuffer(b,dtype='<u2').copy()
     def finish(self):
@@ -63,7 +70,9 @@ class NativeProcess:
         rc=self.process.wait(timeout=self.timeout);self.logfile.close()
         if rc:raise RuntimeError(self.log.read_text(errors='replace')[-3000:])
         if self.bits!=self.stream.stat().st_size*8:raise ValueError('AU sum does not equal actual Annex-B stream size')
-        return {'bits':self.bits,'actual_kbps':self.bits*30/self.profile.frames/1000,'bitstream_sha256':digest(self.stream)}
+        return {'bits':self.bits,'actual_kbps':self.bits*30/self.profile.frames/1000,'bitstream_sha256':digest(self.stream),
+                'native_encode_ms_total':float(self.encode_ms_total),
+                'native_encode_ms_per_frame':float(self.encode_ms_total/self.profile.frames)}
     def close(self):
         if self.process.poll() is None:
             self.process.terminate()

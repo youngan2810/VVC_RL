@@ -17,6 +17,26 @@ from torch import nn
 from .config import W,H,FB,CTU,NY,NX,QG_SIZE,QG_NY,QG_NX,atomic_json,digest
 
 IMPORTANCE_SCHEMA='vvc-rl-importance-qg64/1'
+IMPORTANCE_V2_QG64_SCHEMA='vvc-rl-importance-qg64/2'
+
+def downsample_yuv_pair(raw_yuv_u8,prev_y_u8=None):
+    """Convert raw I420 frame (480x320) + optional prev Y -> (4, 80, 120) float32 [Y, U, V, |dY|]."""
+    raw=np.asarray(raw_yuv_u8,np.uint8).ravel()
+    y=raw[:W*H].astype(np.float32).reshape(H,W)
+    y_ds=y.reshape(80,4,120,4).mean(axis=(1,3))/255.0
+    if raw.size>=FB:
+        u=raw[W*H:W*H+(W*H)//4].astype(np.float32).reshape(H//2,W//2)
+        v=raw[W*H+(W*H)//4:FB].astype(np.float32).reshape(H//2,W//2)
+        u_ds=(u.reshape(80,2,120,2).mean(axis=(1,3))-128.0)/128.0
+        v_ds=(v.reshape(80,2,120,2).mean(axis=(1,3))-128.0)/128.0
+    else:
+        u_ds=np.zeros((80,120),np.float32);v_ds=np.zeros((80,120),np.float32)
+    if prev_y_u8 is None:
+        diff_ds=np.zeros((80,120),np.float32)
+    else:
+        py=np.asarray(prev_y_u8,np.float32).ravel()[:W*H].reshape(H,W)
+        diff_ds=(np.abs(y-py)/219.0).reshape(80,4,120,4).mean(axis=(1,3))
+    return np.stack([y_ds,u_ds,v_ds,diff_ds],axis=0).astype(np.float32)
 
 def ctu128_to_qg64(arr):
     """Exact spatial projection from (3, 4) CTU128 grid to (5, 8) QG64 grid."""
@@ -104,6 +124,48 @@ class ImportanceNet(nn.Module):
         logits=self.forward(lp.to(device),eq.to(device))
         return torch.sigmoid(logits)[0].detach().cpu().numpy().astype(np.float32)
 
+class ImportanceNetV2QG64(nn.Module):
+    """~54K-parameter YUV+motion CNN predicting QG64 (5x8) car importance with zero domain shift.
+
+    Uses identical (Y, U, V, |dY|) + QG64 luma local activity at both offline training and online VVC
+    inference, eliminating the v1 qp_proxy=0.5 train/inference mismatch while keeping the zero-overhead
+    QG64 (5x8) grid.
+    """
+    schema=IMPORTANCE_V2_QG64_SCHEMA
+    def __init__(self):
+        super().__init__()
+        self.s1=nn.Sequential(
+            nn.Conv2d(4,24,kernel_size=3,stride=2,padding=1),nn.GroupNorm(4,24),nn.SiLU(),
+            nn.Conv2d(24,24,kernel_size=3,stride=1,padding=1),nn.GroupNorm(4,24),nn.SiLU(),
+        )
+        self.s2=nn.Sequential(
+            nn.Conv2d(24,36,kernel_size=3,stride=2,padding=1),nn.GroupNorm(6,36),nn.SiLU(),
+            nn.Conv2d(36,36,kernel_size=3,stride=1,padding=1),nn.GroupNorm(6,36),nn.SiLU(),
+        )
+        self.s3=nn.Sequential(
+            nn.Conv2d(36,48,kernel_size=3,stride=2,padding=1),nn.GroupNorm(6,48),nn.SiLU(),
+            nn.AdaptiveAvgPool2d((QG_NY,QG_NX)),
+        )
+        self.fuse=nn.Sequential(
+            nn.Conv2d(49,48,kernel_size=3,padding=1),nn.GroupNorm(6,48),nn.SiLU(),
+            nn.Conv2d(48,1,kernel_size=1),
+        )
+    def forward(self,yuv_pair,act_qg64):
+        """yuv_pair: (B,4,80,120), act_qg64: (B,1,5,8) -> logits (B,5,8)."""
+        v=self.s3(self.s2(self.s1(yuv_pair)))
+        return self.fuse(torch.cat([v,act_qg64],dim=1)).squeeze(1)
+    @torch.inference_mode()
+    def predict_yuv(self,raw_yuv_u8,prev_y_u8=None,act_qg64=None):
+        yp=torch.from_numpy(downsample_yuv_pair(raw_yuv_u8,prev_y_u8)).unsqueeze(0)
+        if act_qg64 is None:
+            act=luma_local_activity_qg64(np.asarray(raw_yuv_u8,np.uint8).ravel()[:W*H])
+        else:
+            act=np.asarray(act_qg64,np.float32).reshape(QG_NY,QG_NX)
+        aq=torch.from_numpy(act[None,None,:,:].astype(np.float32))
+        device=next(self.parameters()).device
+        logits=self.forward(yp.to(device),aq.to(device))
+        return torch.sigmoid(logits)[0].detach().cpu().numpy().astype(np.float32)
+
 def importance_hash(model):
     h=hashlib.sha256()
     for k,v in sorted(model.state_dict().items()):
@@ -113,9 +175,10 @@ def importance_hash(model):
 def save_importance(path,model,meta):
     p=Path(path);p.parent.mkdir(parents=True,exist_ok=True);tmp=p.with_name(p.name+'.tmp')
     w_sha=importance_hash(model)
-    payload={'schema':IMPORTANCE_SCHEMA,'model':model.state_dict(),'model_sha256':w_sha,'meta':meta}
+    schema=getattr(model,'schema',IMPORTANCE_SCHEMA)
+    payload={'schema':schema,'model':model.state_dict(),'model_sha256':w_sha,'meta':meta}
     torch.save(payload,tmp);tmp.replace(p)
-    atomic_json(p.with_suffix('.identity.json'),{'schema':IMPORTANCE_SCHEMA,'sha256':digest(p),'model_sha256':w_sha,'meta':meta})
+    atomic_json(p.with_suffix('.identity.json'),{'schema':schema,'sha256':digest(p),'model_sha256':w_sha,'meta':meta})
     return w_sha
 
 def load_importance(path,expected_sha256=None,device='cpu'):
@@ -124,14 +187,15 @@ def load_importance(path,expected_sha256=None,device='cpu'):
     if not ident_path.is_file():raise ValueError('Missing importance checkpoint identity sidecar: '+str(ident_path))
     ident=json.loads(ident_path.read_text(encoding='utf-8'))
     file_sha=digest(p)
-    if ident.get('schema')!=IMPORTANCE_SCHEMA or ident.get('sha256')!=file_sha:
+    schema=ident.get('schema')
+    if schema not in (IMPORTANCE_SCHEMA,IMPORTANCE_V2_QG64_SCHEMA) or ident.get('sha256')!=file_sha:
         raise ValueError('Importance checkpoint digest/schema mismatch')
     if expected_sha256 is not None and file_sha!=expected_sha256:
         raise ValueError('Importance checkpoint SHA256 differs from expected binding')
     ckpt=torch.load(p,map_location=device,weights_only=True)
-    if ckpt.get('schema')!=IMPORTANCE_SCHEMA or ckpt.get('model_sha256')!=ident.get('model_sha256'):
+    if ckpt.get('schema')!=schema or ckpt.get('model_sha256')!=ident.get('model_sha256'):
         raise ValueError('Importance checkpoint payload mismatch')
-    model=ImportanceNet().to(device)
+    model=(ImportanceNetV2QG64() if schema==IMPORTANCE_V2_QG64_SCHEMA else ImportanceNet()).to(device)
     model.load_state_dict(ckpt['model'])
     if importance_hash(model)!=ckpt['model_sha256']:
         raise ValueError('Importance model weights hash mismatch')
@@ -255,4 +319,117 @@ def train_importance_model(input_root,output,*,frames=256,epochs=30,lr=1e-3,batc
             'elapsed_seconds':time.perf_counter()-started,'meta':meta,'history':history}
     atomic_json(out/'IMPORTANCE_REPORT.json',report)
     print('IMPORTANCE_TRAIN_COMPLETE',json.dumps({'val':final_val,'cpu_ms':round(cpu_ms,3),'params':meta['parameters']}),flush=True)
+    return report
+
+def evaluate_importance_v2_qg64(model,samples,device='cpu'):
+    model.eval()
+    preds=[];targets=[]
+    with torch.inference_mode():
+        for i in range(0,len(samples),64):
+            batch=samples[i:i+64]
+            yp=torch.from_numpy(np.stack([s['yuv_pair'] for s in batch])).to(device)
+            aq=torch.from_numpy(np.stack([s['act_qg64'] for s in batch])).to(device)
+            preds.append(torch.sigmoid(model(yp,aq)).cpu().numpy())
+            targets.append(np.stack([s['target'] for s in batch]))
+    p=np.concatenate(preds,axis=0);y=np.concatenate(targets,axis=0)
+    bce=float(-np.mean(y*np.log(np.clip(p,1e-6,1.0))+(1-y)*np.log(np.clip(1-p,1e-6,1.0))))
+    def metrics_at(th):
+        pr=p>=th;gt=y>0.5
+        tp=int((pr&gt).sum());fp=int((pr&~gt).sum());fn=int((~pr&gt).sum())
+        prec=tp/(tp+fp) if (tp+fp) else 0.0
+        rec=tp/(tp+fn) if (tp+fn) else 0.0
+        f1=2*tp/(2*tp+fp+fn) if (2*tp+fp+fn) else 1.0
+        return {'precision':float(prec),'recall':float(rec),'f1':float(f1)}
+    return {'bce':bce,'roc_auc':_roc_auc(y,p),'at_0.3':metrics_at(0.3),'at_0.5':metrics_at(0.5),'samples':len(samples)}
+
+def train_importance_v2_qg64_model(input_root,output,*,frames=256,epochs=45,lr=1.5e-3,batch_size=32,seed=20261120,device='cuda:0',dataset_mode='full'):
+    """Train Stage-1 YUV QG64 (5x8) ImportanceNetV2QG64 strictly on locked train GT (zero domain shift)."""
+    from .locked.data import VideoCatalog
+    from .data import training_ground_truth,validation_ground_truth
+    out=Path(output);out.mkdir(parents=True,exist_ok=True)
+    if device.startswith('cuda') and not torch.cuda.is_available():device='cpu'
+    torch.manual_seed(seed);np.random.seed(seed)
+    catalog=VideoCatalog(input_root,mode=dataset_mode,seed=20261111)
+    catalog.check_available(('train','val'))
+    gt_by_split={'train':training_ground_truth(input_root,frames,dataset_mode=dataset_mode),'val':validation_ground_truth(input_root,frames,dataset_mode=dataset_mode)}
+    cache_dir=out/'yuv_cache';cache_dir.mkdir(exist_ok=True)
+    datasets={'train':[],'val':[]}
+    for split in ('train','val'):
+        for vid in catalog.selected[split]:
+            yuv=cache_dir/f'{split}_{vid}_{frames}.yuv'
+            if not yuv.is_file() or yuv.stat().st_size!=frames*FB:
+                if catalog.prepare(vid,yuv,frames)!=frames:raise ValueError('Prepared clip shorter than required: '+vid)
+            raw=np.memmap(yuv,dtype=np.uint8,mode='r',shape=(frames,FB))
+            try:
+                for row in gt_by_split[split][vid]['frames']:
+                    poc=int(row['poc'])
+                    raw_cur=raw[poc];prev_y=raw[poc-1,:W*H] if poc>0 else None
+                    yp=downsample_yuv_pair(raw_cur,prev_y)
+                    act=luma_local_activity_qg64(raw_cur[:W*H])[None,:,:]
+                    tgt,wgt=gt_boxes_to_qg64_target(row['boxes'])
+                    datasets[split].append({'yuv_pair':yp,'act_qg64':act,'target':tgt,'weight':wgt,'video':vid,'poc':poc})
+            finally:
+                raw._mmap.close();del raw
+                if yuv.exists():yuv.unlink()
+    try:cache_dir.rmdir()
+    except OSError:pass
+    model=ImportanceNetV2QG64().to(device)
+    opt=torch.optim.AdamW(model.parameters(),lr=lr,weight_decay=2e-4)
+    sched=torch.optim.lr_scheduler.CosineAnnealingLR(opt,T_max=max(epochs,1))
+    best_score=-1.0;best_state=None;history=[]
+    rng=np.random.default_rng(seed)
+    started=time.perf_counter()
+    for ep in range(1,epochs+1):
+        model.train();order=rng.permutation(len(datasets['train']));losses=[]
+        for i in range(0,len(order),batch_size):
+            idx=order[i:i+batch_size];batch=[datasets['train'][int(j)] for j in idx]
+            yp=torch.from_numpy(np.stack([s['yuv_pair'] for s in batch])).to(device)
+            aq=torch.from_numpy(np.stack([s['act_qg64'] for s in batch])).to(device)
+            tgt=torch.from_numpy(np.stack([s['target'] for s in batch])).to(device)
+            wgt=torch.from_numpy(np.stack([s['weight'] for s in batch])).to(device)
+            if rng.random()<0.5:
+                yp=torch.flip(yp,dims=[-1]);aq=torch.flip(aq,dims=[-1])
+                tgt=torch.flip(tgt,dims=[-1]);wgt=torch.flip(wgt,dims=[-1])
+            if rng.random()<0.5:
+                gain=torch.empty((len(batch),1,1),device=device).uniform_(0.88,1.12)
+                bias=torch.empty((len(batch),1,1),device=device).uniform_(-0.06,0.06)
+                yp[:,0]=(yp[:,0]*gain+bias).clamp(0.0,1.0)
+            logits=model(yp,aq)
+            bce=nn.functional.binary_cross_entropy_with_logits(logits,tgt,reduction='none')
+            bce_loss=(bce*wgt).sum()/wgt.sum().clamp_min(1.0)
+            prob=torch.sigmoid(logits)
+            inter=(prob*tgt).sum(dim=(1,2))
+            dice_loss=1.0-((2.0*inter+1.0)/(prob.sum(dim=(1,2))+tgt.sum(dim=(1,2))+1.0)).mean()
+            loss=bce_loss+0.5*dice_loss
+            opt.zero_grad(set_to_none=True);loss.backward();nn.utils.clip_grad_norm_(model.parameters(),2.0);opt.step()
+            losses.append(float(loss.detach()))
+        sched.step()
+        val_m=evaluate_importance_v2_qg64(model,datasets['val'],device=device)
+        score=val_m['roc_auc'] if val_m['roc_auc'] is not None else val_m['at_0.5']['f1']
+        history.append({'epoch':ep,'train_loss':float(np.mean(losses)),'val':val_m})
+        if score>best_score:
+            best_score=score;best_state={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
+    model.load_state_dict(best_state);model.eval()
+    dummy_raw=np.full(FB,128,np.uint8)
+    cpu_model=ImportanceNetV2QG64();cpu_model.load_state_dict(best_state);cpu_model.eval()
+    t0=time.perf_counter()
+    for _ in range(50):cpu_model.predict_yuv(dummy_raw,dummy_raw[:W*H])
+    cpu_ms=(time.perf_counter()-t0)*1000.0/50.0
+    gpu_ms=None
+    if device.startswith('cuda'):
+        torch.cuda.synchronize();t1=time.perf_counter()
+        for _ in range(50):model.predict_yuv(dummy_raw,dummy_raw[:W*H])
+        torch.cuda.synchronize();gpu_ms=(time.perf_counter()-t1)*1000.0/50.0
+    final_val=evaluate_importance_v2_qg64(cpu_model,datasets['val'],device='cpu')
+    meta={'train_videos':list(catalog.selected['train']),'val_videos':list(catalog.selected['val']),
+          'train_samples':len(datasets['train']),'val_samples':len(datasets['val']),'frames':frames,
+          'dataset_mode':dataset_mode,'epochs':epochs,'seed':seed,'val_metrics':final_val,
+          'cpu_latency_ms_per_frame':cpu_ms,'gpu_latency_ms_per_frame':gpu_ms,
+          'parameters':int(sum(p.numel() for p in cpu_model.parameters())),'test_used':False}
+    ckpt_path=out/'importance_v2_qg64.pt'
+    save_importance(ckpt_path,cpu_model,meta)
+    report={'schema':IMPORTANCE_V2_QG64_SCHEMA,'checkpoint':str(ckpt_path),'checkpoint_sha256':digest(ckpt_path),
+            'elapsed_seconds':time.perf_counter()-started,'meta':meta,'history':history}
+    atomic_json(out/'IMPORTANCE_V2_QG64_REPORT.json',report)
+    print('IMPORTANCE_V2_QG64_COMPLETE',json.dumps({'val':final_val,'cpu_ms':round(cpu_ms,3),'gpu_ms':round(gpu_ms,3) if gpu_ms else None,'params':meta['parameters']}),flush=True)
     return report

@@ -76,3 +76,22 @@ def qg64_detector_free_temporal_action(p_imp,temporal_layer,reference=True):
     if int(temporal_layer)<=2 and bool(reference):
         return qg64_ortho_action(p_imp,-3,4,1.0)
     return qg64_ortho_action(p_imp,0,6,1.0)
+
+def qg64_partition_modes(p_imp,p_bg=0,p_roi=0,gamma=1.0,bg_thresh=0.25,roi_thresh=0.35):
+    """Conflict-free two-sided semantic QTMT partition map on QG64 (40 cells in [-2, 3]).
+
+    - p_eff >= roi_thresh: -p_roi (0, -1 unlock early-skip, -2 unlock + soft split bonus).
+    - bg_thresh <= p_eff < roi_thresh: 0 (Guard Band -> Full VVenC RDO, zero edge pruning).
+    - p_eff < bg_thresh: +p_bg (0 default, +1 soft 1.15 + prune TT, +2 soft 1.20 + prune MTT, +3 coarse >=32).
+    """
+    p_bg=int(p_bg);p_roi=int(p_roi)
+    if p_bg not in (0,1,2,3) or p_roi not in (0,1,2):
+        raise ValueError(f'Invalid partition levels p_bg={p_bg}, p_roi={p_roi}')
+    if not (0.0<=bg_thresh<=roi_thresh<=1.0):
+        raise ValueError('Expected 0 <= bg_thresh <= roi_thresh <= 1')
+    p=np.clip(np.asarray(p_imp,np.float32).reshape(QG_NY,QG_NX),0.0,1.0)
+    p_eff=np.where(p>0.0,np.power(np.maximum(p,1e-6),float(gamma)),0.0)
+    modes=np.zeros((QG_NY,QG_NX),np.int64)
+    if p_bg>0:modes=np.where(p_eff<bg_thresh,p_bg,modes)
+    if p_roi>0:modes=np.where(p_eff>=roi_thresh,-p_roi,modes)
+    return modes.ravel()
