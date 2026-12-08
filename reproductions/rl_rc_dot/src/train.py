@@ -20,7 +20,7 @@ ROOT=Path(__file__).resolve().parent.parent
 sys.path.insert(0,str(ROOT/"src"))
 from protocol import SCHEMA, X264, RATES, sha, atomic, source_binding, runtime_binding, data_binding, checkpoint_binding, pixel_binding
 from env import RLRCEncoderEnv
-from policy import StatsCNNExtractor, TanhMeanMultiInputPolicy
+from policy import StatsCNNExtractor
 from ppo_aux import AuxPPO, BlockRewardVecWrapper
 from video import StreamWindowSampler
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor, VecNormalize
@@ -66,19 +66,19 @@ def parser():
     ap.add_argument("--ffmpeg",default="ffmpeg")
     ap.add_argument("--out",required=True)
     ap.add_argument("--resume",default="",help="Matching run's latest.zip; full run directory required")
-    ap.add_argument("--continue-from",default="",help="Compatible schema/4 checkpoint (e.g. best_validation.zip) to warm-continue into a fresh --out dir with new PPO optimizer settings")
-    ap.add_argument("--seed-cache-from",default="",help="Optional prior run directory (e.g. V3 run/) to reuse verified raw_det_cache & baseline eval_cache for a fresh V4 run; never loads weights")
+    ap.add_argument("--continue-from",default="",help="Compatible schema/5 checkpoint (e.g. best_validation.zip) to warm-continue into a fresh --out dir with new PPO optimizer settings")
+    ap.add_argument("--seed-cache-from",default="",help="Optional prior run directory (e.g. V3/V4 run/) to reuse verified raw_det_cache & baseline eval_cache for a fresh V5 run; never loads weights")
     ap.add_argument("--timesteps",type=int,default=20_000_000,help="Fixed TOTAL horizon, including resumed steps")
     ap.add_argument("--n-envs",type=int,default=8)
     ap.add_argument("--env-devices",nargs="+",default=["cuda:0"])
     ap.add_argument("--device",default="cuda:0")
     ap.add_argument("--seed",type=int,default=0)
-    ap.add_argument("--act-h",type=int,default=4)
-    ap.add_argument("--act-w",type=int,default=6)
-    ap.add_argument("--max-qp-delta",type=float,default=8.0,help="Delta-QP scale applied to [-1, 1] action grid")
+    ap.add_argument("--act-h",type=int,default=5)
+    ap.add_argument("--act-w",type=int,default=7)
+    ap.add_argument("--max-qp-delta",type=float,default=10.0,help="Delta-QP scale applied to tanh-squashed action grid")
     ap.add_argument("--lr",type=float,default=3e-4,help="PPO Adam learning rate (paper/SB3 default 3e-4)")
-    ap.add_argument("--batch-size",type=int,default=256,help="PPO minibatch size (256 stabilizes 16384-step rollouts)")
-    ap.add_argument("--target-kl",type=float,default=0.05,help="Optional PPO KL early-stop threshold; <=0 disables")
+    ap.add_argument("--batch-size",type=int,default=128,help="PPO minibatch size (128 balances update count and variance on 16384-step rollouts)")
+    ap.add_argument("--target-kl",type=float,default=0.30,help="Optional PPO KL early-stop threshold (0.30 allows full epochs while blocking KL explosions); <=0 disables")
     ap.add_argument("--allow-incomplete-val",action="store_true")
     ap.add_argument("--val-every",type=int,default=200_000)
     ap.add_argument("--checkpoint-every-updates",type=int,default=25)
@@ -290,12 +290,15 @@ def validation(model,args,out):
             [r["kbps"] for r in rows["h264_rl"]],[r[metric] for r in rows["h264_rl"]])
             for metric in ("precision","recall","psnr")}})
     summary={m:dict(zip(("mean","sem","valid","NA"),nanmean_sem([r[m] for r in per_video]))) for m in ("precision","recall","psnr")}
-    # Selection is explicitly a reproduction choice: finite mean Precision BD
-    # and a computable curve for EVERY declared available validation video.
-    score=summary["precision"]["mean"]
-    eligible=summary["precision"]["valid"]==len(per_video) and np.isfinite(score)
+    # Selection follows the training task objective (TP / #raw_boxes = Recall,
+    # paper Sec. 5.1 "true positives divided by total positives"): finite mean
+    # Validation Recall BD-rate and a computable curve for EVERY declared
+    # available validation video. Precision and PSNR BD-rates are also saved.
+    score=summary["recall"]["mean"]
+    eligible=summary["recall"]["valid"]==len(per_video) and np.isfinite(score)
     report={"timesteps":model.num_timesteps,"updates":model.paper_iterations,
-        "metrics":summary,"eligible":bool(eligible),"selection":"minimum mean Validation Precision BD-rate; no Test",
+        "metrics":summary,"eligible":bool(eligible),
+        "selection":"minimum mean Validation Recall BD-rate (TP/#raw, paper Sec. 5.1 'TP / total positives'); no Test",
         "points":points,"per_video":per_video}
     # Preserve NA as JSON null, never silently discard it in selection.
     def clean(x):
@@ -338,12 +341,12 @@ def main():
     settings["target_kl"]=target_kl
     binding={"schema":SCHEMA,"source":source,"runtime":runtime,"binary_sha256":sha(binary),
         "pixel_tools":pixel_binding(),
-        "state_transform":"mb-clip[0,5000]/5000(energy,inv_qscale,intra_cost,propagate_cost);global-ordinal-log1p-div8;bits-log1p-relative-clip-budget;SATD-log1p-per-MB-div8/1",
-        "action_mapping":f"actor-tanh-mean-in[-1,1];log_std_init=-0.5;grid-{args.act_h}x{args.act_w};scale-{args.max_qp_delta};bicubic-upsample-to-20x30",
+        "state_transform":"mb-log1p-zscore(energy,intra_cost,propagate_cost,inv_qscale);global-ordinal-log1p-div8;bits-log1p-relative-clip-budget;SATD-log1p-per-MB-div8/1",
+        "action_mapping":f"sb3-gaussian-env-tanh;grid-{args.act_h}x{args.act_w};scale-{args.max_qp_delta};bilinear-upsample-to-20x30",
         "detector_weights_sha256":sha(args.detector_weights),"dataset":dataset,"settings":settings,
-        "reward":"-|log(cumulative_average_kbps/target)|+20*Precision",
+        "reward":"-|log(cumulative_average_kbps/target)|+20*(TP/total_raw_positives)",
         "reward_normalization":"VecNormalize(norm_obs=False,norm_reward=True,clip_reward=10.0,gamma=0.99)",
-        "architecture":"AuthorGuidance-CNN-16-32-16(3x3,4x4,3x3)-LN-spatialFC128-concat-global-LN-FC64-Tanh-pi64x64-TanhMean-vf64x64-aux128",
+        "architecture":"Figure7-CNN-16-32-16(3x3,4x4,3x3)-LN-spatialFC128-concat-global-LN-FC64-Tanh-SB3-default-pi64x64-vf64x64-aux128",
         "x264_commit":X264,
         "horizon_rounding":"SB3 complete rollouts may exceed requested horizon by < n_envs*2048",
         "resume":"post-update model/optimizer/vecnorm, fresh encoder episodes; not bit-exact uninterrupted trajectory"}
@@ -395,15 +398,14 @@ def main():
             _restore_vecnorm(venv,getattr(model,"paper_vecnorm",None))
             if model.num_timesteps>=args.timesteps:raise ValueError("Fixed global horizon already reached")
         else:
-            # Author guidance + Appendix 7.1.2 + 7.7: 3-layer CNN (3x3/4x4/3x3)
-            # + 2x64 MLP heads (pi=[64,64] with Tanh mean + learned std,
-            # vf=[64,64], and auxiliary block-reward head).
-            model=AuxPPO(TanhMeanMultiInputPolicy,venv,device=args.device,seed=args.seed,verbose=1,
+            # Figure 7 + Appendix 7.1.2 + 7.7: 3-layer CNN (3x3/4x4/3x3) +
+            # SB3 default MultiInputPolicy (pi=[64,64], vf=[64,64], smooth env
+            # tanh) + auxiliary per-MB task-reward head.
+            model=AuxPPO("MultiInputPolicy",venv,device=args.device,seed=args.seed,verbose=1,
                 learning_rate=args.lr,batch_size=args.batch_size,target_kl=target_kl,
                 policy_kwargs={"features_extractor_class":StatsCNNExtractor,
                     "features_extractor_kwargs":{"latent_dim":64},
-                    "net_arch":{"pi":[64,64],"vf":[64,64]},
-                    "log_std_init":-0.5},
+                    "net_arch":{"pi":[64,64],"vf":[64,64]}},
                 aux_loss_coef=.1,mb_shape=(20,30))
             model.paper_iterations=0;model.paper_binding=binding
             if args.continue_from:

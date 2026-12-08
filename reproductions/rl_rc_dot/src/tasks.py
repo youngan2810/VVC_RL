@@ -125,34 +125,34 @@ def detection_precision_recall(raw_boxes, recon_boxes, iou_thres=0.5):
 
 def detection_reward_per_block(raw_boxes, recon_boxes, mb_w, mb_h,
                              frame_w, frame_h, iou_thres=0.5):
-    """Per-macro-block task reward used for the paper's auxiliary prediction
-    loss (Sec. 3.2 / 5.1): the precision score computed per block.
+    """Per-macro-block task reward for the paper's auxiliary prediction loss
+    (Sec. 3.2 / 5.1): local TP / total-positives (= local recall) over pseudo-GT
+    ``raw_boxes``.
 
     Detections are matched ONE-TO-ONE globally first, then attributed to all
-    macro-blocks overlapped by each predicted bounding box [x1, y1, x2, y2].
-    For each block with k overlapping predictions and j of them matched (TP),
-    the local block precision is j/k; blocks with no overlapping prediction
-    carry 0 so the target map localises task-relevant car regions cleanly."""
+    macro-blocks overlapped by each raw pseudo-GT bounding box [x1, y1, x2, y2].
+    For each block overlapping k raw cars where j of them survived compression
+    (TP), the local block reward is j/k; empty blocks carry 0."""
     rw = frame_w / mb_w
     rh = frame_h / mb_h
     reward = np.zeros((mb_h, mb_w), dtype=np.float32)
-    if len(recon_boxes) == 0:
+    if len(raw_boxes) == 0:
         return reward
-    mp, _ = match_detections(recon_boxes, raw_boxes, iou_thres)
-    matched_pred = np.zeros(len(recon_boxes), dtype=bool)
-    matched_pred[mp] = True
-    n_pred = np.zeros((mb_h, mb_w), dtype=np.int32)
+    _, mg = match_detections(recon_boxes, raw_boxes, iou_thres)
+    matched_gt = np.zeros(len(raw_boxes), dtype=bool)
+    matched_gt[mg] = True
+    n_raw = np.zeros((mb_h, mb_w), dtype=np.int32)
     tp = np.zeros((mb_h, mb_w), dtype=np.int32)
-    for i, b in enumerate(recon_boxes):
+    for j, b in enumerate(raw_boxes):
         x0 = max(0, min(int(b[0] // rw), mb_w - 1))
         x1 = max(0, min(int(max(b[2] - 1e-4, b[0]) // rw), mb_w - 1))
         y0 = max(0, min(int(b[1] // rh), mb_h - 1))
         y1 = max(0, min(int(max(b[3] - 1e-4, b[1]) // rh), mb_h - 1))
-        n_pred[y0:y1 + 1, x0:x1 + 1] += 1
-        if matched_pred[i]:
+        n_raw[y0:y1 + 1, x0:x1 + 1] += 1
+        if matched_gt[j]:
             tp[y0:y1 + 1, x0:x1 + 1] += 1
-    nz = n_pred > 0
-    reward[nz] = (tp[nz] / n_pred[nz]).astype(np.float32)
+    nz = n_raw > 0
+    reward[nz] = (tp[nz] / n_raw[nz]).astype(np.float32)
     return reward
 
 

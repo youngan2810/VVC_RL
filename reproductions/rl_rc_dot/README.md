@@ -12,29 +12,35 @@ Reference: Gadot et al., arXiv:2501.12216v2 (21 pages), local PDF SHA256
 ## Paper-defined elements
 
 * x264 medium, lookahead 10, 480x320, 16x16 MBs, target range 50-200 kbps.
-* Figure 7 + direct author guidance (Schema `/4`): per-MB lookahead maps
-  `(energy, inv_qscale, intra_cost, propagate_cost)` clipped to `[0, 5000]` and
-  scaled to `[0, 1]` -> three compact Conv/ReLU layers (`3x3 / 4x4 / 3x3`,
+* Figure 7 + Appendix 7.1.2 + empirical V3/V4 ablation (Schema `/5`): per-MB
+  lookahead maps `(energy, intra_cost, propagate_cost, inv_qscale)` with
+  `log1p + per-frame z-score` -> three compact Conv/ReLU layers (`3x3 / 4x4 / 3x3`,
   stride 1) -> spatial FC128/LayerNorm/ReLU -> concatenate global statistics ->
-  shared FC64/LayerNorm/Tanh -> three distinct FC networks: actor `pi=[64,64]`
-  with `Tanh`-bounded mean in `(-1, 1)` + learned `log_std` (`4x6` coarse grid,
-  coarsening factor 5, bicubic upsampling to `20x30`, default `±8` QP delta),
-  critic `vf=[64,64]`, and two-FC macro-block reward head (Appendix 7.1.2).
-* Reward: `-|log(cumulative_average_kbps/target)| + 20 * Precision`.
-  Raw-frame detector outputs are pseudo-GT. No human GT is used.
-* Plain per-block auxiliary MSE with coefficient 0.1; no positive-target weighting.
-* Pinned SB3 PPO defaults: LR 3e-4, 2048 steps/env, batch 64, 10 epochs,
-  clip 0.2, gamma .99, GAE .95, `net_arch=dict(pi=[64,64], vf=[64,64])`, no KL
-  early-stop or LR schedule by default. Optional explicit CLI overrides
-  (`--lr`, `--batch-size`, `--target-kl`) and warm-continuation
-  (`--continue-from <checkpoint.zip>` into a fresh `--out` directory with a
-  fresh Adam optimizer while strictly verifying identical codec/env/policy/PPO/
-  detector/dataset bindings and recording `continued_from` provenance in
-  `RUN_BINDING.json`) are supported for post-convergence PPO stabilization and
-  are always declared in `RUN_BINDING.json`. Training wraps reward-only
-  `VecNormalize(norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=0.99)`
-  to keep return scale O(1) while preserving exact `lambda=20` and leaving
-  inference unaffected (`norm_obs=False`).
+  shared FC64/LayerNorm/Tanh -> SB3 default `MultiInputPolicy` heads (`pi=[64,64]`,
+  `vf=[64,64]`, `Box(-10, 10)` on `5x7` grid with smooth env `tanh`, `±10` QP
+  delta, bilinear upsampling to `20x30`) plus two-FC macro-block reward head.
+* Reward (Paper Sec. 5.1 *"true positives divided by total positives"*):
+  `-|log(cumulative_average_kbps/target)| + 20 * (TP / #raw_boxes)` (= Recall).
+  Raw-frame detector outputs are pseudo-GT. No human GT is used. This matches
+  Paper Table 1's vanilla `x264` baseline parity (`0.25/0.47` vs paper
+  `0.22/0.45` at 50 kbps; `0.66/0.73` vs paper `0.66/0.81` at 200 kbps) and
+  eliminates the `TP/#pred` precision-hacking loophole (blurring hard cars to
+  score `1/1 = 1.0` at the expense of PSNR).
+* Plain per-block auxiliary MSE with coefficient 0.1 over `raw_boxes` (local
+  `TP / #raw` per overlapped macro-block); no positive-target weighting.
+* Pinned SB3 PPO base: LR 3e-4, 2048 steps/env, 10 epochs, clip 0.2, gamma .99,
+  GAE .95, `net_arch=dict(pi=[64,64], vf=[64,64])`, default `--batch-size 128`
+  and `--target-kl 0.30` (allows full epochs across 35 continuous dims while
+  preventing post-2.5M KL explosions; `--target-kl 0` disables). Optional CLI
+  overrides (`--lr`, `--batch-size`, `--target-kl`), `--seed-cache-from` (safe
+  cache reuse across schema generations with zero weight transfer), and
+  warm-continuation (`--continue-from <checkpoint.zip>` into a fresh `--out`
+  directory with a fresh Adam optimizer while strictly verifying identical
+  codec/env/policy/PPO/detector/dataset bindings and recording `continued_from`
+  provenance in `RUN_BINDING.json`) are always declared in `RUN_BINDING.json`.
+  Training wraps reward-only `VecNormalize(norm_obs=False, norm_reward=True,
+  clip_reward=10.0, gamma=0.99)` to keep return scale O(1) while preserving
+  exact `lambda=20` and leaving inference unaffected (`norm_obs=False`).
   The historical SB3 version is unknown; our chosen version is 2.7.1, not asserted
   to be the authors' version.
 * Formal budget: 8 environments, 20 million picture decisions. Session limits
@@ -82,39 +88,47 @@ These are NOT claimed to match unpublished settings:
 | Choice in this branch | Author detail still needed |
 | --- | --- |
 | x264 `0480cb0`, no B frames, one encoder thread, ABR, 8-bit I420, 30 fps | Revision, full parameter dump, threading and reordering |
-| Action `4x6` (coarsening factor 5 per author guidance), actor `Tanh` mean in `(-1, 1)` + learned std, `±8` QP delta (`--max-qp-delta`), bicubic upsampling; conv widths `16/32/16` (`3x3/4x4/3x3`), spatial FC128+LN, shared FC64+LN+Tanh | Exact QP-delta multiplier (`max_qp_delta`) and exact hidden channel widths |
+| Action `5x7` grid, SB3 default Gaussian in `Box(-10, 10)` + smooth env `tanh`, `±10` QP delta (`--max-qp-delta`), bilinear upsampling to `20x30`; conv widths `16/32/16` (`3x3/4x4/3x3`), spatial FC128+LN, shared FC64+LN+Tanh | Exact QP-delta multiplier (`max_qp_delta`), exact hidden channel widths, and policy distribution head |
 | Legacy YOLOv5 v7.0 `915bbf2`, public yolov5n.pt SHA `4f180cf23ba0717ada0badd6c685026d73d48f184d00fc159c2641284b2ac0a3`, conf .25, NMS .45, input640/maxDet300 | Exact detector revision/weights/thresholds/preprocessing |
 | FFmpeg converts from input matrix/range metadata to BT.601 limited I420; detector RGB expands limited range consistently | Exact author colour/scaling settings; unspecified input metadata still uses FFmpeg's fallback |
-| Native AC energy, `i_inv_qscale_factor`, `i_intra_cost`, `i_propagate_cost` clipped to `[0, 5000]` and scaled to `[0, 1]` (per author guidance); `log1p(ordinal)/8`, cumulative bits/whole-clip target budget, `log1p(SATD/MB)/8`; fractional progress retained separately | Exact C-level lookahead field scaling and global feature transforms |
-| IoU .5 greedy one-to-one box matching; assign local precision to all MBs overlapped by each predicted box; empty block=0, empty/empty frame Precision=1 | Block attribution and empty-case conventions |
+| Native AC energy, `i_intra_cost`, `i_propagate_cost`, `i_inv_qscale_factor` with `log1p + per-frame z-score` (keeps all 4 channels at `std ~ 1` regardless of C-level scale); `log1p(ordinal)/8`, cumulative bits/whole-clip target budget, `log1p(SATD/MB)/8`; fractional progress retained separately | Exact C-level lookahead field scaling and global feature transforms |
+| IoU .5 greedy one-to-one box matching; task reward `TP / #raw_boxes` (Paper Sec. 5.1 *"true positives divided by total positives"*); assign local `TP / #raw` to all MBs overlapped by each raw box; empty block=0, empty/empty frame=1 | Block attribution and empty-case conventions |
 | Per-video micro P/R, mean frame PSNR; upstream linear log-rate BD helper, report valid/NA counts | Exact aggregation/interpolator and treatment of nonmonotonic curves |
-| SB3 default `pi=[64,64]` / `vf=[64,64]` heads + two-FC auxiliary head on the shared latent; reward-only `VecNormalize` during training; evaluation Gaussian mean/mode (`deterministic=True`); minimum finite mean Val Precision BD over every available Val video | Head depth/width, return scaling, inference and checkpoint-selection protocol |
+| SB3 default `pi=[64,64]` / `vf=[64,64]` heads + two-FC auxiliary head on the shared latent; reward-only `VecNormalize` during training; evaluation Gaussian mean/mode (`deterministic=True`); minimum finite mean Val Recall (`TP/#raw`) BD-rate over every available Val video | Head depth/width, return scaling, inference and checkpoint-selection protocol |
 | Full streams, uniform per-episode integer bitrate50..200, seed0, five evaluation targets50/80/120/160/200 | Frame windows, sampling, exact rate knots and seeds |
 
-The primary metric is Precision BD-rate vs native x264, accompanied by Recall,
-PSNR and actual bitrate. A paper-like saving is an observed outcome, never an
-acceptance rule or tuning target. NA cases and nonmonotonic curves are disclosed.
+Both Recall (`TP/#raw`, Paper Sec. 5.1 training objective) and Precision
+(`TP/#pred`) BD-rates vs native x264 are reported alongside PSNR and actual
+bitrate. A paper-like saving is an observed outcome, never an acceptance rule
+or tuning target. NA cases and nonmonotonic curves are disclosed.
 Do not change these choices based on Test outcomes.
 
-## Audit corrections before training (Schema `/3` & Schema `/4`)
+## Audit corrections before training (Schema `/3`, `/4` & `/5`)
 
-Schema `/4` incorporates direct author reproduction guidance on top of Schema `/3`
-while strictly rejecting checkpoints from `/1`, `/2`, and `/3`:
+Schema `/5` combines the empirically validated V3 representation/action core
+with the Paper Sec. 5.1 reward-definition fix (strictly rejecting `/1`–`/4`
+checkpoints while reusing verified `librlxd.so`, `raw_det_cache`, and baseline
+`eval_cache` via `--seed-cache-from`):
 
-* **Per-MB lookahead normalization:** Clips `(energy, inv_qscale, intra_cost,
-  propagate_cost)` to `[0, 5000]` and scales to `[0, 1]` (replacing V3's
-  per-frame z-score, which discarded cross-frame scene complexity contrast).
-* **Action space & interpolation:** Uses coarsening factor 5 (`4x6 = 24` dims on
-  the `20x30` MB grid) with bicubic upsampling (`cv2.INTER_CUBIC`), `Tanh`-bounded
-  actor mean (`TanhMeanMultiInputPolicy`) + learned `log_std` inside `Box(-1, 1)`,
-  and default `--max-qp-delta 8.0` (avoiding V3's `±12` PSNR degradation and
-  unbounded-mean saturation drift).
-* **CNN kernel order & PPO stability:** Sets conv kernels to `3x3 / 4x4 / 3x3`
-  (preserving LayerNorm + orthogonal init + reward-only `VecNormalize`), defaults
-  to `--batch-size 256 --target-kl 0.05` (preventing V3's post-2.56M KL explosion
-  from step 0), and supports `--seed-cache-from` to safely reuse verified
-  `raw_det_cache` and baseline `eval_cache` across clean fresh V4 runs without
-  ever loading V3 weights.
+* **Reward alignment (`r_task = TP / #raw_boxes`):** Controlled comparison of
+  our vanilla `x264` baseline on 30 strictly unseen BDD100K streams (`50 kbps`:
+  `P = 0.47, R = 0.25`; `200 kbps`: `P = 0.73, R = 0.66`) against Paper Table 1
+  (`50 kbps`: `P = 0.22, R = 0.45`; `200 kbps`: `P = 0.66, R = 0.81`) and Paper
+  Sec. 5.1 (*"true positives divided by total positives"*) showed that the
+  paper's training reward is `TP / #raw_boxes` (= Recall). Optimizing `TP/#pred`
+  in V3/V4 allowed blurring hard cars to keep `1/1 = 1.0` (hurting PSNR-BD to
+  `+13.6%`); Schema `/5` optimizes `TP / #raw_boxes` directly and aligns
+  `detection_reward_per_block` over `raw_boxes` and Validation checkpoint
+  selection on `Recall BD-rate`.
+* **Restored proven V3 core after V3 vs V4 ablation:** In a 3.59M-step Kaggle
+  ablation, V4's raw `[0, 5000]/5000` clip saturated our C-level `ac_energy_mb`
+  (up to `50,000`) while drowning `i_inv_qscale_factor` (`~100–400`, `std` 12×
+  smaller), and `TanhMeanMultiInputPolicy` + `Box(-1, 1)` hard clipping drove
+  `clip_fraction` to `55–62%` (peak Val P-BD only `-3.19%` vs V3 `-8.86%`).
+  Schema `/5` restores V3's balanced `log1p + z-score` per-MB features,
+  `5x7` bilinear grid, smooth env `tanh` with SB3 default `"MultiInputPolicy"`,
+  `max_qp_delta = 10.0`, and stabilized PPO defaults (`batch_size = 128`,
+  `target_kl = 0.30`).
 
 Schema `/3` intentionally rejects checkpoints/preflight from `/1` and `/2` after
 diagnosing two fatal bugs in the real 2-update Kaggle `/2` run:

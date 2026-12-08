@@ -1,5 +1,5 @@
 {
-  "schema": "rl-rc-dot-paper-aligned/4",
+  "schema": "rl-rc-dot-paper-aligned/5",
   "tests": 38,
   "failures": 0,
   "errors": 0,
@@ -7,13 +7,13 @@
   "success": true,
   "source": {
     "src/bdrate.py": "a9cbc178495302d6665765d7ccb1fa656fe7a8367e1c4a3cf7065d77f52422fb",
-    "src/env.py": "23d41bf685c68bedba83dcfde6f6cba84f490a51729fd95fb6aabe8bb8e2992d",
-    "src/evaluate.py": "f88c6565ac70172399a34c40e31b07cf7726effac3438bb3b00217471228537d",
+    "src/env.py": "458976befae75f350609fa844aec874503f2e61823a907b8f2562fdf4cc1f8af",
+    "src/evaluate.py": "c78b40eb2bf2dc804207d4e6e77c9a5e7bb687f8f3039feeafe45354b9aee588",
     "src/policy.py": "c2a5e27ca161f13c40c6891a68cf620c6590de0a83b93087f9ead8a07732a9ba",
     "src/ppo_aux.py": "3c061f8623e211422f38d50054b6ece01d273a5abf064f1b89b111717d756611",
-    "src/protocol.py": "4959449af501550c248c014f83ccbacbc1e2819c5c899036bf9f0aefbda2de2c",
-    "src/tasks.py": "bfa7643d1632bcb99c54355b8d050484b696d4c06ed35ee632dd6fd157cd155d",
-    "src/train.py": "d9ac49cc9d7ad4bc863eff607ea0073cd08a537c9197aa5aa3fb93c88517176b",
+    "src/protocol.py": "41703e1c259a667c75e7e915f779d40706c7e88c13dcc9cb51299519a08ddee7",
+    "src/tasks.py": "1ea59c0675abb203c3f675320b112e0496e62124f174b2adca92ea94f6ca4072",
+    "src/train.py": "e1de35a588fb1d3c8178e30948d80ae6c7ac3b4fca27f50c3d79e6458b178de6",
     "src/video.py": "4b194be107daf2c36ad24f7c334440a189cc4e62c53f2895bf79c25634941d64",
     "src/x264_rl.py": "60e9744edab76fb6d99c36459c1781b6dc9de5525d3ff6a1359e66d3af129883",
     "src/yuv.py": "448e33c9a145687ca8bccfff472625990a213c19a909882c2098cf59d5ef8f70",
@@ -41,7 +41,8 @@
     "evaluation detector calls reduced from four to two per picture",
     "native impulse/flush picture mapping, independent decode, replay, update-boundary checkpoint and resume",
     "continue-from warm continuation from verified schema/3 best_validation checkpoint (bit-exact weights, VecNormalize ret_rms, counters, raw_det_cache + eval_cache reuse, fresh Adam) and target_kl early stopping verified on CPU + real Session-2 archive",
-    "Schema /4 author-guidance alignment: MB clip [0,5000]/5000 (energy,inv_qscale,intra_cost,propagate_cost), 4x6 grid (coarsening factor 5) + bicubic upsampling + max_qp_delta=8, CNN 3x3/4x4/3x3 + TanhMeanMultiInputPolicy, batch_size=256 + target_kl=0.05, --seed-cache-from safe cache reuse"
+    "Schema /4 author-guidance alignment: MB clip [0,5000]/5000 (energy,inv_qscale,intra_cost,propagate_cost), 4x6 grid (coarsening factor 5) + bicubic upsampling + max_qp_delta=8, CNN 3x3/4x4/3x3 + TanhMeanMultiInputPolicy, batch_size=256 + target_kl=0.05, --seed-cache-from safe cache reuse",
+    "Schema /5 breakthrough alignment: restores empirically superior V3 core (log1p+z-score MB channels std~1, 5x7 bilinear grid, smooth env tanh, SB3 MultiInputPolicy, max_qp_delta=10, batch_size=128, target_kl=0.30) + Paper Sec. 5.1 reward r_task = TP/#raw_boxes (Recall, matching Table 1 baseline parity and eliminating precision reward-hacking), raw_boxes per-MB auxiliary target, and Validation Recall BD-rate checkpoint selection"
   ],
   "build_checkout_tests": {
     "tests": 3,

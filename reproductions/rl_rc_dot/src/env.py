@@ -1,20 +1,23 @@
-"""Gymnasium environment for RL-RC-DoT (Schema /4 — author-guidance aligned).
+"""Gymnasium environment for RL-RC-DoT (Schema /5 — V3 proven core + Sec. 5.1 TP/total-positives reward).
 
 MDP formulation (one time-step = one frame):
   * state : dict with
-      - "mb"      : (4, mb_h, mb_w) per-MB x264 lookahead statistics
-                    (energy, inv_qscale, intra_cost, propagate_cost), each
-                    clipped to [0, 5000] and scaled to [0, 1].
+      - "mb"      : (4, mb_h, mb_w) per-MB lookahead statistics
+                    (energy, intra_cost, propagate_cost, inv_qscale),
+                    log1p + per-frame z-scored (proven in V3 vs V4 ablation to
+                    keep all 4 channels balanced regardless of C-level scale).
       - "global"  : (16,) global encoder statistics (QP, bit-rate error, frame
                     type, MB-type percentages, PSNR, SSIM, bit split, ...)
-  * action: (act_h, act_w) continuous map in [-1, 1] (default 4x6 = coarsening
-            factor 5 on 20x30 MBs; policy outputs Tanh-bounded mean + learned
-            std), scaled by max_qp_delta and bicubically upsampled to (20, 30).
+  * action: (act_h, act_w) continuous map in Box(-10, 10) (default 5x7),
+            smoothly tanh-squashed to (-1, 1), scaled by max_qp_delta (default
+            10.0), and bilinearly upsampled to (20, 30).
   * reward: r = r_bitrate + lambda * r_task [+ optional action regularisers]
       Modes:
-        - paper  : r_task = precision (paper Sec. 5.1)
-        - robust : r_task = alpha*precision + (1-alpha)*recall, plus action
-                   magnitude / spatial-smoothness penalties
+        - paper  : r_task = TP / #raw_boxes (= Recall, matching paper Sec. 5.1
+                   "true positives divided by total positives" and Table 1
+                   baseline parity: 0.25/0.47 vs paper 0.22/0.45 at 50 kbps,
+                   0.66/0.73 vs paper 0.66/0.81 at 200 kbps).
+        - robust : r_task = (1-alpha)*precision + alpha*recall + action regularisers
 """
 import gymnasium as gym
 import numpy as np
@@ -43,9 +46,9 @@ N_GLOBAL = 16              # see _global_vec()
 
 
 def squash_action(raw_action):
-    """Bound action to [-1, 1]; actor mean is already Tanh-bounded in policy."""
+    """Smoothly map unbounded policy output -> (-1, 1) with tanh (zero hard-clip bias)."""
     a = np.asarray(raw_action, dtype=np.float32)
-    return np.clip(a, -1.0, 1.0).astype(np.float32)
+    return np.tanh(a).astype(np.float32)
 
 
 class RLRCEncoderEnv(gym.Env):
@@ -57,12 +60,12 @@ class RLRCEncoderEnv(gym.Env):
                  target_bitrate_kbps=100,
                  task="car",             # "car" or "roi"
                  lambda_task=1.0,
-                 act_res=(4, 6),         # coarse action resolution (h, w); factor 5 on 20x30
+                 act_res=(5, 7),         # proven coarse action resolution (h, w)
                  fps=30,
                  preset="medium",
                  detector=None,          # shared CarDetector (optional)
                  saliency_maps=None,     # list of (H,W) saliency for "roi"
-                 max_qp_delta=8.0,
+                 max_qp_delta=10.0,
                  device="cuda",
                  frames_provider=None,   # callable -> fresh list of frames
                  bitrate_range=None,     # (lo, hi) kbps; sample per episode
@@ -118,15 +121,15 @@ class RLRCEncoderEnv(gym.Env):
         self.mb_h = (height + 15) // 16
 
         self.observation_space = spaces.Dict({
-            "mb": spaces.Box(0.0, 1.0,
+            "mb": spaces.Box(-np.inf, np.inf,
                              shape=(N_MB_FEATURES, self.mb_h, self.mb_w),
                              dtype=np.float32),
             "global": spaces.Box(-np.inf, np.inf, shape=(N_GLOBAL,),
                                  dtype=np.float32),
         })
-        # Author guidance: action in [-1, 1] per coarse-grid block (actor outputs
-        # Tanh mean + learned std; SB3 clips Gaussian samples to [-1, 1]).
-        self.action_space = spaces.Box(-1.0, 1.0,
+        # Wide finite Box required by SB3; smooth tanh in _upsample_action
+        # avoids hard-clip gradient bias during PPO sampling.
+        self.action_space = spaces.Box(-10.0, 10.0,
                                        shape=(self.act_h * self.act_w,),
                                        dtype=np.float32)
         self.keep_recons = False
@@ -193,25 +196,37 @@ class RLRCEncoderEnv(gym.Env):
         return g
 
     def _mb_maps(self, st):
-        """(4, mb_h, mb_w) per-MB lookahead stats clipped to [0, 5000] and scaled to [0, 1]."""
-        def scale(x):
-            return np.clip(np.asarray(x, dtype=np.float32), 0.0, 5000.0) / 5000.0
+        """(4, mb_h, mb_w) per-MB features, log1p + per-frame z-scored (balanced scale)."""
+        e = st["energy"]
+        ic = st["intra_cost"]
+        p = st["propagate_cost"]
+        q = st["inv_qscale"]
+        def norm(x):
+            x = np.log1p(np.maximum(x, 0))
+            return (x - x.mean()) / (x.std() + 1e-6)
         mb = np.stack([
-            scale(st["energy"]),
-            scale(st["inv_qscale"]),
-            scale(st["intra_cost"]),
-            scale(st["propagate_cost"]),
+            norm(e), norm(ic), norm(p), (q - q.mean()) / (q.std() + 1e-6),
         ], axis=0).astype(np.float32)
         return mb
 
     def _upsample_action(self, action):
-        """Clip action to [-1, 1], rescale to delta-QP, and bicubic upsample to (mb_h, mb_w)."""
-        import cv2
+        """Tanh-squash + bilinear upsample flat action -> (mb_h, mb_w) delta-QP."""
         a = squash_action(action).reshape(self.act_h, self.act_w)
         self._last_action_flat = a.ravel().copy()
-        a_qp = (a * self.max_qp_delta).astype(np.float32)
-        up = cv2.resize(a_qp, (self.mb_w, self.mb_h), interpolation=cv2.INTER_CUBIC)
-        return np.clip(up, -self.max_qp_delta, self.max_qp_delta).astype(np.float32)
+        a = a * self.max_qp_delta
+        ys = (np.arange(self.mb_h) + 0.5) * self.act_h / self.mb_h - 0.5
+        xs = (np.arange(self.mb_w) + 0.5) * self.act_w / self.mb_w - 0.5
+        y0 = np.clip(np.floor(ys).astype(int), 0, self.act_h - 1)
+        y1 = np.clip(y0 + 1, 0, self.act_h - 1)
+        x0 = np.clip(np.floor(xs).astype(int), 0, self.act_w - 1)
+        x1 = np.clip(x0 + 1, 0, self.act_w - 1)
+        wy = (ys - y0).clip(0, 1)[:, None]
+        wx = (xs - x0).clip(0, 1)[None, :]
+        Ia, Ib = a[y0], a[y1]
+        top = Ia[:, x0] * (1 - wx) + Ia[:, x1] * wx
+        bot = Ib[:, x0] * (1 - wx) + Ib[:, x1] * wx
+        up = top * (1 - wy) + bot * wy
+        return up.astype(np.float32)
 
     def _action_regulariser(self):
         """Optional robust-mode penalties on the squashed action map."""
@@ -435,7 +450,10 @@ class RLRCEncoderEnv(gym.Env):
                 a = self.recall_weight
                 r_task = (1.0 - a) * precision + a * recall
             else:
-                r_task = precision
+                # Paper Sec. 5.1: "true positives divided by total positives"
+                # (= TP / #raw_boxes = recall; matches Table 1 baseline parity
+                # and prevents precision reward-hacking by blurring hard cars).
+                r_task = recall
             block = detection_reward_per_block(
                 b_raw, b_rec, self.mb_w, self.mb_h, self.width, self.height)
         else:  # roi
