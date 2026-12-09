@@ -23,15 +23,15 @@ if str(ROOT) not in sys.path:
 
 from vvcrl.config import (
     W, H, FB, CTU, QG_SIZE, QG_NY, QG_NX, QG_N, RATES,
-    D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS,
-    D51_STATE, D51B_STATE, is_d5, is_d51,
+    D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS, D7_PBG_BINS, D7_PROI_BINS,
+    D51_STATE, D51B_STATE, D7_STATE, is_d5, is_d51, is_d7,
     Profile, RewardConfig, VALIDATION_SELECTION,
     atomic_json, canonical, digest, resolve_reward_config,
 )
 from vvcrl.controls import qg64_detector_free_temporal_action
 from vvcrl.data import DETECTOR_ID, label_columns, open_detector, validation_ap_prediction
 from vvcrl.engine import NativeProcess, audit_trace, verify_decode
-from vvcrl.importance import load_importance
+from vvcrl.importance import ImportanceNetV2QG64, load_importance, luma_local_activity_qg64
 from vvcrl.locked.data import ASSETS, VideoCatalog
 from vvcrl.metrics import bd_metrics, coco_ap
 from vvcrl.model import ActorCritic, model_hash
@@ -40,6 +40,8 @@ from vvcrl.state import StateBuilder
 
 TEST30_SCHEMA = 'vvc-rl-heldout-test30/1'
 DEFAULT_METHODS = ('qpa', 'd51b_rl', 'stage0_detector_free_temporal')
+RL_METHODS = ('d51b_rl', 'd71_rl')
+ALL_METHODS = ('qpa', 'd51b_rl', 'd71_rl', 'stage0_detector_free_temporal')
 
 
 def load_test30_ground_truth(input_root, frames=256):
@@ -135,11 +137,12 @@ def load_frozen_policy(ckpt_path, expected_sha256=None):
     ckpt = torch.load(p, map_location='cpu', weights_only=True)
     state_version = ckpt.get('state_version', ident.get('state_version'))
     if not is_d5(state_version):
-        raise ValueError('eval_heldout_test30 expects a D5/D5.1/D5.1b checkpoint, got: ' + str(state_version))
+        raise ValueError('eval_heldout_test30 expects a D5/D5.1/D5.1b/D7 checkpoint, got: ' + str(state_version))
     model = ActorCritic(state_version)
     model.load_state_dict(ckpt['model'])
     model.eval()
-    if model_hash(model) != ckpt.get('model_sha256') or model_hash(model) != ident.get('model_sha256'):
+    actual_mh = model_hash(model)
+    if (ckpt.get('model_sha256') is not None and actual_mh != ckpt.get('model_sha256')) or actual_mh != ident.get('model_sha256'):
         raise ValueError('Checkpoint model weights hash mismatch')
     prices = ckpt.get('prices', {}).get('values', {str(r): 1.0 for r in RATES})
     return model, state_version, prices, ident
@@ -226,9 +229,9 @@ def _eval_worker_batch(batch_spec):
     state_version = None
     prices = {}
     before_hash = None
-    if method in ('d51b_rl', 'stage0_detector_free_temporal'):
+    if method in (*RL_METHODS, 'stage0_detector_free_temporal'):
         imp_model, _ = load_importance(batch_spec['importance_checkpoint'], expected_sha256=batch_spec['importance_sha256'], device='cpu')
-    if method == 'd51b_rl':
+    if method in RL_METHODS:
         model, state_version, prices, _ = load_frozen_policy(batch_spec['checkpoint'], expected_sha256=batch_spec['checkpoint_sha256'])
         before_hash = model_hash(model)
         reward_config = resolve_reward_config(state_version)
@@ -262,7 +265,7 @@ def _eval_worker_batch(batch_spec):
 
             state = (StateBuilder(source, None, profile.frames, rate, float(prices.get(str(rate), 1.0)),
                                   state_version, reward_config, importance_model=imp_model)
-                     if method == 'd51b_rl' else None)
+                     if method in RL_METHODS else None)
             raw = np.memmap(source, dtype=np.uint8, mode='r', shape=(profile.frames, FB))
             proc = None
             timing = {'state': 0.0, 'decision': 0.0, 'encode_handshake': 0.0, 'detector_ap': 0.0}
@@ -270,6 +273,7 @@ def _eval_worker_batch(batch_spec):
             mse_list = []
             action_counts = {}
             t_action_counts = {}
+            part_fa = []
             try:
                 proc = NativeProcess(batch_spec['encoder'], source, work_dir, profile, rate, feedback=feedback, action_grid=grid)
                 for k in range(profile.frames):
@@ -277,6 +281,7 @@ def _eval_worker_batch(batch_spec):
                     poc = int(obs['poc'])
                     t_layer = int(obs['temporal_layer'])
                     t0 = time.perf_counter()
+                    part_modes = None
                     if method == 'qpa':
                         timing['state'] += time.perf_counter() - t0
                         t1 = time.perf_counter()
@@ -285,9 +290,12 @@ def _eval_worker_batch(batch_spec):
                     elif method == 'stage0_detector_free_temporal':
                         y_cur = raw[poc, :W * H]
                         y_prev = raw[poc - 1, :W * H] if poc > 0 else None
-                        act = np.asarray(obs['activity'], np.float32)
-                        act = np.clip(np.log((act + 1e-6) / (np.median(act) + 1e-6)), -4, 4) / 4.0
-                        p_imp = imp_model.predict(y_cur, y_prev, obs['qp'], act)
+                        if isinstance(imp_model, ImportanceNetV2QG64):
+                            p_imp = imp_model.predict_yuv(raw[poc], y_prev, luma_local_activity_qg64(y_cur))
+                        else:
+                            act = np.asarray(obs['activity'], np.float32)
+                            act = np.clip(np.log((act + 1e-6) / (np.median(act) + 1e-6)), -4, 4) / 4.0
+                            p_imp = imp_model.predict(y_cur, y_prev, obs['qp'], act)
                         timing['state'] += time.perf_counter() - t0
                         t1 = time.perf_counter()
                         delta = qg64_detector_free_temporal_action(p_imp, t_layer, obs['reference'])
@@ -298,16 +306,21 @@ def _eval_worker_batch(batch_spec):
                         t1 = time.perf_counter()
                         out = model.act(x, g, deterministic=True)
                         delta = out['deltas']
+                        part_modes = out.get('part_modes')
                         timing['decision'] += time.perf_counter() - t1
                         fa = tuple(int(v) for v in out['factor_actions'].tolist())
-                        key_a = f'{D51_ROI_BINS[fa[0]]},{D51_BG_BINS[fa[1]]},{D51_GAMMA_BINS[fa[2]]}'
+                        if is_d7(state_version):
+                            key_a = f'{D51_ROI_BINS[fa[0]]},{D51_BG_BINS[fa[1]]},{D51_GAMMA_BINS[fa[2]]},pb={D7_PBG_BINS[fa[3]]},pr={D7_PROI_BINS[fa[4]]}'
+                            part_fa.append((D7_PBG_BINS[fa[3]], D7_PROI_BINS[fa[4]]))
+                        else:
+                            key_a = f'{D51_ROI_BINS[fa[0]]},{D51_BG_BINS[fa[1]]},{D51_GAMMA_BINS[fa[2]]}'
                         action_counts[key_a] = action_counts.get(key_a, 0) + 1
                         tk = f'T{t_layer}'
                         t_action_counts.setdefault(tk, {})
                         t_action_counts[tk][key_a] = t_action_counts[tk].get(key_a, 0) + 1
 
                     t2 = time.perf_counter()
-                    outcome, recon = proc.step(delta)
+                    outcome, recon = proc.step(delta, part_modes=part_modes) if part_modes is not None else proc.step(delta)
                     timing['encode_handshake'] += time.perf_counter() - t2
 
                     ref = raw[poc, :W * H].astype(np.float64) * 4.0
@@ -354,6 +367,8 @@ def _eval_worker_batch(batch_spec):
                     'qg_mapping_verified': bool(audit['qg_mapping_verified']),
                     'winning_coverage_verified': bool(audit['winning_coverage_verified']),
                     'psnr_y_10bit': psnr_y,
+                    'native_encode_ms_total': float(enc_res.get('native_encode_ms_total', 0.0)),
+                    'native_encode_ms_per_frame': float(enc_res.get('native_encode_ms_per_frame', 0.0)),
                     'clip_ap': clip_ap,
                     'clip_pr_025': clip_pr,
                     'predictions': ap_predictions,
@@ -362,6 +377,16 @@ def _eval_worker_batch(batch_spec):
                     'action_counts_by_t': t_action_counts,
                     'model_sha256': before_hash,
                 }
+                if part_fa:
+                    pa = np.asarray(part_fa, np.int64)
+                    payload['partition_action_diagnostics'] = {
+                        'fraction_p_bg_on': float(np.mean(pa[:, 0] > 0)),
+                        'fraction_p_roi_on': float(np.mean(pa[:, 1] > 0)),
+                        'joint_mode_fractions': {
+                            f'({b},{r_v})': float(np.mean((pa[:, 0] == b) & (pa[:, 1] == r_v)))
+                            for b in D7_PBG_BINS for r_v in D7_PROI_BINS
+                        },
+                    }
                 atomic_json(out_file, payload)
                 results.append(payload)
                 if idx_i % 5 == 0 or idx_i == len(pending):
@@ -398,6 +423,7 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
         cap_passes = 0
         cap_total = 0
         psnr_deltas = []
+        time_deltas = []
         per_video = {v: {'bits_m': [], 'bits_q': [], 'ap95_m': [], 'ap95_q': [], 'caps': []} for v in videos}
         for rate in RATES:
             cur = sorted((r for r in rows if r['rate'] == rate), key=lambda x: x['video'])
@@ -408,6 +434,7 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
             ap = coco_ap(gt_pool, pred_pool)
             pr = micro_pr_at_conf(gt_pool, pred_pool, conf_thres=0.25, iou_thres=0.50)
             mean_psnr = float(np.mean([r['psnr_y_10bit'] for r in cur]))
+            mean_enc_ms = float(np.mean([r.get('native_encode_ms_per_frame', 0.0) for r in cur]))
             rd_curves.append({
                 'target_kbps': rate,
                 'videos': len(cur),
@@ -419,6 +446,7 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
                 'recall_025': float(pr['recall']),
                 'f1_025': float(pr['f1']),
                 'mean_psnr_y_10bit': mean_psnr,
+                'mean_native_encode_ms_per_frame': mean_enc_ms,
             })
             for r in cur:
                 q = qpa_by_pair.get((r['video'], rate))
@@ -428,6 +456,8 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
                     cap_passes += int(ok)
                     cap_total += 1
                     psnr_deltas.append(r['psnr_y_10bit'] - q['psnr_y_10bit'])
+                    if (r.get('native_encode_ms_total') or 0) > 0 and (q.get('native_encode_ms_total') or 0) > 0:
+                        time_deltas.append((r['native_encode_ms_total'] / q['native_encode_ms_total'] - 1.0) * 100.0)
                     pv = per_video[r['video']]
                     pv['bits_m'].append(r['bits'])
                     pv['bits_q'].append(q['bits'])
@@ -457,6 +487,15 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
                 da = float(np.mean(diffs)) if diffs else None
                 video_table.append({'video': v, 'mean_delta_bitrate_pct': db, 'mean_delta_ap50_95_pp': da, 'caps_passed': sum(pv['caps']), 'caps_total': len(pv['caps'])})
 
+        p_diags = [r['partition_action_diagnostics'] for r in rows if 'partition_action_diagnostics' in r]
+        part_summary = ({
+            'fraction_p_bg_on': float(np.mean([d['fraction_p_bg_on'] for d in p_diags])),
+            'fraction_p_roi_on': float(np.mean([d['fraction_p_roi_on'] for d in p_diags])),
+            'joint_mode_fractions': {
+                k: float(np.mean([d['joint_mode_fractions'][k] for d in p_diags]))
+                for k in p_diags[0]['joint_mode_fractions']
+            },
+        } if p_diags else None)
         method_summaries[m] = {
             'complete': True,
             'pairs': len(rows),
@@ -465,16 +504,19 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
             'strict_cap_total': cap_total,
             'strict_cap_feasible': (cap_total > 0 and cap_passes == cap_total),
             'mean_delta_psnr_db_vs_qpa': float(np.mean(psnr_deltas)) if psnr_deltas else 0.0,
+            'mean_native_encode_ms_per_frame': float(np.mean([r.get('native_encode_ms_per_frame', 0.0) for r in rows])),
+            'mean_delta_encode_time_pct_vs_qpa': float(np.mean(time_deltas)) if time_deltas else 0.0,
             'mean_timing_ms_per_frame': {
                 k: float(np.mean([r['timing_ms_per_frame'][k] for r in rows]))
                 for k in ('state', 'decision', 'encode_handshake', 'detector_ap')
             },
             'action_counts_by_rate': act_by_rate,
             'action_counts_by_t': act_by_t,
+            'partition_action_summary': part_summary,
             'per_video': video_table,
         }
 
-    # Pairwise BD metrics: vs qpa, and d51b_rl vs stage0_detector_free_temporal
+    # Pairwise BD metrics: vs qpa, and RL vs stage0_detector_free_temporal
     comparisons = {}
     if 'qpa' in method_summaries:
         q_curve = method_summaries['qpa']['rd_curves']
@@ -492,6 +534,7 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
                 'strict_cap_passed': method_summaries[m]['strict_cap_passed'],
                 'strict_cap_total': method_summaries[m]['strict_cap_total'],
                 'mean_delta_psnr_db': method_summaries[m]['mean_delta_psnr_db_vs_qpa'],
+                'mean_delta_encode_time_pct_vs_qpa': method_summaries[m]['mean_delta_encode_time_pct_vs_qpa'],
             }
     if 'd51b_rl' in method_summaries and 'stage0_detector_free_temporal' in method_summaries:
         s0_curve = method_summaries['stage0_detector_free_temporal']['rd_curves']
@@ -514,7 +557,7 @@ def run_test30(args):
     profile = Profile(frames=args.frames).validate()
     methods = tuple(m.strip() for m in args.methods.split(',') if m.strip())
     for m in methods:
-        if m not in ('qpa', 'd51b_rl', 'stage0_detector_free_temporal'):
+        if m not in ALL_METHODS:
             raise ValueError('Unknown method: ' + m)
     if 'qpa' not in methods:
         raise ValueError('qpa anchor must be included for Test30 BD-rate comparison')
@@ -523,18 +566,19 @@ def run_test30(args):
     ckpt_sha = None
     imp_sha = None
     ckpt_ident = None
-    if 'd51b_rl' in methods or 'stage0_detector_free_temporal' in methods:
+    has_rl = any(m in RL_METHODS for m in methods)
+    if has_rl or 'stage0_detector_free_temporal' in methods:
         if not args.importance_checkpoint:
             raise ValueError('--importance-checkpoint is required')
         imp_sha = digest(args.importance_checkpoint)
         load_importance(args.importance_checkpoint, expected_sha256=imp_sha, device='cpu')
-    if 'd51b_rl' in methods:
+    if has_rl:
         if not args.checkpoint:
-            raise ValueError('--checkpoint is required for d51b_rl')
+            raise ValueError('--checkpoint is required for RL evaluation')
         ckpt_sha = digest(args.checkpoint)
         _, sv, _, ckpt_ident = load_frozen_policy(args.checkpoint, expected_sha256=ckpt_sha)
         if ckpt_ident.get('binding', {}).get('importance_sha256') and ckpt_ident['binding']['importance_sha256'] != imp_sha:
-            raise ValueError('Checkpoint importance_sha256 does not match supplied importance.pt!')
+            raise ValueError('Checkpoint importance_sha256 does not match supplied importance checkpoint!')
         print(f'FROZEN_CHECKPOINT_VERIFIED: state={sv} iter={ckpt_ident.get("iteration")} sha={ckpt_sha[:12]}', flush=True)
 
     catalog = VideoCatalog(args.input, mode='mini', seed=20261111)
