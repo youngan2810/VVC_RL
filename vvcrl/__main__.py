@@ -52,7 +52,7 @@ def main():
         run_headroom_probe(a.output,t,a.input,a.tools,profile=profile,importance_checkpoint=a.importance_checkpoint,max_encodes=a.max_diagnostic_encodes,device=a.device,rate_tolerance=a.rate_tolerance);return
     reward_default=resolve_reward_config(a.state_version)
     rv=a.reward_version or reward_default.version
-    default_rsc=D51B_RATE_SAVE_COEF if rv==D51B_REWARD else (D51_RATE_SAVE_COEF if rv==D51_REWARD else (D5_RATE_SAVE_COEF if rv==D5_REWARD else 0.0))
+    default_rsc=reward_default.rate_save_coef if rv==reward_default.version else (D51B_RATE_SAVE_COEF if rv==D51B_REWARD else (D51_RATE_SAVE_COEF if rv==D51_REWARD else (D5_RATE_SAVE_COEF if rv==D5_REWARD else 0.0)))
     rsc=default_rsc if a.rate_save_coef is None else a.rate_save_coef
     reward_config=resolve_reward_config(a.state_version,RewardConfig(rv,a.rate_tolerance,rate_save_coef=rsc))
     defaults=resolve_ppo_config(a.state_version)

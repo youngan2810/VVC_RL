@@ -54,7 +54,9 @@ BUDGET_VALUE_SCALE=100.
 D5_RATE_SAVE_COEF=0.08
 D51_RATE_SAVE_COEF=0.015
 D51B_RATE_SAVE_COEF=0.025
+D7_RATE_SAVE_COEF=0.08
 D51_PPO_LR=3e-4
+D7_PPO_LR=1.5e-4
 D51_PPO_EPOCHS=4
 D51_GAE_LAMBDA=0.985
 D51B_ENTROPY_COEF=0.001
@@ -136,7 +138,8 @@ class RewardConfig:
 def resolve_reward_config(state_version=LEGACY_STATE,config=None):
     state_shape(state_version)
     if config is None:
-        if state_version in (D51B_STATE,D7_STATE):config=RewardConfig(D51B_REWARD,rate_save_coef=D51B_RATE_SAVE_COEF)
+        if state_version==D7_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D7_RATE_SAVE_COEF)
+        elif state_version==D51B_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D51B_RATE_SAVE_COEF)
         elif state_version==D51_STATE:config=RewardConfig(D51_REWARD,rate_save_coef=D51_RATE_SAVE_COEF)
         elif state_version==D5_STATE:config=RewardConfig(D5_REWARD,rate_save_coef=D5_RATE_SAVE_COEF)
         else:config=RewardConfig(GT_REWARD if state_version==D4_STATE else
@@ -177,7 +180,9 @@ def resolve_ppo_config(state_version=LEGACY_STATE,config=None):
     """
     state_shape(state_version)
     if config is None:
-        if state_version in (D51B_STATE,D7_STATE):
+        if state_version==D7_STATE:
+            config=PPOConfig(learning_rate=D7_PPO_LR,epochs=D51_PPO_EPOCHS,gae_lambda=D51_GAE_LAMBDA,entropy_coef=D51B_ENTROPY_COEF)
+        elif state_version==D51B_STATE:
             config=PPOConfig(learning_rate=D51_PPO_LR,epochs=D51_PPO_EPOCHS,gae_lambda=D51_GAE_LAMBDA,entropy_coef=D51B_ENTROPY_COEF)
         elif state_version==D51_STATE:
             config=PPOConfig(learning_rate=D51_PPO_LR,epochs=D51_PPO_EPOCHS,gae_lambda=D51_GAE_LAMBDA)

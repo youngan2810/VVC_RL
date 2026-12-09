@@ -127,25 +127,28 @@ class ActorCritic(nn.Module):
                 self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),0]=_gap(0.55,len(D51_GAMMA_BINS))
                 self.skip_gamma.weight[D51_GAMMA_BINS.index(1.0),8]=_gap(0.65,len(D51_GAMMA_BINS))
             if is_d7(self.state_version):
-                # Conflict-free binary Partition heads (p_bg in {0,2}, p_roi in {0,1}),
-                # split across temporal tiers (lo: T0..2 ref, hi: T3..5/non-ref).
+                # D7.1: crowded-scene safe lo BG (+5 flips 60%-ROI net dQP from -0.20 to +0.20
+                # while keeping d_roi=-3 intact), residual-init (gain=0.01) binary Partition heads
+                # to prevent 2-bin softmax overfitting on 16 clips, and Update-5 optimal warm-start.
                 self.pbg_head=nn.Linear(96,len(D7_PBG_BINS))
                 self.proi_head=nn.Linear(96,len(D7_PROI_BINS))
                 self.pbg_head_lo=nn.Linear(96,len(D7_PBG_BINS))
                 self.proi_head_lo=nn.Linear(96,len(D7_PROI_BINS))
                 for head in (self.pbg_head,self.proi_head,self.pbg_head_lo,self.proi_head_lo):
-                    nn.init.orthogonal_(head.weight,gain=.08);nn.init.zeros_(head.bias)
+                    nn.init.orthogonal_(head.weight,gain=.01);nn.init.zeros_(head.bias)
                 self.skip_pbg=nn.Linear(16,len(D7_PBG_BINS),bias=False)
                 self.skip_proi=nn.Linear(16,len(D7_PROI_BINS),bias=False)
                 with torch.no_grad():
+                    self.skip_bg.weight[:,0]=0.0
+                    self.skip_bg.weight[D51_BG_BINS.index(5),0]=_gap(0.55,len(D51_BG_BINS))
                     self.skip_pbg.weight.zero_();self.skip_proi.weight.zero_()
-                    # Evidence-driven Val4 warm-start:
-                    # lo (T0..2 ref): keep clean Inter BG (p_bg=0, 0.65) + unlock ROI RDO (p_roi=1, 0.65)
-                    # hi (T3..5 leaf): prune BG MTT (p_bg=2, 0.60) + mild ROI unlock (p_roi=1, 0.55)
-                    self.skip_pbg.weight[D7_PBG_BINS.index(0),0]=_gap(0.65,len(D7_PBG_BINS))
-                    self.skip_proi.weight[D7_PROI_BINS.index(1),0]=_gap(0.65,len(D7_PROI_BINS))
-                    self.skip_pbg.weight[D7_PBG_BINS.index(2),8]=_gap(0.60,len(D7_PBG_BINS))
-                    self.skip_proi.weight[D7_PROI_BINS.index(1),8]=_gap(0.55,len(D7_PROI_BINS))
+                    # D7.1 warm-start (calibrated from Val4 Probe + D7 Update 5):
+                    # lo (T0..2 ref): clean Inter BG (p_bg=0, 0.70) + unlock ROI RDO (p_roi=1, 0.70)
+                    # hi (T3..5 leaf): prune BG MTT (p_bg=2, 0.70) + ROI unlock OFF (p_roi=0, 0.65)
+                    self.skip_pbg.weight[D7_PBG_BINS.index(0),0]=_gap(0.70,len(D7_PBG_BINS))
+                    self.skip_proi.weight[D7_PROI_BINS.index(1),0]=_gap(0.70,len(D7_PROI_BINS))
+                    self.skip_pbg.weight[D7_PBG_BINS.index(2),8]=_gap(0.70,len(D7_PBG_BINS))
+                    self.skip_proi.weight[D7_PROI_BINS.index(0),8]=_gap(0.65,len(D7_PROI_BINS))
         else:
             self.roi_head=nn.Linear(96,len(D51_ROI_BINS))
             self.bg_head=nn.Linear(96,len(D51_BG_BINS))

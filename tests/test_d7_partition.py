@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from vvcrl.config import (
-    W, H, FB, CTU, QG_NY, QG_NX, QG_N, D7_STATE, D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS,
+    W, H, FB, CTU, QG_NY, QG_NX, QG_N, D51B_STATE, D7_STATE, D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS,
     D7_PBG_BINS, D7_PROI_BINS, digest, resolve_ppo_config, resolve_reward_config,
 )
 from vvcrl.controls import qg64_partition_modes, qg64_ortho_action
@@ -103,19 +103,25 @@ class TestD7PartitionAndImportanceV2QG64(unittest.TestCase):
         out = model.evaluate(x, g, deterministic=True)
         act = out['actions'].numpy()
         self.assertEqual(act.shape, (2, 5))
-        # Verify evidence-driven temporal warm-start:
-        # lo (T0..2 ref): d_roi=-3, d_bg=4, gamma=1.0, p_bg=0, p_roi=1
+        # Verify D7.1 defaults vs untouched D5.1b defaults
+        self.assertAlmostEqual(resolve_reward_config(D7_STATE).rate_save_coef, 0.08)
+        self.assertAlmostEqual(resolve_ppo_config(D7_STATE).learning_rate, 1.5e-4)
+        self.assertAlmostEqual(resolve_reward_config(D51B_STATE).rate_save_coef, 0.025)
+        self.assertAlmostEqual(resolve_ppo_config(D51B_STATE).learning_rate, 3e-4)
+
+        # Verify D7.1 temporal warm-start:
+        # lo (T0..2 ref): d_roi=-3, d_bg=5, gamma=1.0, p_bg=0, p_roi=1
         self.assertEqual(D51_ROI_BINS[act[0, 0]], -3)
-        self.assertEqual(D51_BG_BINS[act[0, 1]], 4)
+        self.assertEqual(D51_BG_BINS[act[0, 1]], 5)
         self.assertEqual(D51_GAMMA_BINS[act[0, 2]], 1.0)
         self.assertEqual(D7_PBG_BINS[act[0, 3]], 0)
         self.assertEqual(D7_PROI_BINS[act[0, 4]], 1)
-        # hi (T3..5 leaf): d_roi=0, d_bg=6, gamma=1.0, p_bg=2, p_roi=1
+        # hi (T3..5 leaf): d_roi=0, d_bg=6, gamma=1.0, p_bg=2, p_roi=0
         self.assertEqual(D51_ROI_BINS[act[1, 0]], 0)
         self.assertEqual(D51_BG_BINS[act[1, 1]], 6)
         self.assertEqual(D51_GAMMA_BINS[act[1, 2]], 1.0)
         self.assertEqual(D7_PBG_BINS[act[1, 3]], 2)
-        self.assertEqual(D7_PROI_BINS[act[1, 4]], 1)
+        self.assertEqual(D7_PROI_BINS[act[1, 4]], 0)
 
         # Verify exact match between ActorCritic part_modes and controls.qg64_partition_modes
         for i in range(2):
