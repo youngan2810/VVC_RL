@@ -1,0 +1,16 @@
+Derived implementation: Puiching-Memory/RL-RC-DoT
+https://github.com/Puiching-Memory/RL-RC-DoT
+Pinned upstream commit: 04b4f5acc264a78e8abbc1dd622edcf67ae8636d
+The upstream project describes itself as an independent from-scratch reproduction,
+not the original NVIDIA/Technion implementation. Original authorship is retained.
+This branch modifies that implementation; README identifies the changes and
+unknown settings. No authors' weights/code release is implied.
+
+The pinned upstream tree did not include a standalone LICENSE file. This notice
+does not invent or grant a license for upstream content.
+
+x264 is an external dependency, pinned to 0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.
+Its source and linked libraries are subject to x264's own COPYING/GPL terms.
+Legacy YOLOv5 is external, pinned separately and subject to its own license.
+No third-party weights, compiled libraries, videos, figures or paper PDF are
+redistributed in this directory.
