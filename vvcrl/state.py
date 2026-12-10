@@ -1,6 +1,6 @@
 import math
 import numpy as np
-from .config import (W,H,CTU,NX,NY,QG_SIZE,QG_NY,QG_NX,FB,LEGACY_STATE,FEEDBACK_STATE,D5_STATE,is_d5,
+from .config import (W,H,CTU,NX,NY,QG_SIZE,QG_NY,QG_NX,FB,LEGACY_STATE,FEEDBACK_STATE,D5_STATE,is_d5,is_d72,
                      state_shape,uses_feedback,uses_online_budget,action_grid_size,grid_dims,
                      RewardConfig,ONLINE_REWARD,resolve_reward_config)
 from .locked.method import boxes_checked
@@ -39,7 +39,8 @@ class StateBuilder:
         self.importance_model=importance_model
         self.raw=np.memmap(source,dtype=np.uint8,mode='r',shape=(frames,FB))
         self.budget=rate*1000*frames/30
-        self.last_action=np.zeros((self.ny,self.nx),np.float32);self.last_bits=0;self.last_poc=0;self.used=0;self.k=0
+        self.last_action=np.zeros((self.ny,self.nx),np.float32);self.last_part_modes=np.zeros((self.ny,self.nx),np.float32)
+        self.last_bits=0;self.last_poc=0;self.used=0;self.k=0
 
     def _build_d5(self,event):
         p=event['poc']
@@ -66,7 +67,7 @@ class StateBuilder:
         y=y_u8.reshape(H,W).astype(np.float32)
         difference=np.abs(y-prev_y_u8.reshape(H,W).astype(np.float32))/219.0 if p else np.zeros_like(y)
         self.pending=(self.k,p,p_imp.copy(),qp_qg.copy())
-        x=np.stack([
+        x_planes=[
             p_imp,
             p_grad,
             qp_qg/63.0,
@@ -76,7 +77,10 @@ class StateBuilder:
             areas(QG_SIZE)/float(QG_SIZE**2),
             self.previous_qp/63.0,
             self.previous_response/63.0,
-        ]).astype(np.float32)
+        ]
+        if is_d72(self.state_version):
+            x_planes.append(self.last_part_modes/2.0)
+        x=np.stack(x_planes).astype(np.float32)
         onehot=[int(event['slice_type']==v) for v in (2,1,0)]
         cap=online_cap(self.budget,self.k,self.frames,self.reward_config)
         next_cap=online_cap(self.budget,self.k+1,self.frames,self.reward_config)
@@ -139,7 +143,7 @@ class StateBuilder:
         if x.shape!=(sc,NY,NX) or g.shape!=(gc,) or not np.isfinite(x).all() or not np.isfinite(g).all():raise ValueError('Bad state tensor')
         return x,g
 
-    def advance(self,event,deltas,outcome):
+    def advance(self,event,deltas,outcome,part_modes=None):
         if outcome['k']!=self.k or outcome['poc']!=event['poc'] or outcome['bits_total']!=self.used+outcome['bits']:raise ValueError('Outcome accounting mismatch')
         if uses_feedback(self.state_version):
             if self.pending is None or self.pending[:2]!=(self.k,event['poc']):raise ValueError('Feedback requires matching prior build')
@@ -172,5 +176,13 @@ class StateBuilder:
             self.last_action=ctu128_to_qg64(arr)
         else:
             raise ValueError('Unexpected delta shape in StateBuilder.advance')
+        if is_d72(self.state_version):
+            if part_modes is None:
+                self.last_part_modes=np.zeros((self.ny,self.nx),np.float32)
+            else:
+                pm_arr=np.asarray(part_modes,np.float32)
+                if pm_arr.size!=self.ny*self.nx or not np.isin(pm_arr,(-1,0,2)).all():
+                    raise ValueError('Invalid D7.2 part_modes in StateBuilder.advance')
+                self.last_part_modes=pm_arr.reshape(self.ny,self.nx).copy()
         self.last_bits=outcome['bits'];self.used=outcome['bits_total'];self.last_poc=event['poc'];self.k+=1
     def close(self):self.raw._mmap.close()

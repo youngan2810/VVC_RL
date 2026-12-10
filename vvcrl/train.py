@@ -4,7 +4,7 @@ import itertools,json,time,uuid,math,sys
 import numpy as np
 import torch
 from .config import (Profile,PPOConfig,RewardConfig,RATES,atomic_json,digest,LEGACY_STATE,CHECKPOINT_SCHEMA,
-                     D_STATES,D5_STATE,D51_STATE,is_d51,resolve_ppo_config,resolve_reward_config)
+                     D_STATES,D5_STATE,D51_STATE,is_d51,is_d72,resolve_ppo_config,resolve_reward_config)
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash,state_dict_hash
 from .ppo import PPO,policy_state_diagnostics
@@ -215,6 +215,8 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
             save_checkpoint(output/'checkpoints/best_validation.pt',model,ppo,prices,iteration,episodes,bind,best,seed)
         elif not rd_selection and report['eligible_checkpoint'] and score>best:
             best=score;save_checkpoint(output/'checkpoints/best_validation.pt',model,ppo,prices,iteration,episodes,bind,best,seed)
+        if is_d72(state_version):
+            save_checkpoint(output/'checkpoints'/f'val_update{iteration:06}.pt',model,ppo,prices,iteration,episodes,bind,best,seed)
         publish(False)
         return True
     try:

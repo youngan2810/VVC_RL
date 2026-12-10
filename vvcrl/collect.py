@@ -5,7 +5,7 @@ import hashlib,json,multiprocessing as mp,os,time
 import numpy as np
 import torch
 from .config import (Profile,RewardConfig,atomic_json,canonical,digest,LEGACY_STATE,D5_STATE,W,H,FB,
-                     UTILITY_SCHEMA,state_shape,NY,NX,grid_dims,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION)
+                     UTILITY_SCHEMA,state_shape,NY,NX,grid_dims,is_d72,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION)
 from .model import ActorCritic,model_hash
 from .data import DETECTOR_ID,open_detector,prepared_clip
 from .episode import run_episode,verified_result,cache_identity
@@ -44,7 +44,8 @@ def _worker(spec):
     if model_hash(model)!=spec['model_sha256']:raise ValueError('Collector checkpoint differs from parent')
     imp_model=None
     if spec.get('importance_checkpoint'):
-        imp_model,_=load_importance(spec['importance_checkpoint'],expected_sha256=spec.get('importance_sha256'),device='cpu')
+        imp_dev=spec['device'] if (is_d72(version) and str(spec.get('device','')).startswith('cuda') and torch.cuda.is_available()) else 'cpu'
+        imp_model,_=load_importance(spec['importance_checkpoint'],expected_sha256=spec.get('importance_sha256'),device=imp_dev)
     profile=Profile(**spec['profile']);detector=open_detector(spec['tools'],spec['device'])
     try:
         cache=Path(spec['output'])/'source_cache'/spec['device'].replace(':','_')

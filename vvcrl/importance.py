@@ -65,11 +65,12 @@ def luma_local_activity_qg64(y_u8):
     """Lightweight luma variance proxy on QG64 (5,8) used during Stage-1 offline training."""
     y=np.asarray(y_u8,np.float32).reshape(H,W)
     act=np.empty((QG_NY,QG_NX),np.float32)
-    for qy in range(QG_NY):
-        y0,y1=qy*QG_SIZE,min(H,(qy+1)*QG_SIZE)
-        for qx in range(QG_NX):
-            x0,x1=qx*QG_SIZE,min(W,(qx+1)*QG_SIZE)
-            act[qy,qx]=float(np.var(y[y0:y1,x0:x1]))
+    full_w=(W//QG_SIZE)*QG_SIZE
+    full_cols=W//QG_SIZE
+    blocks=y[:,:full_w].reshape(QG_NY,QG_SIZE,full_cols,QG_SIZE).transpose(0,2,1,3).copy()
+    act[:,:full_cols]=blocks.reshape(QG_NY,full_cols,-1).var(axis=-1)
+    if full_w<W:
+        act[:,full_cols]=y[:,full_w:].copy().reshape(QG_NY,-1).var(axis=-1)
     med=float(np.median(act))+1e-6
     return np.clip(np.log((act+1e-6)/med),-4.0,4.0)/4.0
 

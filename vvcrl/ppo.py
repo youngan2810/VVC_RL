@@ -2,7 +2,9 @@ from dataclasses import asdict
 from pathlib import Path
 import numpy as np
 import torch
-from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d51,is_d51b,is_d7,
+from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,
+                     is_d5,is_d51,is_d51b,is_d7,is_d72,
+                     D72_SKIP_LR_MULT,D72_CRITIC_LR_MULT,D72_TRUNK_WEIGHT_DECAY,
                      BUDGET_VALUE_SCALE,resolve_ppo_config,grid_dims,
                      uses_isolated_clipping,uses_disjoint_critic,uses_budget_offset)
 
@@ -101,7 +103,9 @@ def d5_head_diagnostics(out):
     """Per-head pre-update diagnostics for D5 (base, roi, bg), D5.1 (roi, bg, gamma), or D7 (+ p_bg, p_roi)."""
     result={}
     actions=out['factor_actions'].detach().cpu().numpy()
-    if 'pbg_logits' in out:
+    if 'part_logits' in out:
+        heads=(('roi','roi_logits'),('bg','bg_logits'),('part','part_logits'))
+    elif 'pbg_logits' in out:
         heads=(('roi','roi_logits'),('bg','bg_logits'),('gamma','gamma_logits'),('p_bg','pbg_logits'),('p_roi','proi_logits'))
     elif 'gamma_logits' in out:
         heads=(('roi','roi_logits'),('bg','bg_logits'),('gamma','gamma_logits'))
@@ -129,6 +133,14 @@ def policy_state_diagnostics(model,batch):
         return {**head_diagnostics(out),'joint':joint_diagnostics(out)}
 
 def diagnostic_groups(model):
+    if is_d72(model.state_version):
+        groups={'actor_spatial':model.spatial,'actor_global':model.global_net,'actor_trunk':model.actor,
+                'roi_head':model.roi_head,'bg_head':model.bg_head,'part_head':model.part_head,
+                'roi_head_lo':model.roi_head_lo,'bg_head_lo':model.bg_head_lo,'part_head_lo':model.part_head_lo,
+                'skip_roi':model.skip_roi,'skip_bg':model.skip_bg,'skip_part':model.skip_part,
+                'critic_spatial':model.critic_spatial,'critic_global':model.critic_global,
+                'value_head':model.critic,'auxiliary':model.auxiliary}
+        return {k:list(v.parameters()) for k,v in groups.items()}
     if is_d51(model.state_version):
         groups={'actor_spatial':model.spatial,'actor_global':model.global_net,'actor_trunk':model.actor,
                 'roi_head':model.roi_head,'bg_head':model.bg_head,'gamma_head':model.gamma_head,
@@ -160,6 +172,12 @@ def norm_of(grads):
 
 def residual_mechanics_ok(model,stats):
     """Check policy-loss signal and parameter change, not useful learning."""
+    if is_d72(model.state_version):
+        names=('roi_head','bg_head','part_head','roi_head_lo','bg_head_lo','part_head_lo','skip_roi','skip_bg','skip_part')
+        for name in names:
+            if not (stats['module_diagnostics'][name]['policy_loss_grad_norm_mean']>0 and
+                    stats['module_diagnostics'][name]['parameter_max_change']>0):return False
+        return True
     if is_d51(model.state_version):
         names=('roi_head','bg_head','gamma_head','skip_roi','skip_bg','skip_gamma')
         if is_d51b(model.state_version):names=(*names,'roi_head_lo','bg_head_lo','gamma_head_lo')
@@ -192,8 +210,19 @@ class PPO:
         # Separate Adam parameter groups have independent per-parameter moments.
         # D1 retains the original joint clipping to isolate representation;
         # D1-isolated and later variants use separate clipping budgets.
-        params=[{'params':ap,'name':'actor'},{'params':cp,'name':'critic'}] if self.isolated else model.parameters()
-        self.optimizer=torch.optim.Adam(params,lr=config.learning_rate)
+        if is_d72(model.state_version):
+            skip_p=model.actor_skip_parameters();trunk_p=model.actor_trunk_parameters()
+            if set(map(id,skip_p)) & set(map(id,trunk_p)) or set(map(id,skip_p+trunk_p))!=set(map(id,ap)):
+                raise ValueError('D7.2 skip/trunk actor parameter partition mismatch')
+            params=[
+                {'params':skip_p,'lr':config.learning_rate*D72_SKIP_LR_MULT,'weight_decay':0.0,'name':'actor_skip'},
+                {'params':trunk_p,'lr':config.learning_rate,'weight_decay':D72_TRUNK_WEIGHT_DECAY,'name':'actor_trunk'},
+                {'params':cp,'lr':config.learning_rate*D72_CRITIC_LR_MULT,'weight_decay':0.0,'name':'critic'},
+            ]
+            self.optimizer=torch.optim.AdamW(params,lr=config.learning_rate)
+        else:
+            params=[{'params':ap,'name':'actor'},{'params':cp,'name':'critic'}] if self.isolated else model.parameters()
+            self.optimizer=torch.optim.Adam(params,lr=config.learning_rate)
     def update(self,batch,diagnostics_path=None):
         c=self.config;m=self.model
         done_flags=np.asarray(batch['done'])
@@ -233,7 +262,7 @@ class PPO:
             value_error=float((replay['value']-torch.as_tensor(batch['value'])).abs().max())
             if is_d5(m.state_version):
                 learning['head_behavior_before_update']=d5_head_diagnostics(replay)
-                head_keys=('roi_logits','bg_logits','gamma_logits','pbg_logits','proi_logits') if is_d7(m.state_version) else (('roi_logits','bg_logits','gamma_logits') if is_d51(m.state_version) else ('base_logits','roi_logits','bg_logits'))
+                head_keys=('roi_logits','bg_logits','part_logits') if is_d72(m.state_version) else (('roi_logits','bg_logits','gamma_logits','pbg_logits','proi_logits') if is_d7(m.state_version) else (('roi_logits','bg_logits','gamma_logits') if is_d51(m.state_version) else ('base_logits','roi_logits','bg_logits')))
                 factor_probabilities=np.concatenate([replay[k].softmax(-1).cpu().numpy() for k in head_keys],axis=-1)
                 factor_actions=replay['factor_actions'].cpu().numpy()
                 factor_active=np.ones((len(x),len(head_keys)),dtype=bool)
@@ -271,7 +300,11 @@ class PPO:
                 returns_residual=residual_returns,advantage_monte_carlo=mc_advantage,
                 advantage_gae095=short_advantage)
         if not np.isfinite([replay_error,value_error]).all() or replay_error>2e-5 or value_error>2e-5:raise ValueError('Collector policy/value differs from optimizer before update')
-        if is_d51(m.state_version):
+        if is_d72(m.state_version):
+            actor_head_params=[m.roi_head.weight,m.bg_head.weight,m.part_head.weight,
+                               m.roi_head_lo.weight,m.bg_head_lo.weight,m.part_head_lo.weight,
+                               m.skip_roi.weight,m.skip_bg.weight,m.skip_part.weight]
+        elif is_d51(m.state_version):
             actor_head_params=[m.roi_head.weight,m.bg_head.weight,m.gamma_head.weight,m.skip_roi.weight,m.skip_bg.weight,m.skip_gamma.weight]
             if is_d51b(m.state_version):
                 actor_head_params+=[m.roi_head_lo.weight,m.bg_head_lo.weight,m.gamma_head_lo.weight]

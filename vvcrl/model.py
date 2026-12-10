@@ -3,9 +3,10 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
-                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,is_d5,is_d51,is_d51b,is_d7,BUDGET_VALUE_SCALE,
+                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,D72_STATE,
+                     is_d5,is_d51,is_d51b,is_d7,is_d72,BUDGET_VALUE_SCALE,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
-                     D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,
+                     D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,D72_BG_BINS,D72_PART_MODES,
                      uses_budget_offset,uses_disjoint_critic)
 
 class ActorCritic(nn.Module):
@@ -15,6 +16,9 @@ class ActorCritic(nn.Module):
         spatial_channels,global_channels=state_shape(state_version)
         if state_version==D5_STATE:
             self._init_d5(spatial_channels,global_channels)
+            return
+        if is_d72(state_version):
+            self._init_d72(spatial_channels,global_channels)
             return
         if is_d51(state_version):
             self._init_d51(spatial_channels,global_channels)
@@ -185,7 +189,71 @@ class ActorCritic(nn.Module):
             self.register_buffer('_d7_pbg',torch.tensor(D7_PBG_BINS,dtype=torch.long),persistent=False)
             self.register_buffer('_d7_proi',torch.tensor(D7_PROI_BINS,dtype=torch.long),persistent=False)
 
+    def _init_d72(self,spatial_channels,global_channels):
+        """D7.2 3-head split-temporal Autoregressive Actor: (d_roi, d_bg) -> Joint 4-mode Partition.
+
+        Eliminates redundant gamma head, adds d_bg=0 for high-rate/crowded scenes, exposes
+        temporal_layer & is_reference to linear skip heads, and uses soft ordinal warm-start
+        so skip heads can cleanly adapt across bitrates/scenes without MLP overfitting.
+        """
+        self.spatial=nn.Sequential(
+            nn.Conv2d(spatial_channels,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),
+            nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
+        self.global_net=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
+        ctx=32*2+64+spatial_channels*2+global_channels
+        self.actor=nn.Sequential(nn.Linear(ctx,96),nn.Tanh())
+        # Step 1: QP heads (lo: T0..2 ref, hi: T3..5)
+        self.roi_head=nn.Linear(96,len(D51_ROI_BINS))
+        self.bg_head=nn.Linear(96,len(D72_BG_BINS))
+        self.roi_head_lo=nn.Linear(96,len(D51_ROI_BINS))
+        self.bg_head_lo=nn.Linear(96,len(D72_BG_BINS))
+        # Step 2: Autoregressive Joint 4-mode Partition head conditioned on (h, d_roi/4, d_bg/6)
+        self.part_head=nn.Linear(98,len(D72_PART_MODES))
+        self.part_head_lo=nn.Linear(98,len(D72_PART_MODES))
+        for head in (self.roi_head,self.bg_head,self.roi_head_lo,self.bg_head_lo,self.part_head,self.part_head_lo):
+            nn.init.orthogonal_(head.weight,gain=.02);nn.init.zeros_(head.bias)
+        # Compact linear skips: f10 (lo+hi = 20) for QP, f12 (f10 + d_roi/4, d_bg/6; lo+hi = 24) for Partition
+        self.skip_roi=nn.Linear(20,len(D51_ROI_BINS),bias=False)
+        self.skip_bg=nn.Linear(20,len(D72_BG_BINS),bias=False)
+        self.skip_part=nn.Linear(24,len(D72_PART_MODES),bias=False)
+        with torch.no_grad():
+            self.skip_roi.weight.zero_();self.skip_bg.weight.zero_();self.skip_part.weight.zero_()
+            def _ordinal(bins,center,peak,slope):
+                return torch.tensor([max(0.0,peak-slope*abs(b-center)) for b in bins],dtype=torch.float32)
+            # Soft ordinal warm-start: starts at D7.1 operating point with gentle ~0.25-0.35 margin
+            self.skip_roi.weight[:,0]=_ordinal(D51_ROI_BINS,-3,0.70,0.35)
+            self.skip_bg.weight[:,0]=_ordinal(D72_BG_BINS,5,0.80,0.25)
+            self.skip_part.weight[:,0]=torch.tensor([0.15,0.45,0.0,0.10],dtype=torch.float32)
+            self.skip_roi.weight[:,10]=_ordinal(D51_ROI_BINS,0,0.80,0.35)
+            self.skip_bg.weight[:,10]=_ordinal(D72_BG_BINS,6,0.90,0.25)
+            self.skip_part.weight[:,12]=torch.tensor([0.15,0.0,0.45,0.0],dtype=torch.float32)
+        # Disjoint Critic & action-conditioned QG64 Auxiliary retention head
+        self.critic_spatial=nn.Sequential(
+            nn.Conv2d(spatial_channels,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),
+            nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
+        self.critic_global=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
+        self.critic=nn.Sequential(nn.Linear(32+64,64),nn.Tanh(),nn.Linear(64,1))
+        self.auxiliary=nn.Sequential(nn.Conv2d(98,32,1),nn.Tanh(),nn.Conv2d(32,1,1))
+        self.register_buffer('_d51_roi',torch.tensor(D51_ROI_BINS,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d72_bg',torch.tensor(D72_BG_BINS,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d72_part_bg',torch.tensor([m[0] for m in D72_PART_MODES],dtype=torch.long),persistent=False)
+        self.register_buffer('_d72_part_roi',torch.tensor([m[1] for m in D72_PART_MODES],dtype=torch.long),persistent=False)
+
+    def actor_skip_parameters(self):
+        if is_d72(self.state_version):
+            return [p for m in (self.skip_roi,self.skip_bg,self.skip_part) for p in m.parameters()]
+        return []
+
+    def actor_trunk_parameters(self):
+        if is_d72(self.state_version):
+            return [p for m in (self.spatial,self.global_net,self.actor,
+                                self.roi_head,self.bg_head,self.part_head,
+                                self.roi_head_lo,self.bg_head_lo,self.part_head_lo) for p in m.parameters()]
+        return self.actor_parameters()
+
     def actor_parameters(self):
+        if is_d72(self.state_version):
+            return self.actor_trunk_parameters()+self.actor_skip_parameters()
         if is_d7(self.state_version):
             return [p for m in (self.spatial,self.global_net,self.actor,
                                 self.roi_head,self.bg_head,self.gamma_head,self.pbg_head,self.proi_head,
@@ -369,9 +437,76 @@ class ActorCritic(nn.Module):
             'factor_actions':actions,'aux_logits':aux,
         }
 
+    def _evaluate_d72(self,x,g,actions=None,deterministic=False):
+        sc,gc=state_shape(D72_STATE)
+        if x.ndim!=4 or x.shape[1:]!=(sc,QG_NY,QG_NX) or g.shape!=(len(x),gc):raise ValueError('D7.2 state shape mismatch')
+        batch=len(x)
+        z=self.spatial(x);gz=self.global_net(g)
+        p_imp=x[:,0].clamp(0.0,1.0)
+        area=x[:,6].clamp_min(1e-8)
+        w_hi=(p_imp*area).reshape(batch,QG_N);w_lo=((1.0-p_imp)*area).reshape(batch,QG_N)
+        def wpool(feat,w):
+            f=feat.reshape(batch,feat.shape[1],QG_N)
+            return (f*w[:,None,:]).sum(-1)/w.sum(-1,keepdim=True).clamp_min(1e-8)
+        ctx=torch.cat([wpool(z,w_hi),wpool(z,w_lo),gz,wpool(x,w_hi),wpool(x,w_lo),g],dim=1)
+        h=self.actor(ctx)
+        low_t_ref=((g[:,6]<=2.5/7.0)&(g[:,7]>0.5)).to(g.dtype)
+        m_lo=low_t_ref[:,None];m_hi=1.0-m_lo
+        f10=torch.stack([torch.ones_like(low_t_ref),g[:,0],g[:,18],g[:,19],g[:,20],g[:,21],g[:,22],g[:,5],g[:,6],g[:,7]],dim=1)
+        s_qp=torch.cat([m_lo*f10,m_hi*f10],dim=1)
+        lr=m_lo*self.roi_head_lo(h)+m_hi*self.roi_head(h)+self.skip_roi(s_qp)
+        lg=m_lo*self.bg_head_lo(h)+m_hi*self.bg_head(h)+self.skip_bg(s_qp)
+        dr=Categorical(logits=lr);dg=Categorical(logits=lg)
+        if actions is None:
+            ir=lr.argmax(-1) if deterministic else dr.sample()
+            ig=lg.argmax(-1) if deterministic else dg.sample()
+        else:
+            if actions.dtype!=torch.long or actions.shape!=(batch,3):raise ValueError('D7.2 requires (B, 3) integer factor actions')
+            ir,ig,ipart=actions[:,0],actions[:,1],actions[:,2]
+            if ((ir<0)|(ir>=len(D51_ROI_BINS))|(ig<0)|(ig>=len(D72_BG_BINS))|(ipart<0)|(ipart>=len(D72_PART_MODES))).any():
+                raise ValueError('D7.2 factor action index out of range')
+        d_roi_1d=self._d51_roi.to(x.device)[ir]
+        d_bg_1d=self._d72_bg.to(x.device)[ig]
+        qp_cond=torch.stack([d_roi_1d/4.0,d_bg_1d/6.0],dim=1)
+        h_part=torch.cat([h,qp_cond],dim=1)
+        f12=torch.cat([f10,qp_cond],dim=1)
+        s_part=torch.cat([m_lo*f12,m_hi*f12],dim=1)
+        lpart=m_lo*self.part_head_lo(h_part)+m_hi*self.part_head(h_part)+self.skip_part(s_part)
+        dpart=Categorical(logits=lpart)
+        if actions is None:
+            ipart=lpart.argmax(-1) if deterministic else dpart.sample()
+            actions=torch.stack([ir,ig,ipart],dim=-1)
+        logp=dr.log_prob(ir)+dg.log_prob(ig)+dpart.log_prob(ipart)
+        # Partition entropy is conditional on the sampled/replayed QP pair,
+        # matching the requested three-head entropy regularizer (not an exact
+        # enumeration of the autoregressive joint distribution entropy).
+        ent_joint=dr.entropy()+dg.entropy()+dpart.entropy()
+        d_roi=d_roi_1d[:,None,None];d_bg=d_bg_1d[:,None,None]
+        deltas=torch.round(p_imp*d_roi+(1.0-p_imp)*d_bg).clamp(-4.0,6.0).to(torch.long).reshape(batch,QG_N)
+        p_bg_val=self._d72_part_bg.to(x.device)[ipart][:,None,None]
+        p_roi_val=self._d72_part_roi.to(x.device)[ipart][:,None,None]
+        pm=torch.zeros((batch,QG_NY,QG_NX),dtype=torch.long,device=x.device)
+        pm=torch.where(p_imp<D7_BG_THRESH,p_bg_val.expand_as(pm),pm)
+        pm=torch.where(p_imp>=D7_ROI_THRESH,-p_roi_val.expand_as(pm),pm)
+        part_modes=pm.reshape(batch,QG_N)
+        cz,cpool=self._features(x,g,self.critic_spatial,self.critic_global)
+        delta_map=(deltas.to(x.dtype)/6.0).reshape(batch,1,QG_NY,QG_NX)
+        part_map=(part_modes.to(x.dtype)/2.0).reshape(batch,1,QG_NY,QG_NX)
+        aux=self.auxiliary(torch.cat([cz,delta_map,part_map],dim=1)).squeeze(1)
+        value_residual=self.critic(cpool).squeeze(-1);value_offset=self.value_budget_offset(g)
+        return {
+            'actions':actions,'deltas':deltas,'part_modes':part_modes,'log_prob':logp,'value':value_residual+value_offset,
+            'value_residual':value_residual,'value_budget_offset':value_offset,
+            'entropy_joint':ent_joint,'entropy_mean':ent_joint/3.0,
+            'roi_logits':lr,'bg_logits':lg,'part_logits':lpart,
+            'factor_actions':actions,'aux_logits':aux,
+        }
+
     def evaluate(self,x,g,actions=None,deterministic=False):
         if self.state_version==D5_STATE:
             return self._evaluate_d5(x,g,actions,deterministic)
+        if is_d72(self.state_version):
+            return self._evaluate_d72(x,g,actions,deterministic)
         if is_d51(self.state_version):
             return self._evaluate_d51(x,g,actions,deterministic)
         z,pool=self.features(x,g);batch=len(x)

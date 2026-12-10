@@ -4,8 +4,8 @@ import hashlib,json,time,shutil,gzip
 import numpy as np
 from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
-                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,
-                     D7_PBG_BINS,D7_PROI_BINS,
+                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,is_d72,
+                     D7_PBG_BINS,D7_PROI_BINS,D72_PART_MODES,
                      BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
@@ -82,7 +82,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                     raise ValueError(f'Fixed control requires {n_cells} legal integer residuals in [{min_d},{max_d}]')
                 delta=requested.astype(np.int64).reshape(n_cells);actions=delta-min_d;lp=value=0.
             elif model is None:
-                delta=np.zeros(n_cells,np.int64);actions=(np.zeros(5,np.int64) if is_d7(state_version) else (np.zeros(3,np.int64) if is_d5(state_version) else np.full(n_cells,2,np.int64)));lp=value=0.
+                delta=np.zeros(n_cells,np.int64);actions=(np.zeros(3,np.int64) if is_d72(state_version) else (np.zeros(5,np.int64) if is_d7(state_version) else (np.zeros(3,np.int64) if is_d5(state_version) else np.full(n_cells,2,np.int64))));lp=value=0.
             else:
                 out=model.act(x,g,deterministic)
                 actions=out['actions']
@@ -158,7 +158,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
             if fb_enabled:record['native_feedback']={'poc':poc,'winning_qp':outcome['winning_qp'],'pre_action_ctu_qp':obs['qp']}
             records.append(record);by_poc[str(poc)]={'score':metrics['score'],'matched_iou_f1_v1':metrics['matched_iou_f1_v1'],'bits':outcome['bits']}
             for key,val in [('x',x),('g',g),('actions',actions),('log_prob',lp),('value',value),('reward',rew['train']),('done',k==profile.frames-1),('aux_target',aux_t),('aux_weight',aux_w)]:batch[key].append(val)
-            state.advance(obs,delta,outcome)
+            state.advance(obs,delta,outcome,part_modes=part_modes)
             if (k+1)%16==0:print('PICTURE_PROGRESS',split,k+1,'/',profile.frames,'poc',poc,'bits',outcome['bits_total'],flush=True)
         result=proc.finish();result['decoder_native_parity']=verify_decode(folder,decoder,profile.frames)
         result['action_audit']=audit_trace(folder);result.update(summary(records))
@@ -188,8 +188,12 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
         if is_d7(state_version) and model is not None:
             fa=np.asarray([r['factor_actions'] for r in records],np.int64)
             pm_all=np.concatenate([np.asarray(r['requested_part_modes'],np.int64) for r in records])
-            pbg_vals=np.asarray(D7_PBG_BINS,np.int64)[fa[:,3]]
-            proi_vals=np.asarray(D7_PROI_BINS,np.int64)[fa[:,4]]
+            if is_d72(state_version):
+                pbg_vals=np.asarray([m[0] for m in D72_PART_MODES],np.int64)[fa[:,2]]
+                proi_vals=np.asarray([m[1] for m in D72_PART_MODES],np.int64)[fa[:,2]]
+            else:
+                pbg_vals=np.asarray(D7_PBG_BINS,np.int64)[fa[:,3]]
+                proi_vals=np.asarray(D7_PROI_BINS,np.int64)[fa[:,4]]
             result['partition_action_diagnostics']={
                 'fraction_p_bg_on':float(np.mean(pbg_vals>0)),
                 'fraction_p_roi_on':float(np.mean(proi_vals>0)),
