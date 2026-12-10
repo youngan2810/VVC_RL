@@ -17,6 +17,13 @@ from vvcrl.train import save_checkpoint,load_checkpoint
 from vvcrl.reward import RatePrices,ProgressiveBudget,reward,clip_objective
 from vvcrl.collect import load_batches
 
+def _single_gpu_transport_fixture(spec):
+    # CPU-only transport probe: does not claim detector/native/GPU verification.
+    import os,time
+    start=time.monotonic();time.sleep(.02)
+    return {'pid':os.getpid(),'device':spec['device'],'seed':spec['seed'],
+            'video':spec['video'],'start':start,'end':time.monotonic()}
+
 class D72Contracts(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1);torch.manual_seed(72)
@@ -232,5 +239,44 @@ class D72Contracts(unittest.TestCase):
             stats=PPO(m).update(b)
             self.assertLess(stats["replay_logprob_error"],1e-6)
             self.assertTrue(residual_mechanics_ok(m,stats))
+
+    def test_single_gpu_collection_is_sequential_fresh_and_ordered(self):
+        import os
+        from vvcrl.collect import collect
+        specs=[dict(video=f'video{i}',rate=50,split='train',device=f'cuda:{i}',state_version=D72_STATE,seed=100+i) for i in range(2)]
+        original=[dict(s) for s in specs]
+        with patch.dict(os.environ,{'VVCRL_COLLECTOR_MODE':'single-gpu-sequential'}),patch('vvcrl.collect._worker',_single_gpu_transport_fixture):
+            rows=collect(specs)
+        self.assertEqual(specs,original)
+        self.assertEqual([r['seed'] for r in rows],[100,101])
+        self.assertEqual({r['device'] for r in rows},{'cuda:0'})
+        self.assertEqual(len({r['pid'] for r in rows}),2)
+        self.assertLessEqual(rows[0]['end'],rows[1]['start'])
+
+    def test_single_gpu_binding_and_gate_are_distinct(self):
+        import os
+        from vvcrl.gates import binding,required_checks,write_gate,require_gate
+        from vvcrl.config import Profile,collector_mode
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);binary=root/'binary';binary.write_bytes(b'fixture')
+            tools={k:str(binary) for k in ('encoder','vanilla','decoder')}
+            with patch('vvcrl.gates.fingerprint',return_value='fixture'):
+                with patch.dict(os.environ,{'VVCRL_COLLECTOR_MODE':'two-gpu'}):
+                    dual=binding(root,tools,Profile(),state_version=D72_STATE,clips_per_update=8)
+                with patch.dict(os.environ,{'VVCRL_COLLECTOR_MODE':'single-gpu-sequential'}):
+                    single=binding(root,tools,Profile(),state_version=D72_STATE,clips_per_update=8)
+                    self.assertEqual(collector_mode(D7_STATE),'two-gpu')
+            self.assertEqual(dual['workers'],2);self.assertNotIn('collector_execution',dual)
+            self.assertEqual(single['workers'],1)
+            self.assertIn('single_gpu_collectors',required_checks(single))
+            self.assertNotIn('two_gpu_collectors',required_checks(single))
+            for key in ('reward','ppo','profile','training_reward_protocol','validation_selection','clips_per_update'):
+                self.assertEqual(single[key],dual[key])
+            gate=root/'gate';gate.mkdir();proof=gate/'proof';proof.write_text('CPU unit fixture only')
+            write_gate(gate,single,{k:True for k in required_checks(single)},[proof])
+            require_gate(gate,single)
+            with self.assertRaises(RuntimeError):require_gate(gate,dual)
+            with patch.dict(os.environ,{'VVCRL_COLLECTOR_MODE':'invalid'}):
+                with self.assertRaises(ValueError):collector_mode(D72_STATE)
 
 if __name__=="__main__":unittest.main()

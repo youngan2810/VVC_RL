@@ -6,7 +6,7 @@ import torch
 from .config import (SCHEMA,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,
                      LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,D5_STATE,D51_STATE,
                      BUDGET_VALUE_SCALE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,
-                     D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,uses_budget_offset,uses_rd_selection)
+                     D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,uses_budget_offset,uses_rd_selection,collector_mode)
 from .data import DETECTOR_ID
 
 MANDATORY=('unit_contracts','rgb_protocol','native_noop_parity','all_five_integer_bins','spatial_mapping','actor_to_encoder',
@@ -25,6 +25,10 @@ def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,
     if type(clips_per_update) is not int or clips_per_update<2 or clips_per_update%2:raise ValueError('clips_per_update must be a positive even integer')
     result={'schema':SCHEMA,'task':TASK,'source_sha256':fingerprint(root),'profile':asdict(profile),'ppo':asdict(ppo_config),'train_schedule':train_schedule,'reward':asdict(reward_config),'detector':DETECTOR_ID,
       'binary_sha256':{k:digest(toolchain[k]) for k in ('encoder','vanilla','decoder')},'workers':workers,'environment':environment(),'state_version':state_version,'utility_schema':UTILITY_SCHEMA,'optimization_utility':reward_config.utility}
+    if collector_mode(state_version)=='single-gpu-sequential':
+        result['workers']=1
+        result['collector_execution']={'mode':'single-gpu-sequential','physical_devices':['cuda:0'],
+            'fresh_process_per_clip':True,'logical_collection_batch':2}
     if clips_per_update!=2:result['clips_per_update']=clips_per_update
     if dataset_mode!='mini':result['dataset_mode']=dataset_mode
     if importance_sha256 is not None:result['importance_sha256']=importance_sha256
@@ -48,7 +52,8 @@ def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,
         result['training_reward_protocol']=D5_REWARD_PROTOCOL
     return result
 def required_checks(bind):
-    return (*MANDATORY,*(('validation_gt_ap',) if 'validation_selection' in bind else ()),
+    mandatory=tuple('single_gpu_collectors' if k=='two_gpu_collectors' and bind.get('collector_execution',{}).get('mode')=='single-gpu-sequential' else k for k in MANDATORY)
+    return (*mandatory,*(('validation_gt_ap',) if 'validation_selection' in bind else ()),
             *(('training_gt_ap',) if 'training_reward_protocol' in bind else ()))
 
 def write_gate(folder,bind,checks,evidence):

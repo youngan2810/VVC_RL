@@ -5,7 +5,7 @@ import hashlib,json,multiprocessing as mp,os,time
 import numpy as np
 import torch
 from .config import (Profile,RewardConfig,atomic_json,canonical,digest,LEGACY_STATE,D5_STATE,W,H,FB,
-                     UTILITY_SCHEMA,state_shape,NY,NX,grid_dims,is_d72,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION)
+                     UTILITY_SCHEMA,state_shape,NY,NX,grid_dims,is_d72,collector_mode,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION)
 from .model import ActorCritic,model_hash
 from .data import DETECTOR_ID,open_detector,prepared_clip
 from .episode import run_episode,verified_result,cache_identity
@@ -99,9 +99,17 @@ def _worker(spec):
 def collect(specs):
     if not specs:raise ValueError('Empty collection')
     if len({(s['video'],s['rate'],s['split']) for s in specs})!=len(specs):raise ValueError('Concurrent duplicate anchor key')
-    if len({s['device'] for s in specs})!=len(specs):raise ValueError('One episode per device per batch is required')
+    modes={collector_mode(s.get('state_version',LEGACY_STATE)) for s in specs}
+    if len(modes)!=1:raise ValueError('Cannot mix collector execution profiles')
+    sequential=modes=={'single-gpu-sequential'}
+    if not sequential and len({s['device'] for s in specs})!=len(specs):
+        raise ValueError('One episode per device per batch is required')
+    # Keep logical clip order, seeds and one transition per picture unchanged.
+    # A fresh child per clip avoids detector/CUDA state leaking across episodes.
+    work=[dict(s,device='cuda:0') for s in specs] if sequential else specs
     ctx=mp.get_context('spawn')
-    with ctx.Pool(len(specs)) as pool:results=pool.map(_worker,specs)
+    with ctx.Pool(1 if sequential else len(specs),maxtasksperchild=1 if sequential else None) as pool:
+        results=pool.map(_worker,work,chunksize=1)
     if len({x['pid'] for x in results})!=len(specs):raise ValueError('Collectors were not independent processes')
     return results
 

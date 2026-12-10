@@ -1,5 +1,5 @@
 from dataclasses import dataclass, asdict
-import hashlib,json,math
+import hashlib,json,math,os
 from pathlib import Path
 
 SCHEMA='vvc-rl-qpa-ppo/3'
@@ -75,6 +75,14 @@ def is_d51(version):return version in D51_FAMILY
 def is_d51b(version):return version in (D51B_STATE,D7_STATE,D72_STATE)
 def is_d7(version):return version in (D7_STATE,D72_STATE)
 def is_d72(version):return version==D72_STATE
+
+def collector_mode(version):
+    # Opt-in execution profile; never alters the historical two-GPU contract.
+    if not is_d72(version):return 'two-gpu'
+    mode=os.environ.get('VVCRL_COLLECTOR_MODE','two-gpu')
+    if mode not in ('two-gpu','single-gpu-sequential'):
+        raise ValueError('Unknown VVCRL_COLLECTOR_MODE')
+    return mode
 def action_grid_size(version):return QG_SIZE if version in D5_FAMILY else CTU
 def grid_dims(version):return (QG_NY,QG_NX,QG_N) if version in D5_FAMILY else (NY,NX,N)
 def uses_online_budget(version):return version in ONLINE_STATES or version in D5_FAMILY

@@ -3,7 +3,7 @@ from pathlib import Path
 import json,subprocess,sys,time
 import numpy as np
 import torch
-from .config import Profile,PPOConfig,RewardConfig,atomic_json,digest,LEGACY_STATE,D5_STATE,D51_STATE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL
+from .config import Profile,PPOConfig,RewardConfig,atomic_json,digest,LEGACY_STATE,D5_STATE,D51_STATE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,collector_mode
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash
 from .ppo import PPO,residual_mechanics_ok
@@ -31,7 +31,13 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
             train_gt=training_ground_truth(input_root,profile.frames,dataset_mode=dataset_mode)
             atomic_json(output/'TRAINING_GT.json',train_gt)
         else:train_gt={}
-        if workers!=2 or not torch.cuda.is_available() or torch.cuda.device_count()<2:raise RuntimeError('Full Kaggle preflight requires two real CUDA collectors; CPU fixture cannot authorize training')
+        sequential=collector_mode(state_version)=='single-gpu-sequential'
+        required_gpus=1 if sequential else 2
+        if workers!=2 or not torch.cuda.is_available() or torch.cuda.device_count()<required_gpus:
+            raise RuntimeError(f'Preflight requires {required_gpus} real CUDA GPU(s); CPU fixtures cannot authorize training')
+        for device in range(required_gpus):
+            probe=torch.ones(16,device=f'cuda:{device}')
+            if float((probe+probe).sum().cpu())!=32.:raise RuntimeError('CUDA arithmetic probe failed')
         unit=output/'unit_contracts.log'
         with unit.open('wb') as f:subprocess.run([sys.executable,'-m','unittest','discover','-s',str(root/'tests'),'-p','test_*.py'],cwd=root,stdout=f,stderr=subprocess.STDOUT,check=True)
         log=unit.read_text(errors='replace')
@@ -55,8 +61,14 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
               training_gt=train_gt.get(v) if split=='train' else None,importance_checkpoint=str(importance_checkpoint) if importance_checkpoint else None,
               importance_sha256=imp_sha,dataset_mode=dataset_mode) for i,v in enumerate(videos)]
         train=collect(specs(catalog.selected['train'][:2],'train',snapshot,model,'mechanical_train'))
-        if {r['device'] for r in train}!={'cuda:0','cuda:1'} or len({r['pid'] for r in train})!=2:raise ValueError('Two-GPU collection contract failed')
-        checks['two_gpu_collectors']=True;checks['real_train_rollout']=True
+        wanted_devices={'cuda:0'} if sequential else {'cuda:0','cuda:1'}
+        if {r['device'] for r in train}!=wanted_devices or len({r['pid'] for r in train})!=2:
+            raise ValueError('Independent real-GPU collector contract failed')
+        checks['single_gpu_collectors' if sequential else 'two_gpu_collectors']=True
+        checks['real_train_rollout']=True
+        atomic_json(output/'COLLECTOR_EXECUTION.json',{'mode':collector_mode(state_version),
+            'devices':sorted(wanted_devices),'collector_pids':[r['pid'] for r in train],
+            'clips':2,'sequential':sequential,'real_cuda_arithmetic_passed':True})
         before=model_hash(model);batch=load_batches(train,expected_split='train',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=before);stats=ppo.update(batch,diagnostics_path=output/'MECHANICAL_SIGNALS.npz')
         checks['logprob_value_replay']=stats['replay_logprob_error']<=2e-5 and stats['replay_value_error']<=2e-5
         # Entropy alone can change Actor weights: require a nonzero policy-loss
