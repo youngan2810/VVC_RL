@@ -4,10 +4,11 @@ import os,subprocess
 import numpy as np
 import torch
 from .config import (Profile,FB,W,H,QG_SIZE,QG_N,atomic_json,digest,LEGACY_STATE,FEEDBACK_STATE,
-                     RewardConfig,D1_STATE,D2_STATE,D3_STATE,D5_STATE,COMBINED_REWARD,ONLINE_REWARD,D5_REWARD,D5_RATE_SAVE_COEF)
+                     RewardConfig,D1_STATE,D2_STATE,D3_STATE,D5_STATE,D8_STATE,COMBINED_REWARD,ONLINE_REWARD,
+                     D5_REWARD,D51B_REWARD,D5_RATE_SAVE_COEF,D8_RATE_SAVE_COEF)
 from .episode import run_episode
 from .model import ActorCritic,model_hash
-from .ppo import PPO
+from .ppo import PPO,residual_mechanics_ok
 from .controls import roi_action
 
 class FixtureDetector:
@@ -115,6 +116,25 @@ def run_smoke(toolchain,output):
             raise ValueError('D5 native QG64 PPO mechanics failed')
         results[D5_STATE]=res5
         atomic_json(root/D5_STATE/'MECHANICS_ONLY.json',{'training_ready':False,'synthetic_only':True,'stats':stats5})
+    # Verify D8 Per-GOP 3-Action (QP + Partition + In-Loop Filter) native path & PPO update
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(721);m8=ActorCritic(D8_STATE);prof64=Profile(frames=64)
+        src64=root/'fixture64.yuv';boxes64=fixture(src64,frames=64)
+        from .config import D51B_REWARD_PROTOCOL
+        syn64_frames=[{'image_id':k+1,'video_id':'fixture','poc':k,'boxes':[b[:4] for b in boxes64[k]]} for k in range(0,prof64.frames,6)]
+        syn64={'protocol':D51B_REWARD_PROTOCOL,'frames':syn64_frames,'gt_sha256':hashlib.sha256(canonical(syn64_frames).encode()).hexdigest()}
+        cfg8=RewardConfig(D51B_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
+        anc8,_=run_episode(encoder=toolchain['encoder'],decoder=toolchain['decoder'],source=src64,boxes=boxes64,detector=detector,detector_identity=identity,
+            profile=prof64,rate=120,folder=root/'d8_anchor',deterministic=True,split='train',state_version=D8_STATE,reward_config=cfg8,training_gt=syn64)
+        res8,batch8=run_episode(encoder=toolchain['encoder'],decoder=toolchain['decoder'],source=src64,boxes=boxes64,detector=detector,detector_identity=identity,
+            profile=prof64,rate=120,folder=root/'d8_ppo_mechanics',model=m8,anchor=anc8,split='train',state_version=D8_STATE,reward_config=cfg8,training_gt=syn64)
+        if batch8['x'].shape[0]!=2 or res8['reward_identity_error']>1e-10 or res8['value_budget_identity_error']>2e-5:
+            raise ValueError('D8 Per-GOP rollout/identity check failed')
+        before8=model_hash(m8);stats8=PPO(m8).update(batch8)
+        if model_hash(m8)==before8 or not residual_mechanics_ok(m8,stats8):
+            raise ValueError('D8 native Per-GOP 3-Action PPO mechanics failed')
+        results[D8_STATE]=res8
+        atomic_json(root/D8_STATE/'MECHANICS_ONLY.json',{'training_ready':False,'synthetic_only':True,'stats':stats8})
     summary={'status':'PASS_NATIVE_MECHANICS_ONLY','synthetic_only':True,'training_ready':False,
       'checks':{'native_noop_parity':True,'all_five_integer_bins':True,'spatial_mapping':True,'actor_to_encoder':True,'au_bit_accounting':True,'independent_decode':True,'live_state_causality':True},
       'cases':{n:{k:r[k] for k in ('bits','actual_kbps','psnr_y_10bit','bitstream_sha256','decoder_native_parity','action_audit')} for n,r in results.items()}}

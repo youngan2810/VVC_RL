@@ -58,6 +58,14 @@ def rollout_summary(rows):
             'fraction_p_roi_on':float(np.mean([d['fraction_p_roi_on'] for d in p_diags])),
             'joint_mode_fractions':{k:float(np.mean([d['joint_mode_fractions'][k] for d in p_diags])) for k in p_diags[0]['joint_mode_fractions']},
         }
+    f_diags=[r['filter_action_diagnostics'] for r in results if 'filter_action_diagnostics' in r]
+    if f_diags:
+        out['filter_action_summary']={
+            'filt_lo_fractions':{k:float(np.mean([d['filt_lo_fractions'][k] for d in f_diags])) for k in f_diags[0]['filt_lo_fractions']},
+            'filt_hi_fractions':{k:float(np.mean([d['filt_hi_fractions'][k] for d in f_diags])) for k in f_diags[0]['filt_hi_fractions']},
+            'joint_filter_fractions':{k:float(np.mean([d['joint_filter_fractions'][k] for d in f_diags])) for k in f_diags[0]['joint_filter_fractions']},
+            'mean_qp_bins':{k:float(np.mean([d['mean_qp_bins'][k] for d in f_diags])) for k in f_diags[0]['mean_qp_bins']},
+        }
     return out
 
 
@@ -131,6 +139,14 @@ def rd_validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
             'fraction_p_bg_on':float(np.mean([d['fraction_p_bg_on'] for d in p_diags])),
             'fraction_p_roi_on':float(np.mean([d['fraction_p_roi_on'] for d in p_diags])),
             'joint_mode_fractions':{k:float(np.mean([d['joint_mode_fractions'][k] for d in p_diags])) for k in p_diags[0]['joint_mode_fractions']},
+        }
+    f_diags=[x['result']['filter_action_diagnostics'] for x in rows if 'filter_action_diagnostics' in x['result']]
+    if f_diags:
+        report['filter_action_summary']={
+            'filt_lo_fractions':{k:float(np.mean([d['filt_lo_fractions'][k] for d in f_diags])) for k in f_diags[0]['filt_lo_fractions']},
+            'filt_hi_fractions':{k:float(np.mean([d['filt_hi_fractions'][k] for d in f_diags])) for k in f_diags[0]['filt_hi_fractions']},
+            'joint_filter_fractions':{k:float(np.mean([d['joint_filter_fractions'][k] for d in f_diags])) for k in f_diags[0]['joint_filter_fractions']},
+            'mean_qp_bins':{k:float(np.mean([d['mean_qp_bins'][k] for d in f_diags])) for k in f_diags[0]['mean_qp_bins']},
         }
     return report
 

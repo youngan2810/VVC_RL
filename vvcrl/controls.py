@@ -132,3 +132,38 @@ def d71_base_controls(p_imp,temporal_layer,reference=True):
         deltas=qg64_ortho_action(p_imp,0,6,1.0)
         part_modes=qg64_partition_modes(p_imp,p_bg=2,p_roi=0,gamma=1.0)
     return deltas,part_modes
+
+def d8_filter_dict(filt_code):
+    """Map D8 filter action code {0: default, 1: alf_off, 2: alf_sao_off} to native filter_action dict."""
+    code=int(filt_code)
+    if code==0:return {'alf_disable':0,'sao_mode':0}
+    if code==1:return {'alf_disable':1,'sao_mode':0}
+    if code==2:return {'alf_disable':1,'sao_mode':2}
+    raise ValueError(f'Invalid D8 filter code={code}; expected 0, 1, or 2')
+
+def d8_frame_controls(actions_7,p_imp,temporal_layer,reference=True):
+    """Decode D8 7-head Per-GOP integer indices into frame-level (deltas[40], part_modes[40], filter_action).
+
+    - actions_7 = (i_roi_lo, i_bg_lo, i_bg_hi, i_proi_lo, i_pbg_hi, i_filt_lo, i_filt_hi)
+    - QP + Partition tier split: lo = (T0..T2 and reference), hi = (T3..T5 or non-ref)
+    - In-Loop Filter tier split: lo = T0 CRA anchor, hi = T1..T5
+    """
+    from .config import D8_ROI_LO_BINS,D8_BG_LO_BINS,D8_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS
+    a=np.asarray(actions_7,np.int64).ravel()
+    if a.size!=7:raise ValueError(f'Expected 7 D8 factor indices, got {a.size}')
+    d_roi_lo=D8_ROI_LO_BINS[int(a[0])]
+    d_bg_lo=D8_BG_LO_BINS[int(a[1])]
+    d_bg_hi=D8_BG_HI_BINS[int(a[2])]
+    p_roi_lo=D8_PROI_LO_BINS[int(a[3])]
+    p_bg_hi=D8_PBG_HI_BINS[int(a[4])]
+    f_lo=D8_FILT_BINS[int(a[5])]
+    f_hi=D8_FILT_BINS[int(a[6])]
+    t=int(temporal_layer)
+    if t<=2 and bool(reference):
+        deltas=qg64_ortho_action(p_imp,d_roi_lo,d_bg_lo,1.0)
+        part_modes=qg64_partition_modes(p_imp,p_bg=0,p_roi=p_roi_lo,gamma=1.0)
+    else:
+        deltas=qg64_ortho_action(p_imp,0,d_bg_hi,1.0)
+        part_modes=qg64_partition_modes(p_imp,p_bg=p_bg_hi,p_roi=0,gamma=1.0)
+    filter_action=d8_filter_dict(f_lo if t==0 else f_hi)
+    return deltas,part_modes,filter_action

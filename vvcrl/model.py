@@ -3,9 +3,10 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
-                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,is_d5,is_d51,is_d51b,is_d7,BUDGET_VALUE_SCALE,
+                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,D8_STATE,is_d5,is_d51,is_d51b,is_d7,is_d8,BUDGET_VALUE_SCALE,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
                      D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,
+                     D8_ROI_LO_BINS,D8_BG_LO_BINS,D8_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,
                      uses_budget_offset,uses_disjoint_critic)
 
 class ActorCritic(nn.Module):
@@ -15,6 +16,9 @@ class ActorCritic(nn.Module):
         spatial_channels,global_channels=state_shape(state_version)
         if state_version==D5_STATE:
             self._init_d5(spatial_channels,global_channels)
+            return
+        if is_d8(state_version):
+            self._init_d8(spatial_channels,global_channels)
             return
         if is_d51(state_version):
             self._init_d51(spatial_channels,global_channels)
@@ -185,7 +189,50 @@ class ActorCritic(nn.Module):
             self.register_buffer('_d7_pbg',torch.tensor(D7_PBG_BINS,dtype=torch.long),persistent=False)
             self.register_buffer('_d7_proi',torch.tensor(D7_PROI_BINS,dtype=torch.long),persistent=False)
 
+    def _init_d8(self,spatial_channels,global_channels):
+        """D8 Per-GOP Joint 3-Action Actor (QP + Partition + In-Loop Filter) + disjoint Critic/Aux."""
+        self.spatial=nn.Sequential(
+            nn.Conv2d(spatial_channels,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),
+            nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
+        self.global_net=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
+        ctx=32*2+64+spatial_channels*2+global_channels
+        self.actor=nn.Sequential(nn.Linear(ctx,96),nn.Tanh())
+        self._d8_head_specs=(
+            ('roi_lo',D8_ROI_LO_BINS,-3,0.55),
+            ('bg_lo',D8_BG_LO_BINS,5,0.55),
+            ('bg_hi',D8_BG_HI_BINS,6,0.55),
+            ('proi_lo',D8_PROI_LO_BINS,1,0.60),
+            ('pbg_hi',D8_PBG_HI_BINS,2,0.60),
+            ('filt_lo',D8_FILT_BINS,1,0.55),
+            ('filt_hi',D8_FILT_BINS,1,0.55),
+        )
+        def _gap(p,k):return math.log((p/(1.0-p))*(k-1))
+        for name,bins,ws_val,ws_prob in self._d8_head_specs:
+            h_lin=nn.Linear(96,len(bins))
+            nn.init.orthogonal_(h_lin.weight,gain=.05);nn.init.zeros_(h_lin.bias)
+            setattr(self,f'd8_{name}_head',h_lin)
+            s_lin=nn.Linear(7,len(bins),bias=False)
+            with torch.no_grad():
+                s_lin.weight.zero_()
+                s_lin.weight[bins.index(ws_val),0]=_gap(ws_prob,len(bins))
+            setattr(self,f'd8_skip_{name}',s_lin)
+        self.critic_spatial=nn.Sequential(
+            nn.Conv2d(spatial_channels,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),
+            nn.Conv2d(32,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh())
+        self.critic_global=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
+        self.critic=nn.Sequential(nn.Linear(32+64,64),nn.Tanh(),nn.Linear(64,1))
+        self.auxiliary=nn.Sequential(nn.Conv2d(98,32,1),nn.Tanh(),nn.Conv2d(32,1,1))
+        self.register_buffer('_d8_roi_lo',torch.tensor(D8_ROI_LO_BINS,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d8_bg_lo',torch.tensor(D8_BG_LO_BINS,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d8_bg_hi',torch.tensor(D8_BG_HI_BINS,dtype=torch.float32),persistent=False)
+
     def actor_parameters(self):
+        if is_d8(self.state_version):
+            mods=[self.spatial,self.global_net,self.actor]
+            for name,_,_,_ in self._d8_head_specs:
+                mods.append(getattr(self,f'd8_{name}_head'))
+                mods.append(getattr(self,f'd8_skip_{name}'))
+            return [p for m in mods for p in m.parameters()]
         if is_d7(self.state_version):
             return [p for m in (self.spatial,self.global_net,self.actor,
                                 self.roi_head,self.bg_head,self.gamma_head,self.pbg_head,self.proi_head,
@@ -369,9 +416,68 @@ class ActorCritic(nn.Module):
             'factor_actions':actions,'aux_logits':aux,
         }
 
+    def _evaluate_d8(self,x,g,actions=None,deterministic=False):
+        sc,gc=state_shape(D8_STATE)
+        if x.ndim!=4 or x.shape[1:]!=(sc,QG_NY,QG_NX) or g.shape!=(len(x),gc):raise ValueError('D8 state shape mismatch')
+        batch=len(x)
+        z=self.spatial(x);gz=self.global_net(g)
+        p_imp=x[:,0].clamp(0.0,1.0)
+        area=x[:,6].clamp_min(1e-8)
+        w_hi=(p_imp*area).reshape(batch,QG_N);w_lo=((1.0-p_imp)*area).reshape(batch,QG_N)
+        def wpool(feat,w):
+            f=feat.reshape(batch,feat.shape[1],QG_N)
+            return (f*w[:,None,:]).sum(-1)/w.sum(-1,keepdim=True).clamp_min(1e-8)
+        ctx=torch.cat([wpool(z,w_hi),wpool(z,w_lo),gz,wpool(x,w_hi),wpool(x,w_lo),g],dim=1)
+        h=self.actor(ctx)
+        # 7 zero-centered, non-collinear GOP-start skip features (no constant TL/ref/slice_type cols)
+        s_ctrl=torch.stack([
+            torch.ones_like(g[:,0]),
+            g[:,0],
+            ((g[:,5]-0.50)*4.0).clamp(-3.0,3.0),
+            (g[:,18]*4.0).clamp(-2.0,2.0),
+            g[:,19].clamp(-1.0,1.0),
+            ((g[:,20]-0.25)*3.0).clamp(-2.0,2.0),
+            ((g[:,22]-0.30)*3.0).clamp(-2.0,2.0),
+        ],dim=1)
+        logits_map={};dists=[]
+        for name,bins,_,_ in self._d8_head_specs:
+            lg=getattr(self,f'd8_skip_{name}')(s_ctrl)+0.5*torch.tanh(getattr(self,f'd8_{name}_head')(h))
+            logits_map[name]=lg
+            dists.append((name,len(bins),lg,Categorical(logits=lg)))
+        if actions is None:
+            chosen=[lg.argmax(-1) if deterministic else d.sample() for _,_,lg,d in dists]
+            actions=torch.stack(chosen,dim=-1)
+        else:
+            if actions.dtype!=torch.long or actions.shape!=(batch,7):raise ValueError('D8 requires (B, 7) integer factor actions')
+            chosen=[actions[:,i] for i in range(7)]
+            for idx,(name,nbins,_,_) in enumerate(dists):
+                if ((chosen[idx]<0)|(chosen[idx]>=nbins)).any():
+                    raise ValueError(f'D8 factor action index out of range for {name}')
+        logp=sum(d.log_prob(c) for (_,_,_,d),c in zip(dists,chosen))
+        ent_joint=sum(d.entropy() for _,_,_,d in dists)
+        d_roi_lo=self._d8_roi_lo.to(x.device)[chosen[0]][:,None,None]
+        d_bg_lo=self._d8_bg_lo.to(x.device)[chosen[1]][:,None,None]
+        d_bg_hi=self._d8_bg_hi.to(x.device)[chosen[2]][:,None,None]
+        deltas_lo=torch.round(p_imp*d_roi_lo+(1.0-p_imp)*d_bg_lo).clamp(-4.0,6.0)
+        deltas_hi=torch.round((1.0-p_imp)*d_bg_hi).clamp(-4.0,6.0)
+        cz,cpool=self._features(x,g,self.critic_spatial,self.critic_global)
+        aux=self.auxiliary(torch.cat([cz,(deltas_lo/6.0).unsqueeze(1),(deltas_hi/6.0).unsqueeze(1)],dim=1)).squeeze(1)
+        value_residual=self.critic(cpool).squeeze(-1);value_offset=self.value_budget_offset(g)
+        out={
+            'actions':actions,'log_prob':logp,'value':value_residual+value_offset,
+            'value_residual':value_residual,'value_budget_offset':value_offset,
+            'entropy_joint':ent_joint,'entropy_mean':ent_joint/7.0,
+            'factor_actions':actions,'aux_logits':aux,
+        }
+        for name,lg in logits_map.items():
+            out[f'{name}_logits']=lg
+        return out
+
     def evaluate(self,x,g,actions=None,deterministic=False):
         if self.state_version==D5_STATE:
             return self._evaluate_d5(x,g,actions,deterministic)
+        if is_d8(self.state_version):
+            return self._evaluate_d8(x,g,actions,deterministic)
         if is_d51(self.state_version):
             return self._evaluate_d51(x,g,actions,deterministic)
         z,pool=self.features(x,g);batch=len(x)

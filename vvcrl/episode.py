@@ -4,12 +4,13 @@ import hashlib,json,time,shutil,gzip
 import numpy as np
 from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
-                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,
-                     D7_PBG_BINS,D7_PROI_BINS,
+                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,is_d8,is_pergop,
+                     D7_PBG_BINS,D7_PROI_BINS,D8_ROI_LO_BINS,D8_BG_LO_BINS,D8_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,
                      BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
 from .state import StateBuilder
+from .controls import d8_frame_controls
 from .metrics import task,summary,gt_multi_iou_f1,gt_gop_ap50_95
 from .reward import reward,clip_objective,ProgressiveBudget
 from .model import model_hash
@@ -67,16 +68,42 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     before=model_hash(model) if model is not None else None
     fb_enabled=uses_feedback(state_version) and (model is not None or grid==action_grid_size(state_version))
     state_ver_env=state_version if (model is not None or grid==action_grid_size(state_version)) else LEGACY_STATE
+    pergop=is_pergop(state_version)
+    filter_enabled=is_d8(state_version) and model is not None
     state=StateBuilder(source,boxes,profile.frames,rate,price,state_ver_env,reward_config,importance_model=importance_model)
-    try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=fb_enabled,action_grid=grid)
+    try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=fb_enabled,action_grid=grid,**({'enable_filter':True} if filter_enabled else {}))
     except BaseException:state.close();raise
     batch={k:[] for k in ('x','g','actions','log_prob','value','reward','done','aux_target','aux_weight')};records=[];by_poc={};occupancies=[];timing={'state':0.,'decision':0.,'encode_handshake':0.,'decoded_detector':0.}
     n_gops=profile.frames//profile.gop;gop_scores=[[] for _ in range(n_gops)];gop_ap_pairs=[[] for _ in range(n_gops)];by_gop={}
+    gop_state=None
     try:
         for k in range(profile.frames):
             obs=proc.observation();started=time.perf_counter();x,g=state.build(obs);poc=obs['poc'];occupancies.append(x[0].ravel().copy());timing['state']+=time.perf_counter()-started;started=time.perf_counter()
-            part_modes=None
-            if fixed is not None:
+            part_modes=None;filter_action=None
+            if pergop:
+                if k%profile.gop==0:
+                    if fixed is not None:
+                        raise ValueError('Per-GOP state_version does not support per-frame fixed delta lambda')
+                    elif model is None:
+                        gop_actions=np.zeros(7,np.int64);lp=value=val_res=val_off=ent=0.0
+                    else:
+                        gop_out=model.act(x,g,deterministic)
+                        gop_actions=gop_out['actions']
+                        lp=float(gop_out['log_prob']);value=float(gop_out['value'])
+                        val_res=float(gop_out['value_residual']);val_off=float(gop_out['value_budget_offset'])
+                        ent=float(gop_out['entropy_mean'])
+                    gop_state={
+                        'x':x.copy(),'g':g.copy(),'actions':gop_actions.copy(),'log_prob':lp,'value':value,
+                        'value_residual':val_res,'value_budget_offset':val_off,'entropy_mean':ent,
+                        'reward':0.0,'aux_num':np.zeros((QG_NY,QG_NX),np.float32),
+                        'aux_den':np.zeros((QG_NY,QG_NX),np.float32),
+                    }
+                actions=gop_state['actions'];lp=gop_state['log_prob'];value=gop_state['value']
+                if model is None:
+                    delta=np.zeros(n_cells,np.int64)
+                else:
+                    delta,part_modes,filter_action=d8_frame_controls(actions,x[0],obs['temporal_layer'],obs['reference'])
+            elif fixed is not None:
                 requested=np.asarray(fixed(obs))
                 if requested.size!=n_cells or requested.dtype.kind not in 'iu' or (requested<min_d).any() or (requested>max_d).any():
                     raise ValueError(f'Fixed control requires {n_cells} legal integer residuals in [{min_d},{max_d}]')
@@ -89,7 +116,12 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                 delta=out['deltas'] if is_d5(state_version) else (actions-2)
                 part_modes=out.get('part_modes')
                 lp=float(out['log_prob']);value=float(out['value'])
-            timing['decision']+=time.perf_counter()-started;started=time.perf_counter();outcome,recon=(proc.step(delta,part_modes=part_modes) if part_modes is not None else proc.step(delta));timing['encode_handshake']+=time.perf_counter()-started
+            timing['decision']+=time.perf_counter()-started;started=time.perf_counter()
+            step_kw={}
+            if part_modes is not None:step_kw['part_modes']=part_modes
+            if filter_action is not None:step_kw['filter_action']=filter_action
+            outcome,recon=proc.step(delta,**step_kw)
+            timing['encode_handshake']+=time.perf_counter()-started
             started=time.perf_counter();yuv8=np.minimum(255,(recon.astype(np.uint32)+2)>>2).astype(np.uint8);pred=detector(yuv8);timing['decoded_detector']+=time.perf_counter()-started;metrics=task(boxes[poc],pred)
             aux_t=metrics['aux_target'];aux_w=metrics['aux_weight']
             if is_d5(state_version):
@@ -137,27 +169,43 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
               anchor_total_bits=(anchor['bits'] if anchor is not None else outcome['bits_total']) if k==profile.frames-1 else None,progress=context,gop_weight=gop_weight)
             ref=state.raw[poc,:W*H].astype(np.float64)*4;mse=float(np.mean((recon[:W*H].astype(np.float64)-ref)**2))
             record={k:metrics[k] for k in ('score','matched_iou_f1_v1','legacy_f1','tp','fp','fn')}
-            record.update(k=k,poc=poc,bits=outcome['bits'],bits_total=outcome['bits_total'],reward=rew,
+            record.update(k=k,poc=poc,temporal_layer=int(obs['temporal_layer']),bits=outcome['bits'],bits_total=outcome['bits_total'],reward=rew,
               source_boxes=np.asarray(boxes[poc]).tolist(),decoded_boxes=np.asarray(pred).tolist(),requested_delta=delta.tolist(),actions=actions.tolist(),
               state_sha256=hashlib.sha256(x.tobytes()+g.tobytes()).hexdigest(),mse_y_10bit=mse,reconstruction_sha256=hashlib.sha256(recon.tobytes()).hexdigest())
             if model is not None:
-                rec_extra=dict(log_probability=lp,value=value,entropy_mean=float(out['entropy_mean']))
+                rec_extra=dict(log_probability=lp,value=value,entropy_mean=gop_state['entropy_mean'] if pergop else float(out['entropy_mean']))
                 if is_d5(state_version):
-                    rec_extra['factor_actions']=out['factor_actions'].tolist()
+                    rec_extra['factor_actions']=actions.tolist() if pergop else out['factor_actions'].tolist()
                     if part_modes is not None:rec_extra['requested_part_modes']=part_modes.tolist()
+                    if filter_action is not None:rec_extra['requested_filter_action']=filter_action
                 else:
                     rec_extra['logits']=out['logits'].tolist()
                 record.update(**rec_extra)
-                if uses_budget_offset(state_version):
+                if uses_budget_offset(state_version) and (not pergop or k%profile.gop==0):
                     expected_offset=reward_scale*price*rew['previous_excess_bits']/state.budget
-                    value_offset=float(out['value_budget_offset'])
+                    value_offset=gop_state['value_budget_offset'] if pergop else float(out['value_budget_offset'])
+                    value_residual=gop_state['value_residual'] if pergop else float(out['value_residual'])
                     if not np.isclose(value_offset,expected_offset,rtol=2e-6,atol=2e-5):
                         raise ValueError('Analytic budget value offset differs from causal reward budget context')
-                    record.update(value_residual=float(out['value_residual']),value_budget_offset=value_offset,
+                    record.update(value_residual=value_residual,value_budget_offset=value_offset,
                                   value_budget_identity_error=abs(value_offset-expected_offset))
             if fb_enabled:record['native_feedback']={'poc':poc,'winning_qp':outcome['winning_qp'],'pre_action_ctu_qp':obs['qp']}
             records.append(record);by_poc[str(poc)]={'score':metrics['score'],'matched_iou_f1_v1':metrics['matched_iou_f1_v1'],'bits':outcome['bits']}
-            for key,val in [('x',x),('g',g),('actions',actions),('log_prob',lp),('value',value),('reward',rew['train']),('done',k==profile.frames-1),('aux_target',aux_t),('aux_weight',aux_w)]:batch[key].append(val)
+            if pergop:
+                gop_state['reward']+=float(rew['train'])
+                gop_state['aux_num']+=aux_w*aux_t
+                gop_state['aux_den']+=aux_w
+                if (k+1)%profile.gop==0:
+                    den=gop_state['aux_den']
+                    g_aux_t=np.clip(np.where(den>1e-8,gop_state['aux_num']/np.maximum(den,1e-8),0.0),0.0,1.0).astype(np.float32)
+                    g_aux_w=den.astype(np.float32)
+                    for key,val in [('x',gop_state['x']),('g',gop_state['g']),('actions',gop_state['actions']),
+                                    ('log_prob',gop_state['log_prob']),('value',gop_state['value']),
+                                    ('reward',gop_state['reward']),('done',k==profile.frames-1),
+                                    ('aux_target',g_aux_t),('aux_weight',g_aux_w)]:
+                        batch[key].append(val)
+            else:
+                for key,val in [('x',x),('g',g),('actions',actions),('log_prob',lp),('value',value),('reward',rew['train']),('done',k==profile.frames-1),('aux_target',aux_t),('aux_weight',aux_w)]:batch[key].append(val)
             state.advance(obs,delta,outcome)
             if (k+1)%16==0:print('PICTURE_PROGRESS',split,k+1,'/',profile.frames,'poc',poc,'bits',outcome['bits_total'],flush=True)
         result=proc.finish();result['decoder_native_parity']=verify_decode(folder,decoder,profile.frames)
@@ -178,14 +226,37 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
           'per_ctu_distribution':[{str(d):float(np.mean(actions_mat[:,i]==d)) for d in delta_bins} for i in range(n_cells)]}
         result['mean_action_entropy']=float(np.mean([r['entropy_mean'] for r in records])) if model is not None else None
         if uses_budget_offset(state_version) and model is not None:
-            result['value_budget_identity_error']=max(r['value_budget_identity_error'] for r in records)
+            result['value_budget_identity_error']=max(r['value_budget_identity_error'] for r in records if 'value_budget_identity_error' in r)
         psnr_y=10*np.log10(1023**2/max(np.mean([r['mse_y_10bit'] for r in records]),1e-30))
         result.update(identity=identity,state_version=state_version,action_grid=grid,split=split,rate=rate,budget=state.budget,by_poc=by_poc,coding_order=[r['poc'] for r in records],model_sha256=before,deterministic=deterministic,
           anchor_bits=anchor['bits'] if anchor is not None else result['bits'],anchor_quality=anchor['task_retention_f1_v2'] if anchor is not None else result['task_retention_f1_v2'],
           psnr_y_10bit=psnr_y,
           anchor_psnr_y_10bit=anchor.get('psnr_y_10bit') if anchor is not None else psnr_y,
           anchor_native_encode_ms_total=anchor.get('native_encode_ms_total') if anchor is not None else result.get('native_encode_ms_total'))
-        if is_d7(state_version) and model is not None:
+        if is_d8(state_version) and model is not None:
+            gop_fa=np.asarray([r['factor_actions'] for r in records[::profile.gop]],np.int64)
+            pm_all=np.concatenate([np.asarray(r['requested_part_modes'],np.int64) for r in records])
+            p_roi_vals=np.asarray(D8_PROI_LO_BINS,np.int64)[gop_fa[:,3]]
+            p_bg_vals=np.asarray(D8_PBG_HI_BINS,np.int64)[gop_fa[:,4]]
+            f_lo_vals=np.asarray(D8_FILT_BINS,np.int64)[gop_fa[:,5]]
+            f_hi_vals=np.asarray(D8_FILT_BINS,np.int64)[gop_fa[:,6]]
+            result['partition_action_diagnostics']={
+                'fraction_p_bg_on':float(np.mean(p_bg_vals>0)),
+                'fraction_p_roi_on':float(np.mean(p_roi_vals>0)),
+                'joint_mode_fractions':{f'({b},{r})':float(np.mean((p_bg_vals==b)&(p_roi_vals==r))) for b in D8_PBG_HI_BINS for r in D8_PROI_LO_BINS},
+                'cell_mode_histogram':{str(m):float(np.mean(pm_all==m)) for m in (-1,0,2)},
+            }
+            result['filter_action_diagnostics']={
+                'filt_lo_fractions':{D8_FILT_NAMES[b]:float(np.mean(f_lo_vals==b)) for b in D8_FILT_BINS},
+                'filt_hi_fractions':{D8_FILT_NAMES[b]:float(np.mean(f_hi_vals==b)) for b in D8_FILT_BINS},
+                'joint_filter_fractions':{f'({D8_FILT_NAMES[lo]},{D8_FILT_NAMES[hi]})':float(np.mean((f_lo_vals==lo)&(f_hi_vals==hi))) for lo in D8_FILT_BINS for hi in D8_FILT_BINS},
+                'mean_qp_bins':{
+                    'roi_lo':float(np.mean(np.asarray(D8_ROI_LO_BINS,np.float32)[gop_fa[:,0]])),
+                    'bg_lo':float(np.mean(np.asarray(D8_BG_LO_BINS,np.float32)[gop_fa[:,1]])),
+                    'bg_hi':float(np.mean(np.asarray(D8_BG_HI_BINS,np.float32)[gop_fa[:,2]])),
+                },
+            }
+        elif is_d7(state_version) and model is not None:
             fa=np.asarray([r['factor_actions'] for r in records],np.int64)
             pm_all=np.concatenate([np.asarray(r['requested_part_modes'],np.int64) for r in records])
             pbg_vals=np.asarray(D7_PBG_BINS,np.int64)[fa[:,3]]
@@ -230,11 +301,12 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
           budget_schedule=('online-target-terminal-correction-v1' if reward_config.online else ('anchor-coding-order-v1' if anchor is not None else 'target-linear-final-correction-v1')) if progress is not None else None)
         if not np.isclose(raw,expected,rtol=0,atol=1e-10):raise ValueError('Reward sum does not equal clip objective')
         if not np.isclose(sum(r['reward']['train'] for r in records),reward_scale*expected,rtol=0,atol=1e-8):raise ValueError('Scaled reward sum does not equal clip objective')
+        if not np.isclose(float(np.sum(batch['reward'])),reward_scale*expected,rtol=0,atol=1e-6):raise ValueError('Per-GOP batch reward sum does not equal clip objective')
         result['raw_return']=raw;result['reward_identity_error']=abs(raw-expected)
         if uses_disjoint_critic(state_version) and progress is not None:
             phase={}
-            for rec,g in zip(records,batch['g']):
-                key=str(int(round(float(g[6])*7)));z=rec['reward'];v=phase.setdefault(key,{'frames':0,'penalty_steps':0,'refund_steps':0,'bit_component_sum':0.,'excess_bits_max':0.})
+            for rec in records:
+                key=str(rec['temporal_layer']);z=rec['reward'];v=phase.setdefault(key,{'frames':0,'penalty_steps':0,'refund_steps':0,'bit_component_sum':0.,'excess_bits_max':0.})
                 v['frames']+=1;v['penalty_steps']+=int(z['bit_component']<0);v['refund_steps']+=int(z['bit_component']>0)
                 v['bit_component_sum']+=z['bit_component'];v['excess_bits_max']=max(v['excess_bits_max'],z['excess_bits'])
             result['reward_by_temporal_layer']=phase

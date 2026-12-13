@@ -5,7 +5,7 @@ import hashlib,json,multiprocessing as mp,os,time
 import numpy as np
 import torch
 from .config import (Profile,RewardConfig,atomic_json,canonical,digest,LEGACY_STATE,D5_STATE,W,H,FB,
-                     UTILITY_SCHEMA,state_shape,NY,NX,grid_dims,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION)
+                     UTILITY_SCHEMA,state_shape,NY,NX,grid_dims,transitions_per_episode,TRAINING_REWARD_PROTOCOL,VALIDATION_SELECTION)
 from .model import ActorCritic,model_hash
 from .data import DETECTOR_ID,open_detector,prepared_clip
 from .episode import run_episode,verified_result,cache_identity
@@ -129,7 +129,7 @@ def load_batches(results,*,expected_split=None,state_version=None,reward_config=
         contracts.append((proof['split'],version,canonical(cfg),scale,proof['model_sha256']))
         with np.load(Path(r['folder'])/'rollout.npz',allow_pickle=False) as z:record={k:z[k].copy() for k in z.files}
         if expected_split is not None and proof.get('deterministic',expected_split=='val')!=(expected_split=='val'):raise ValueError('Rollout sampling mode differs from split')
-        n=proof['identity']['profile']['frames']
+        n=transitions_per_episode(version,proof['identity']['profile'])
         ny,nx,_=grid_dims(version)
         if record['x'].shape!=(n,sc,ny,nx) or record['g'].shape!=(n,gc) or record['done'].shape!=(n,) or not record['done'][-1] or record['done'][:-1].any():raise ValueError('Rollout tensor/complete episode contract mismatch')
         records.append(record)
