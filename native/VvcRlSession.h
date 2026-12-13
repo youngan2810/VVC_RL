@@ -23,12 +23,19 @@ namespace vvenc { namespace VvcRl {
 using Json=nlohmann::json;
 inline const char* env(const char* k){const char* s=std::getenv(k);return s?s:"";}
 inline bool enabled(){return *env("VVCRL_SESSION_DIR")!=0;}
+inline bool filter_enabled(){return enabled() && std::string(env("VVCRL_ENABLE_FILTER"))=="1";}
 struct Session {
   std::mutex mutex;
   std::map<int,std::vector<double>> activity;
   std::vector<int> actions;
   std::vector<int> part_modes;
+  std::vector<float> alf_weights;
   std::atomic<bool> any_part{false};
+  std::atomic<bool> any_alf_weights{false};
+  std::atomic<bool> alf_disable_flag{false};
+  std::atomic<int> sao_mode_val{0};
+  bool dbf_override_flag=false,dbf_disable_flag=false;
+  int dbf_beta_val=0,dbf_tc_val=0;
   std::chrono::steady_clock::time_point encode_start{};
   int seq=0,poc=-1,width=0,height=0,ctu=0;
   int action_grid=128,min_delta=-2,max_delta=2;
@@ -37,6 +44,24 @@ struct Session {
 };
 inline Session& state(){static Session s;return s;}
 inline bool has_part(){return state().any_part.load(std::memory_order_acquire);}
+inline bool has_alf_weights(){return state().any_alf_weights.load(std::memory_order_acquire);}
+inline float alf_weight(int x,int y){
+  auto& s=state();
+  if(!s.any_alf_weights.load(std::memory_order_acquire))return 1.0f;
+  if(!s.pending || x<0 || y<0 || x>=s.width || y>=s.height)return 1.0f;
+  const int g=s.action_grid;
+  const int nx=(s.width+g-1)/g;
+  const size_t idx=size_t((y/g)*nx+(x/g));
+  return idx<s.alf_weights.size()?s.alf_weights[idx]:1.0f;
+}
+inline bool alf_disable(int poc){
+  auto& s=state();
+  return s.alf_disable_flag.load(std::memory_order_acquire) && s.pending && s.poc==poc;
+}
+inline int sao_mode(int poc){
+  auto& s=state();
+  return (s.pending && s.poc==poc)?s.sao_mode_val.load(std::memory_order_acquire):0;
+}
 inline std::string path(const std::string& n){return std::string(env("VVCRL_SESSION_DIR"))+"/"+n;}
 inline void atomic(const std::string& name,const Json& j){
   const std::string p=path(name),tmp=p+".tmp";
@@ -50,7 +75,7 @@ inline void activity(int poc,int index,double value){
   if(a.size()<=size_t(index)){a.resize(index+1,-1.0);}
   a[index]=value;
 }
-template<class SliceT,class CfgT> inline void before(const SliceT& slice,const CfgT& cfg){
+template<class SliceT,class CfgT> inline void before(SliceT& slice,const CfgT& cfg){
   if(!enabled() || slice.pic->isPreAnalysis)return;
   auto& s=state();std::lock_guard<std::mutex> lock(s.mutex);
   if(s.pending)throw std::runtime_error("RL observed next picture before previous AU/RC outcome");
@@ -97,6 +122,58 @@ template<class SliceT,class CfgT> inline void before(const SliceT& slice,const C
     }
   }
   s.any_part.store(has_nonzero_part,std::memory_order_release);
+  s.alf_weights.clear();
+  s.any_alf_weights.store(false,std::memory_order_release);
+  s.alf_disable_flag.store(false,std::memory_order_release);
+  s.sao_mode_val.store(0,std::memory_order_release);
+  s.dbf_override_flag=false;s.dbf_disable_flag=false;s.dbf_beta_val=0;s.dbf_tc_val=0;
+  const bool filt_on=filter_enabled();
+  if(a.contains("dbf_override") || a.contains("dbf_disable") || a.contains("dbf_beta") || a.contains("dbf_tc")){
+    const bool dbf_ovr=a.value("dbf_override",0)!=0;
+    const bool dbf_dis=a.value("dbf_disable",0)!=0;
+    const int dbf_b=a.value("dbf_beta",0);
+    const int dbf_t=a.value("dbf_tc",0);
+    if(dbf_b<-6 || dbf_b>6 || dbf_t<-6 || dbf_t>6)
+      throw std::runtime_error("RL DBF beta/tc offset outside VVC legal [-6, 6]");
+    if(dbf_ovr || dbf_dis || dbf_b!=0 || dbf_t!=0){
+      if(!filt_on || !slice.pps->deblockingFilterOverrideEnabled)
+        throw std::runtime_error("RL DBF control requires VVCRL_ENABLE_FILTER=1 and PPS deblockingFilterOverrideEnabled");
+      s.dbf_override_flag=true;s.dbf_disable_flag=dbf_dis;s.dbf_beta_val=dbf_b;s.dbf_tc_val=dbf_t;
+      slice.deblockingFilterOverride=slice.picHeader->deblockingFilterOverride=true;
+      slice.deblockingFilterDisable=slice.picHeader->deblockingFilterDisable=dbf_dis;
+      if(!dbf_dis){
+        for(int comp=0;comp<3;++comp){
+          slice.deblockingFilterBetaOffsetDiv2[comp]=slice.picHeader->deblockingFilterBetaOffsetDiv2[comp]=dbf_b;
+          slice.deblockingFilterTcOffsetDiv2[comp]=slice.picHeader->deblockingFilterTcOffsetDiv2[comp]=dbf_t;
+        }
+      }
+    }
+  }
+  if(a.contains("sao_mode")){
+    const int sm=a.at("sao_mode").get<int>();
+    if(sm<0 || sm>2)throw std::runtime_error("RL sao_mode outside {0, 1, 2}");
+    if(sm!=0 && !filt_on)throw std::runtime_error("RL sao_mode!=0 requires VVCRL_ENABLE_FILTER=1");
+    s.sao_mode_val.store(sm,std::memory_order_release);
+  }
+  if(a.contains("alf_disable")){
+    const bool ad=a.at("alf_disable").get<int>()!=0;
+    if(ad && !filt_on)throw std::runtime_error("RL alf_disable!=0 requires VVCRL_ENABLE_FILTER=1");
+    s.alf_disable_flag.store(ad,std::memory_order_release);
+  }
+  if(a.contains("alf_weights")){
+    auto wv=a.at("alf_weights").get<std::vector<float>>();
+    if(wv.size()!=size_t(n_act))throw std::runtime_error("RL alf_weights shape mismatch");
+    bool non_unit=false;
+    for(float w:wv){
+      if(!std::isfinite(w) || w<0.01f || w>64.0f)throw std::runtime_error("RL alf_weight outside [0.01, 64.0]");
+      if(std::fabs(w-1.0f)>1e-6f)non_unit=true;
+    }
+    if(non_unit){
+      if(!filt_on)throw std::runtime_error("RL non-unit alf_weights requires VVCRL_ENABLE_FILTER=1");
+      s.alf_weights=std::move(wv);
+      s.any_alf_weights.store(true,std::memory_order_release);
+    }
+  }
   s.encode_start=std::chrono::steady_clock::now();
 }
 inline int part_mode(int poc,int x,int y,int w,int h){
@@ -148,6 +225,10 @@ template<class PicT,class AuT> inline void after(const PicT& pic,const AuT& au){
   atomic("out_"+std::to_string(s.seq)+".json",{{"schema","vvc-rl-online/1"},{"episode",env("VVCRL_EPISODE")},
     {"k",s.seq},{"poc",s.poc},{"bits",bytes*8},{"bits_total",s.bits},{"encode_ms",encode_ms}});
   s.any_part.store(false,std::memory_order_release);
-  s.activity.erase(s.poc);s.actions.clear();s.part_modes.clear();s.pending=false;++s.seq;
+  s.any_alf_weights.store(false,std::memory_order_release);
+  s.alf_disable_flag.store(false,std::memory_order_release);
+  s.sao_mode_val.store(0,std::memory_order_release);
+  s.dbf_override_flag=false;s.dbf_disable_flag=false;s.dbf_beta_val=0;s.dbf_tc_val=0;
+  s.activity.erase(s.poc);s.actions.clear();s.part_modes.clear();s.alf_weights.clear();s.pending=false;++s.seq;
 }
 } }

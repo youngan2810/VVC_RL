@@ -1346,7 +1346,7 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   }
   pps.sliceChromaQpFlag                 = bChromaDeltaQPEnabled;
   pps.outputFlagPresent                 = false;
-  pps.deblockingFilterOverrideEnabled   = !m_pcEncCfg->m_loopFilterOffsetInPPS;
+  pps.deblockingFilterOverrideEnabled   = !m_pcEncCfg->m_loopFilterOffsetInPPS || VvcRl::filter_enabled();
   pps.deblockingFilterDisabled          = m_pcEncCfg->m_bLoopFilterDisable;
 
   if (! pps.deblockingFilterDisabled)
@@ -2322,7 +2322,7 @@ void EncGOP::xInitFirstSlice( Picture& pic, const PicList& picList, bool isEncod
   // sh_deblocking_filter_disabled_flag from the PPS when the slice does not override it), and a GOP entry's offsets
   // apply only when the PPS lets slices override its parameters (LoopFilterOffsetInPPS 0) and deblocking is enabled
   slice->deblockingFilterDisable  = slice->pps->deblockingFilterDisabled;
-  slice->deblockingFilterOverride = slice->pps->deblockingFilterOverrideEnabled && !slice->pps->deblockingFilterDisabled
+  slice->deblockingFilterOverride = !m_pcEncCfg->m_loopFilterOffsetInPPS && !slice->pps->deblockingFilterDisabled
                                     && sliceType != VVENC_I_SLICE && (gopEntry.m_betaOffsetDiv2 || gopEntry.m_tcOffsetDiv2);
 
   // only the highest DeblockLastTLayers temporal layers are deblocked; the signed tLayer is compared, since without

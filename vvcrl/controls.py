@@ -95,3 +95,40 @@ def qg64_partition_modes(p_imp,p_bg=0,p_roi=0,gamma=1.0,bg_thresh=0.25,roi_thres
     if p_bg>0:modes=np.where(p_eff<bg_thresh,p_bg,modes)
     if p_roi>0:modes=np.where(p_eff>=roi_thresh,-p_roi,modes)
     return modes.ravel()
+
+def qg64_alf_weights(p_imp,roi_weight=1.0,bg_weight=1.0,gamma=1.0,bg_thresh=0.25,roi_thresh=0.35,normalize_mean=True):
+    """Mean-normalized QG64 ROI-weighted ALF covariance weights (40 floats in [0.05, 32.0]).
+
+    Uses the exact same Guard Band [bg_thresh, roi_thresh) as qg64_partition_modes:
+    - p_eff >= roi_thresh -> roi_weight (prioritize car edges in 7x7 Wiener solve)
+    - bg_thresh <= p_eff < roi_thresh -> 1.0 (Guard Band)
+    - p_eff < bg_thresh -> bg_weight (down-weight background; naturally prunes pure-BG ALF CTUs)
+    Mean normalization keeps frame-average distortion scale = 1.0 so ALF RDO lambda*R stays calibrated.
+    """
+    rw=float(roi_weight);bw=float(bg_weight)
+    if not (np.isfinite(rw) and np.isfinite(bw) and 0.05<=bw<=1.0 and 1.0<=rw<=32.0):
+        raise ValueError(f'Invalid ALF weights roi_weight={rw}, bg_weight={bw}')
+    if not (0.0<=bg_thresh<=roi_thresh<=1.0):
+        raise ValueError('Expected 0 <= bg_thresh <= roi_thresh <= 1')
+    if abs(rw-1.0)<=1e-6 and abs(bw-1.0)<=1e-6:
+        return np.ones(QG_NY*QG_NX,np.float32)
+    p=np.clip(np.asarray(p_imp,np.float32).reshape(QG_NY,QG_NX),0.0,1.0)
+    p_eff=np.where(p>0.0,np.power(np.maximum(p,1e-6),float(gamma)),0.0)
+    w=np.ones((QG_NY,QG_NX),np.float32)
+    w=np.where(p_eff<bg_thresh,bw,w)
+    w=np.where(p_eff>=roi_thresh,rw,w)
+    if normalize_mean:
+        mean_w=float(np.mean(w))
+        if mean_w>1e-6:
+            w=w/mean_w
+    return np.clip(w,0.01,32.0).astype(np.float32).ravel()
+
+def d71_base_controls(p_imp,temporal_layer,reference=True):
+    """Exact D7.1 temporal QP + Partition policy (lo: -3/5/p_roi=1, hi: 0/6/p_bg=2)."""
+    if int(temporal_layer)<=2 and bool(reference):
+        deltas=qg64_ortho_action(p_imp,-3,5,1.0)
+        part_modes=qg64_partition_modes(p_imp,p_bg=0,p_roi=1,gamma=1.0)
+    else:
+        deltas=qg64_ortho_action(p_imp,0,6,1.0)
+        part_modes=qg64_partition_modes(p_imp,p_bg=2,p_roi=0,gamma=1.0)
+    return deltas,part_modes

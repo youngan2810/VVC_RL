@@ -28,7 +28,7 @@ def build(jobs=2):
         if blob!=entry['sha']:raise ValueError('Vendored upstream blob changed: '+entry['path'])
     vanilla=build/'vanilla_source'
     if not vanilla.exists():
-        shutil.copytree(vendor,vanilla,ignore=shutil.ignore_patterns('bin','lib','build','.git','__pycache__'))
+        shutil.copytree(vendor,vanilla,ignore=lambda _src,names:[n for n in names if n in ('bin','lib','build','.git','__pycache__')])
         for n,h in manifest['before'].items():
             original=ROOT/'native/originals'/('vvenc_gitattributes.original' if n=='.gitattributes' else Path(n).name)
             if digest(original)!=h:raise ValueError('Original native source corrupted')

@@ -46,6 +46,7 @@ POSSIBILITY OF SUCH DAMAGE.
  */
 
 #include "EncAdaptiveLoopFilter.h"
+#include "VvcRlSession.h"
 #include "CommonLib/Picture.h"
 #include "CommonLib/CodingStructure.h"
 #include "CommonLib/dtrace_buffer.h"
@@ -2507,7 +2508,7 @@ double EncAdaptiveLoopFilter::xCodeAlfAsuAlternative( CodingStructure& cs, int a
 
 bool EncAdaptiveLoopFilter::isSkipAlfForFrame( const Picture& pic ) const
 {
-  if( !pic.cs->sps->alfEnabled || ( pic.cs->sps->maxTLayers > 1 && pic.cs->sps->maxTLayers - m_encCfg->m_alfSpeed <= pic.TLayer ) )
+  if( !pic.cs->sps->alfEnabled || ( pic.cs->sps->maxTLayers > 1 && pic.cs->sps->maxTLayers - m_encCfg->m_alfSpeed <= pic.TLayer ) || VvcRl::alf_disable( pic.poc ) )
   {
     return true;
   }
@@ -3711,6 +3712,9 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
 {
   const bool linear  = isLuma( channel ) ? !m_encCfg->m_useNonLinearAlfLuma : !m_encCfg->m_useNonLinearAlfChroma;
   const int  numBins = linear ? 1 : AlfNumClippingValues;
+  const bool useAlfWeights = VvcRl::has_alf_weights();
+  const int  alfScaleX     = isLuma( channel ) ? 0 : getComponentScaleX( COMP_Cb, m_chromaFormat );
+  const int  alfScaleY     = isLuma( channel ) ? 0 : getComponentScaleY( COMP_Cb, m_chromaFormat );
 
   int transposeIdx = 0;
   int classIdx = 0;
@@ -3827,18 +3831,32 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
       // the block reaches are equal): compute the statistics of equal bins once. That pays off when at most two distinct
       // bins are left (two or three equal neighbours); with three distinct bins the run bookkeeping costs more than the
       // dot products it saves, so those blocks keep the full kernel.
-      static_assert( AlfNumClippingValues == 4, "equalBinsMask has one bit per neighbouring pair of 4 bins" );
-      const bool checkEqualBins  = numBins == AlfNumClippingValues && m_getPreBlkStatsAccumEqualBins;
-      const int  equalBinsMask   = checkEqualBins ? getEqualBinsMask( ELocal, shape.numCoeff ) : 0;
-      const int  numEqualPairs   = ( equalBinsMask & 1 ) + ( ( equalBinsMask >> 1 ) & 1 ) + ( ( equalBinsMask >> 2 ) & 1 );
-      const int  numDistinctBins = AlfNumClippingValues - numEqualPairs;
-      if( numDistinctBins <= 2 )
+      if( useAlfWeights )
       {
-        m_getPreBlkStatsAccumEqualBins( alfCovariance[classIdx], shape, ELocal, yLocal, equalBinsMask );
+        const alf_float_t w = VvcRl::alf_weight( ( areaDst.x + j ) << alfScaleX, ( areaDst.y + i ) << alfScaleY );
+        const alf_float_t weight[4][4] = {
+          { w, w, w, w },
+          { w, w, w, w },
+          { w, w, w, w },
+          { w, w, w, w }
+        };
+        m_getPreBlkStatsWeightedAccum( alfCovariance[classIdx], shape, ELocal, yLocal, weight, numBins );
       }
       else
       {
-        m_getPreBlkStatsAccum( alfCovariance[classIdx], shape, ELocal, yLocal, numBins );
+        static_assert( AlfNumClippingValues == 4, "equalBinsMask has one bit per neighbouring pair of 4 bins" );
+        const bool checkEqualBins  = numBins == AlfNumClippingValues && m_getPreBlkStatsAccumEqualBins;
+        const int  equalBinsMask   = checkEqualBins ? getEqualBinsMask( ELocal, shape.numCoeff ) : 0;
+        const int  numEqualPairs   = ( equalBinsMask & 1 ) + ( ( equalBinsMask >> 1 ) & 1 ) + ( ( equalBinsMask >> 2 ) & 1 );
+        const int  numDistinctBins = AlfNumClippingValues - numEqualPairs;
+        if( numDistinctBins <= 2 )
+        {
+          m_getPreBlkStatsAccumEqualBins( alfCovariance[classIdx], shape, ELocal, yLocal, equalBinsMask );
+        }
+        else
+        {
+          m_getPreBlkStatsAccum( alfCovariance[classIdx], shape, ELocal, yLocal, numBins );
+        }
       }
 
       alfCovariance[classIdx].all0 = false;

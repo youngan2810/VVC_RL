@@ -824,6 +824,19 @@ void EncSlice::xProcessCtus( Picture* pic, const unsigned startCtuTsAddr, const 
     // check SAO enabled or disabled
     EncSampleAdaptiveOffset::decidePicParams( cs, m_saoDisabledRate, m_saoEnabled, m_pcEncCfg->m_saoEncodingRate, m_pcEncCfg->m_saoEncodingRateChroma, m_pcEncCfg->m_internChromaFormat );
 
+    const int rlSaoMode = VvcRl::sao_mode( slice.poc );
+    if( rlSaoMode == 1 )
+    {
+      m_saoEnabled[ COMP_Y ] = false;
+    }
+    else if( rlSaoMode == 2 )
+    {
+      for( int compIdx = 0; compIdx < MAX_NUM_COMP; compIdx++ )
+      {
+        m_saoEnabled[ compIdx ] = false;
+      }
+    }
+
     m_saoAllDisabled = true;
     for( int compIdx = 0; compIdx < getNumberValidComponents( pcv.chrFormat ); compIdx++ )
     {

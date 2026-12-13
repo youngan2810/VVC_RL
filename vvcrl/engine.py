@@ -6,11 +6,12 @@ from .config import Profile,FB,W,H,CTU,QG_SIZE,NY,NX,QG_NY,QG_NX,atomic_json,dig
 from .feedback import WinningTrace
 
 class NativeProcess:
-    def __init__(self,encoder,source,folder,profile,rate,timeout=300,*,feedback=False,action_grid=CTU):
+    def __init__(self,encoder,source,folder,profile,rate,timeout=300,*,feedback=False,action_grid=CTU,enable_filter=False):
         if action_grid not in (CTU,QG_SIZE):raise ValueError('Unsupported native action grid: '+str(action_grid))
         self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=False)
         self.profile=profile.validate();self.rate=rate;self.timeout=timeout;self.k=0;self.bits=0;self.encode_ms_total=0.0;self.seen=set();self.episode=uuid.uuid4().hex
         self.action_grid=action_grid
+        self.enable_filter=bool(enable_filter)
         self.expected_n=QG_NY*QG_NX if action_grid==QG_SIZE else NY*NX
         self.min_delta,self.max_delta=(-4,6) if action_grid==QG_SIZE else (-2,2)
         self.bridge=self.folder/'bridge';self.bridge.mkdir();self.recon=self.folder/'recon';self.recon.mkdir()
@@ -19,6 +20,7 @@ class NativeProcess:
         env.update(VVCRL_SESSION_DIR=str(self.bridge.resolve()),VVCRL_EPISODE=self.episode,
           VVENC_QPA_PROBE_TRACE=str((self.folder/'trace.csv').resolve()),VVENC_QPA_PROBE_RECON=str(self.recon.resolve()))
         if action_grid==QG_SIZE:env['VVCRL_ACTION_GRID']='qg64'
+        if self.enable_filter:env['VVCRL_ENABLE_FILTER']='1'
         self.feedback=WinningTrace(self.folder/'trace.csv',grid=action_grid) if feedback else None
         if feedback:env['VVCRL_FEEDBACK']='1'
         if os.name=='nt' and Path('C:/msys64/ucrt64/bin').is_dir():env['PATH']='C:/msys64/ucrt64/bin;'+env.get('PATH','')
@@ -46,7 +48,7 @@ class NativeProcess:
         if msg['bits_before']!=self.bits or msg['poc'] in self.seen:raise ValueError('Noncausal native state or duplicate POC')
         if msg.get('action_grid',CTU)!=self.action_grid:raise ValueError('Native action_grid differs from requested grid')
         self.current=msg;return msg
-    def step(self,deltas,part_modes=None):
+    def step(self,deltas,part_modes=None,filter_action=None):
         d=np.asarray(deltas)
         if d.size!=self.expected_n or not np.isfinite(d).all() or (d!=np.round(d)).any() or (d<self.min_delta).any() or (d>self.max_delta).any():
             raise ValueError(f'Not {self.expected_n} legal integer deltas in [{self.min_delta},{self.max_delta}]')
@@ -56,6 +58,36 @@ class NativeProcess:
             if pm.size!=self.expected_n or not np.isfinite(pm).all() or (pm!=np.round(pm)).any() or (pm<-2).any() or (pm>3).any():
                 raise ValueError(f'Not {self.expected_n} legal integer part_modes in [-2, 3]')
             payload['part_modes']=pm.astype(int).ravel().tolist()
+        if filter_action is not None:
+            allowed={'dbf_override','dbf_disable','dbf_beta','dbf_tc','sao_mode','alf_disable','alf_weights'}
+            unknown=set(filter_action.keys())-allowed
+            if unknown:raise ValueError('Unknown filter_action keys: '+str(sorted(unknown)))
+            active=False
+            for bk in ('dbf_override','dbf_disable','alf_disable'):
+                if bk in filter_action:
+                    v=int(bool(filter_action[bk])) if isinstance(filter_action[bk],(bool,np.bool_)) else int(filter_action[bk])
+                    if v not in (0,1):raise ValueError(f'Invalid {bk}={v}; expected 0 or 1')
+                    payload[bk]=v
+                    if v!=0:active=True
+            for ik in ('dbf_beta','dbf_tc'):
+                if ik in filter_action:
+                    v=int(filter_action[ik])
+                    if not (-6<=v<=6):raise ValueError(f'Invalid {ik}={v}; expected integer in [-6, 6]')
+                    payload[ik]=v
+                    if v!=0:active=True
+            if 'sao_mode' in filter_action:
+                sm=int(filter_action['sao_mode'])
+                if sm not in (0,1,2):raise ValueError(f'Invalid sao_mode={sm}; expected 0, 1, or 2')
+                payload['sao_mode']=sm
+                if sm!=0:active=True
+            if 'alf_weights' in filter_action and filter_action['alf_weights'] is not None:
+                aw=np.asarray(filter_action['alf_weights'],np.float32)
+                if aw.size!=self.expected_n or not np.isfinite(aw).all() or (aw<0.01).any() or (aw>64.0).any():
+                    raise ValueError(f'Not {self.expected_n} finite alf_weights in [0.01, 64.0]')
+                payload['alf_weights']=[float(x) for x in aw.ravel().tolist()]
+                if float(np.max(np.abs(aw-1.0)))>1e-6:active=True
+            if active and not self.enable_filter:
+                raise ValueError('Active filter_action requires NativeProcess(..., enable_filter=True)')
         atomic_json(self.bridge/f'action_{self.k}.json',payload)
         out=self._wait('out')
         if out['poc']!=self.current['poc'] or out['bits']<=0 or out['bits_total']!=self.bits+out['bits']:raise ValueError('Native AU accounting mismatch')
