@@ -99,6 +99,23 @@ class TestD8InLoopFilterContracts(unittest.TestCase):
         self.assertNotIn('dbf_override', fa200)
         self.assertIn('alf_weights', fa200)
 
+        # Round-2 ALF-OFF focused configs (f12..f16)
+        self.assertEqual(build_filter_action('alf_off_t0_on', p, 120, temporal_layer=0), {'alf_disable': 0})
+        self.assertEqual(build_filter_action('alf_off_t0_on', p, 120, temporal_layer=1), {'alf_disable': 1})
+        self.assertEqual(build_filter_action('alf_off_t0_on', p, 120, temporal_layer=5), {'alf_disable': 1})
+
+        p_empty = np.full((QG_NY, QG_NX), 0.10, np.float32)
+        self.assertEqual(build_filter_action('alf_off_roi_only', p, 120), {'alf_disable': 1})
+        self.assertEqual(build_filter_action('alf_off_roi_only', p_empty, 120), {'alf_disable': 0})
+
+        self.assertEqual(
+            build_filter_action('alf_off_dbf_p2', p, 120),
+            {'alf_disable': 1, 'dbf_override': 1, 'dbf_disable': 0, 'dbf_beta': 2, 'dbf_tc': 2},
+        )
+        self.assertEqual(build_filter_action('alf_off_sao_off_50k', p, 50), {'alf_disable': 1, 'sao_mode': 2})
+        self.assertEqual(build_filter_action('alf_off_sao_off_50k', p, 80), {'alf_disable': 1})
+        self.assertEqual(build_filter_action('alf_off_sao_off_all', p, 200), {'alf_disable': 1, 'sao_mode': 2})
+
     def test_native_process_filter_action_validation_contracts(self):
         # Construct a lightweight mock NativeProcess without spawning a real binary
         np_obj = object.__new__(NativeProcess)

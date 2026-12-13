@@ -53,9 +53,26 @@ PROBE_CONFIGS = (
     ('f6_sao_yoff',      True,  True,  'sao_yoff'),
     ('f7_sao_off',       True,  True,  'sao_off'),
     ('f8_alf_off',       True,  True,  'alf_off'),
-    ('f9_roi_dbf2',      True,  True,  'roi_dbf2'),
-    ('f10_roi_dbf2_sao', True,  True,  'roi_dbf2_sao'),
-    ('f11_rate_adapt',   True,  True,  'rate_adapt'),
+    ('f9_roi_dbf2',             True,  True,  'roi_dbf2'),
+    ('f10_roi_dbf2_sao',        True,  True,  'roi_dbf2_sao'),
+    ('f11_rate_adapt',          True,  True,  'rate_adapt'),
+    # Round-2 ALF-OFF focused mini-probe (Option A)
+    ('f12_alf_off_t0_on',       True,  True,  'alf_off_t0_on'),
+    ('f13_alf_off_roi_only',    True,  True,  'alf_off_roi_only'),
+    ('f14_alf_off_dbf_p2',      True,  True,  'alf_off_dbf_p2'),
+    ('f15_alf_off_sao_off_50k', True,  True,  'alf_off_sao_off_50k'),
+    ('f16_alf_off_sao_off_all', True,  True,  'alf_off_sao_off_all'),
+)
+
+ROUND2_MINIPROBE_CONFIGS = (
+    'qpa',
+    'd71_base',
+    'f8_alf_off',
+    'f12_alf_off_t0_on',
+    'f13_alf_off_roi_only',
+    'f14_alf_off_dbf_p2',
+    'f15_alf_off_sao_off_50k',
+    'f16_alf_off_sao_off_all',
 )
 
 
@@ -104,6 +121,26 @@ def build_filter_action(filter_mode, p_imp, rate, temporal_layer=0, reference=Tr
         if r <= 120:
             return {'dbf_override': 1, 'dbf_disable': 0, 'dbf_beta': -2, 'dbf_tc': -2, 'alf_weights': w}
         return {'alf_weights': w}
+    if filter_mode == 'alf_off_t0_on':
+        # Temporal-selective ALF: keep ALF ON for base GOP32 anchor frames (T0), OFF for T1..T5
+        if int(temporal_layer) == 0:
+            return {'alf_disable': 0}
+        return {'alf_disable': 1}
+    if filter_mode == 'alf_off_roi_only':
+        # Content-selective ALF: disable ALF only on frames with car ROI (max p_imp >= 0.35)
+        p_max = float(np.max(np.asarray(p_imp, np.float32)))
+        return {'alf_disable': 1 if p_max >= 0.35 else 0}
+    if filter_mode == 'alf_off_dbf_p2':
+        # ALF OFF + stronger deblocking (+2/+2) to test positive DBF direction
+        return {'alf_disable': 1, 'dbf_override': 1, 'dbf_disable': 0, 'dbf_beta': 2, 'dbf_tc': 2}
+    if filter_mode == 'alf_off_sao_off_50k':
+        # ALF OFF across all rates + SAO OFF at 50 kbps (where f7 gained +0.33 pp)
+        if int(rate) <= 50:
+            return {'alf_disable': 1, 'sao_mode': 2}
+        return {'alf_disable': 1}
+    if filter_mode == 'alf_off_sao_off_all':
+        # Direct Fischer et al. ALF OFF + SAO OFF across all rates on RandomAccess
+        return {'alf_disable': 1, 'sao_mode': 2}
     raise ValueError('Unknown D8 filter_mode: ' + str(filter_mode))
 
 
@@ -183,7 +220,11 @@ def run_filter_preflight_gates(toolchain, out_dir, frames=32, rate=120, verify_d
         raise RuntimeError(f'GATE 2 FAIL (ZERO_FILTER_PARITY): unexpected overhead {overhead_pct:+.3f}%')
 
     # Gate 3: ACTIVE_FILTER_EFFECT_AND_VVDEC_DECODE (every mechanism active + standard vvdecapp decode)
-    active_modes = ('alf_roi10', 'dbf_m2', 'dbf_m4', 'dbf_off', 'sao_yoff', 'sao_off', 'alf_off', 'roi_dbf2_sao')
+    active_modes = (
+        'alf_roi10', 'dbf_m2', 'dbf_m4', 'dbf_off',
+        'sao_yoff', 'sao_off', 'alf_off', 'roi_dbf2_sao',
+        'alf_off_dbf_p2', 'alf_off_sao_off_all',
+    )
     active_results = {}
     for fm in active_modes:
         r = _run_case(f'gate3_{fm}', enable_filter=True, filter_mode=fm, grid=QG_SIZE)
@@ -335,11 +376,15 @@ def _worker_shard(spec):
             detector.close()
 
 
-def summarize_probe(all_rows, val_gt, configs, rate_tolerance=0.02):
+def summarize_probe(all_rows, val_gt, configs, rate_tolerance=0.02, prior_summaries=None):
     rc_strict = RewardConfig('task-budget-v2', rate_tolerance=rate_tolerance)
     qpa_by_vr = {(r['video'], r['rate']): r for r in all_rows.get('qpa', [])}
     d71_by_vr = {(r['video'], r['rate']): r for r in all_rows.get('d71_base', [])}
     summaries = {}
+    if prior_summaries:
+        for k, v in prior_summaries.items():
+            if k not in all_rows:
+                summaries[k] = v
     for name, _, enable_filter, filter_mode in configs:
         rows = all_rows.get(name, [])
         if not rows:
@@ -391,7 +436,9 @@ def summarize_probe(all_rows, val_gt, configs, rate_tolerance=0.02):
     comparisons = {}
     q_c = summaries['qpa']['rd_curves'] if 'qpa' in summaries else None
     d7_c = summaries['d71_base']['rd_curves'] if 'd71_base' in summaries else None
+    f8_c = summaries['f8_alf_off']['rd_curves'] if 'f8_alf_off' in summaries else None
     d7_by_rate = {p['target_kbps']: p for p in d7_c} if d7_c else {}
+    f8_by_rate = {p['target_kbps']: p for p in f8_c} if f8_c else {}
     for name, s in summaries.items():
         if name == 'qpa':
             continue
@@ -424,6 +471,19 @@ def summarize_probe(all_rows, val_gt, configs, rate_tolerance=0.02):
                 str(p['target_kbps']): float((p['ap50_95'] - d7_by_rate[p['target_kbps']]['ap50_95']) * 100.0)
                 for p in m_c if p['target_kbps'] in d7_by_rate
             }
+        if f8_c is not None and name != 'f8_alf_off':
+            entry['vs_f8_alf_off_bd_ap50_95'] = bd_metrics(
+                [(p['actual_kbps'], p['ap50_95']) for p in f8_c],
+                [(p['actual_kbps'], p['ap50_95']) for p in m_c],
+            )
+            entry['vs_f8_alf_off_bd_ap50'] = bd_metrics(
+                [(p['actual_kbps'], p['ap50']) for p in f8_c],
+                [(p['actual_kbps'], p['ap50']) for p in m_c],
+            )
+            entry['per_rate_delta_ap50_95_pp_vs_f8'] = {
+                str(p['target_kbps']): float((p['ap50_95'] - f8_by_rate[p['target_kbps']]['ap50_95']) * 100.0)
+                for p in m_c if p['target_kbps'] in f8_by_rate
+            }
         comparisons[name] = entry
     return summaries, comparisons
 
@@ -439,6 +499,10 @@ def main():
     ap.add_argument('--frames', type=int, default=256)
     ap.add_argument('--workers', type=int, default=2)
     ap.add_argument('--configs', nargs='*', default=None, help='Optional subset of config names to run')
+    ap.add_argument('--preset', choices=['round1', 'round2', 'all'], default='round1',
+                    help='round1=13 original configs, round2=8 ALF-OFF focused configs, all=18 configs')
+    ap.add_argument('--prior-report', default=None,
+                    help='Optional prior D8_FILTER_PROBE_REPORT.json to merge reference summaries (e.g. d71_base, f8_alf_off)')
     ap.add_argument('--skip-preflight', action='store_true')
     args = ap.parse_args()
 
@@ -461,12 +525,25 @@ def main():
             'active_modes_verified': len(preflight['gate3_active_filters']),
         }), flush=True)
 
-    selected_configs = PROBE_CONFIGS
     if args.configs:
         wanted = set(args.configs)
         selected_configs = tuple(c for c in PROBE_CONFIGS if c[0] in wanted)
         if not selected_configs:
             raise ValueError('No matching PROBE_CONFIGS for --configs=' + str(args.configs))
+    elif args.preset == 'round2':
+        wanted = set(ROUND2_MINIPROBE_CONFIGS)
+        selected_configs = tuple(c for c in PROBE_CONFIGS if c[0] in wanted)
+    elif args.preset == 'round1':
+        selected_configs = PROBE_CONFIGS[:13]
+    else:
+        selected_configs = PROBE_CONFIGS
+
+    prior_summaries = None
+    if args.prior_report:
+        pr = json.loads(Path(args.prior_report).read_text(encoding='utf-8'))
+        if pr.get('importance_checkpoint_sha256') and pr['importance_checkpoint_sha256'] != imp_sha:
+            raise ValueError('Prior report importance_checkpoint_sha256 mismatch; use the same importance_v2_qg64.pt')
+        prior_summaries = pr.get('summaries') or {}
 
     catalog = VideoCatalog(args.input, mode=args.dataset_mode, seed=20261111)
     catalog.check_available(('val',))
@@ -520,7 +597,7 @@ def main():
         dt = time.perf_counter() - t0
         print(f'PROBE_DONE {cfg_name:18s} pairs={len(rows)} elapsed={dt:.1f}s', flush=True)
 
-    summaries, comparisons = summarize_probe(all_rows, val_gt, selected_configs)
+    summaries, comparisons = summarize_probe(all_rows, val_gt, selected_configs, prior_summaries=prior_summaries)
     report = {
         'schema': PROBE_SCHEMA,
         'dataset_mode': args.dataset_mode,
