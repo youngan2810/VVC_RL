@@ -349,8 +349,8 @@ def joint_mpc_evaluate(
     for member in ensemble:
         u0_k, du_joint_k, dr_joint_k = member.predict_all_joint(x, g)
         u0_c = u0_k.unsqueeze(1).clamp(4.0, 25.0)
-        obs_rate = torch.where(t_gop > 0.5, (u_t / t_gop.clamp_min(1.0)).clamp(4.0, 25.0), u0_c)
-        u_rem = 0.5 * obs_rate + 0.5 * u0_c
+        steady_u0 = u0_c.clamp(8.0, 14.5)
+        u_rem = torch.where(t_gop < 0.5, torch.full_like(u0_c, 11.6), 0.5 * 11.6 + 0.5 * steady_u0)
         delta_u_k = (u0_c + du_joint_k).clamp_min(0.5)
         u_end_k = u_t + delta_u_k + rem_gops * u_rem
         u_end_base_k = u_t + u0_c + rem_gops * u_rem
@@ -605,8 +605,8 @@ class WorldModelLearner:
             new_out = m.evaluate(x, g, actions)
             new_joint_probs = new_out['joint_logits'].softmax(dim=-1)
             kl_step = float((old_joint_probs * (old_out['joint_logits'].log_softmax(-1) - new_out['joint_logits'].log_softmax(-1))).sum(-1).mean())
-            prior_probs = m._wm_prior_logp.softmax(dim=-1).unsqueeze(0).to(x.device)
-            kl_to_init = float((new_joint_probs * (new_out['joint_logits'].log_softmax(-1) - prior_probs.clamp_min(1e-12).log())).sum(-1).mean())
+            prior_logp = m._wm_prior_logp.unsqueeze(0).to(x.device)
+            kl_to_init = float((new_joint_probs * (new_out['joint_logits'].log_softmax(-1) - prior_logp)).sum(-1).mean())
             entropy_mean = float(new_out['entropy_mean'].mean())
             epi_std_mean = float(new_out['wm_q_std'].mean())
             budget_flip = float(new_out['wm_budget_coupling_flip_rate'].mean())

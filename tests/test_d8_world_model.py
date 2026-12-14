@@ -307,6 +307,40 @@ class TestD8WorldModelMPC(unittest.TestCase):
             out_mopo = m.evaluate(x, g_safe, deterministic=True)
             self.assertEqual(int(out_mopo['actions'][0, 0].item()), 1)
 
+        # Part C: Regression test for CRA I-frame spike at GOP 0 & GOP 1 (zero phantom overshoot)
+        with torch.no_grad():
+            for mem in m.wm_ensemble:
+                for p in mem.parameters():
+                    p.zero_()
+                mem.u_skip_bg_hi.weight[0, 0] = 1.0
+                mem.u_skip_bg_hi.weight[1, 0] = 0.0
+                mem.u_skip_bg_hi.weight[2, 0] = -1.0
+                mem.r_skip_bg_hi.weight[0, 0] = 0.6
+                mem.r_skip_bg_hi.weight[1, 0] = 0.0
+                mem.r_skip_bg_hi.weight[2, 0] = -0.3
+
+            # Case C1: GOP 0 CRA I-frame predicts u0 = 18.0%, u_t = 0 -> u_rem = 11.6 -> U_end = 18 + 7*11.6 = 99.2 <= 102
+            for mem in m.wm_ensemble:
+                mem.u_base.bias.fill_(18.0)
+            g_gop0 = torch.zeros((1, 23), dtype=torch.float32)
+            g_gop0[:, 1] = 0.0
+            g_gop0[:, 3] = 0.0
+            g_gop0[:, 14] = 0.1
+            out_gop0 = m.evaluate(x, g_gop0, deterministic=True)
+            self.assertEqual(int(out_gop0['actions'][0, 2].item()), 0)
+            self.assertAlmostEqual(float(out_gop0['wm_budget_coupling_flip_rate'].item()), 0.0, places=5)
+
+            # Case C2: GOP 1 after 18% I-frame (U_1 = 18.0%, rem_gops = 6), u0 = 11.5% -> U_end = 18 + 11.5 + 6*11.55 = 98.8 <= 102
+            for mem in m.wm_ensemble:
+                mem.u_base.bias.fill_(11.5)
+            g_gop1 = torch.zeros((1, 23), dtype=torch.float32)
+            g_gop1[:, 1] = 1.0 / 8.0
+            g_gop1[:, 3] = 0.18
+            g_gop1[:, 14] = 0.1
+            out_gop1 = m.evaluate(x, g_gop1, deterministic=True)
+            self.assertEqual(int(out_gop1['actions'][0, 2].item()), 0)
+            self.assertAlmostEqual(float(out_gop1['wm_budget_coupling_flip_rate'].item()), 0.0, places=5)
+
     def test_wm_checkpoint_roundtrip_and_preflight_contracts(self):
         torch.manual_seed(123)
         rng = np.random.default_rng(123)
@@ -396,7 +430,6 @@ class TestD8WorldModelMPC(unittest.TestCase):
         self.assertLess(ms_per_frame, 2.5)
 
     def test_wm_20_update_noisy_physics_stress_test(self):
-        torch.set_num_threads(1)
         torch.manual_seed(20261120)
         rng = np.random.default_rng(20261120)
         model = ActorCritic(D8_WM_STATE)
