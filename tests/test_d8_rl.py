@@ -1,7 +1,7 @@
 """Unit and mechanics contracts for D8 Per-GOP Joint 3-Action RL (QP + Partition + In-Loop Filter)."""
 from dataclasses import asdict
 from pathlib import Path
-import tempfile, unittest
+import importlib.util, json, sys, tempfile, unittest
 import numpy as np
 import torch
 
@@ -224,6 +224,101 @@ class TestD8PerGopThreeActionRL(unittest.TestCase):
             loaded = load_checkpoint(ckpt, restored, restored_ppo, bind)
             self.assertEqual(loaded['episodes'], 8)
             self.assertEqual(model_hash(model), model_hash(restored))
+
+    def test_d8_and_x265_test30_eval_support(self):
+        from vvcrl.config import D8_FILT_NAMES, RATES, canonical, digest
+        eval_path = Path(__file__).resolve().parents[1] / 'scripts' / 'eval_heldout_test30.py'
+        spec = importlib.util.spec_from_file_location('eval_heldout_test30_mod', eval_path)
+        ev = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ev)
+
+        self.assertIn('d8_rl', ev.RL_METHODS)
+        self.assertIn('d8_rl', ev.ALL_METHODS)
+        self.assertIn('x265', ev.ALL_METHODS)
+
+        # Verify load_frozen_policy loads a D8_STATE checkpoint cleanly
+        torch.manual_seed(7)
+        model = ActorCritic(D8_STATE)
+        ppo_cfg = resolve_ppo_config(D8_STATE)
+        ppo = PPO(model, ppo_cfg)
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / 'd8_latest.pt'
+            bind = {'source': 'test_d8_eval', 'state_version': D8_STATE, 'ppo': asdict(ppo.config)}
+            save_checkpoint(ckpt, model, ppo, RatePrices(), 20, 160, bind, None, 20261120)
+            loaded_m, sv, prices, ident = ev.load_frozen_policy(ckpt, expected_sha256=digest(ckpt))
+            self.assertEqual(sv, D8_STATE)
+            self.assertEqual(ident['iteration'], 20)
+            self.assertEqual(model_hash(loaded_m), model_hash(model))
+            self.assertIn('50', prices)
+
+        # Verify summarize_test30 computes x265_vs_qpa, d8_rl_vs_qpa, and filter/partition summaries
+        vids = ['00000001-00000001', '00000002-00000002']
+        test_gt = {
+            v: {
+                'frames': [{'image_id': (vi + 1) * 100 + k, 'video_id': v, 'poc': k, 'boxes': [[10.0, 10.0, 60.0, 60.0]]} for k in (0, 6)],
+                'gt_sha256': canonical(v),
+            }
+            for vi, v in enumerate(vids)
+        }
+
+        def make_rows(method, ap_bias, kbps_scale):
+            rows = []
+            for vi, v in enumerate(vids):
+                for ri, rate in enumerate(RATES):
+                    dur = 256.0 / 30.0
+                    kbps = rate * kbps_scale * (0.98 + 0.01 * vi)
+                    bits = int(round(kbps * 1000.0 * dur))
+                    conf_tp = min(0.99, 0.45 + 0.10 * ri + ap_bias)
+                    preds = [
+                        {
+                            'image_id': f['image_id'],
+                            'boxes': [[10.0, 10.0, 60.0, 60.0, conf_tp]] + ([[200.0, 200.0, 240.0, 240.0, 0.60]] if ap_bias < 0 else []),
+                        }
+                        for f in test_gt[v]['frames']
+                    ]
+                    row = {
+                        'method': method,
+                        'video': v,
+                        'rate': rate,
+                        'duration_seconds': dur,
+                        'budget_bits': float(rate * 1000.0 * dur),
+                        'bits': bits,
+                        'actual_kbps': float(bits / dur / 1000.0),
+                        'psnr_y_10bit': 32.0 + ri + ap_bias * 2.0,
+                        'native_encode_ms_total': 1000.0 * kbps_scale,
+                        'native_encode_ms_per_frame': 1000.0 * kbps_scale / 256.0,
+                        'clip_ap': {'ap50_95': 0.20 + 0.05 * ri + ap_bias, 'ap50': 0.35 + 0.05 * ri + ap_bias},
+                        'predictions': preds,
+                        'timing_ms_per_frame': {'state': 1.0, 'decision': 0.5, 'encode_handshake': 4.0, 'detector_ap': 3.0},
+                        'action_counts': {},
+                        'action_counts_by_t': {},
+                    }
+                    if method == 'd8_rl':
+                        row['partition_action_diagnostics'] = {
+                            'fraction_p_bg_on': 1.0,
+                            'fraction_p_roi_on': 1.0,
+                            'joint_mode_fractions': {'(0,0)': 0.0, '(0,1)': 0.0, '(2,0)': 0.0, '(2,1)': 1.0},
+                        }
+                        row['filter_action_diagnostics'] = {
+                            'filt_lo_fractions': {n: (1.0 if n == 'default' else 0.0) for n in D8_FILT_NAMES},
+                            'filt_hi_fractions': {n: (1.0 if n == 'alf_off' else 0.0) for n in D8_FILT_NAMES},
+                            'joint_filter_fractions': {'(default,alf_off)': 1.0},
+                            'mean_qp_bins': {'roi_lo': -3.0, 'bg_lo': 5.0, 'bg_hi': 6.0},
+                        }
+                    rows.append(row)
+            return rows
+
+        all_results = {
+            'qpa': make_rows('qpa', 0.0, 1.00),
+            'x265': make_rows('x265', -0.05, 1.01),
+            'd8_rl': make_rows('d8_rl', +0.08, 0.96),
+        }
+        msum, comps = ev.summarize_test30(all_results, test_gt, ['qpa', 'x265', 'd8_rl'])
+        self.assertIn('x265_vs_qpa', comps)
+        self.assertIn('d8_rl_vs_qpa', comps)
+        self.assertIsNotNone(msum['d8_rl']['filter_action_summary'])
+        self.assertIsNotNone(msum['d8_rl']['partition_action_summary'])
+        self.assertAlmostEqual(msum['d8_rl']['filter_action_summary']['filt_lo_fractions']['default'], 1.0)
 
 
 if __name__ == '__main__':

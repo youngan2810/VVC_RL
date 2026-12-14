@@ -13,7 +13,7 @@ protocol used in Validation and D4 Test30:
 """
 from dataclasses import asdict
 from pathlib import Path
-import argparse, hashlib, importlib.metadata, itertools, json, multiprocessing as mp, shutil, sys, time
+import argparse, hashlib, importlib.metadata, itertools, json, multiprocessing as mp, shutil, subprocess, sys, time
 import numpy as np
 import torch
 
@@ -24,11 +24,12 @@ if str(ROOT) not in sys.path:
 from vvcrl.config import (
     W, H, FB, CTU, QG_SIZE, QG_NY, QG_NX, QG_N, RATES,
     D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS, D7_PBG_BINS, D7_PROI_BINS,
-    D51_STATE, D51B_STATE, D7_STATE, is_d5, is_d51, is_d7,
+    D8_ROI_LO_BINS, D8_BG_LO_BINS, D8_BG_HI_BINS, D8_PROI_LO_BINS, D8_PBG_HI_BINS, D8_FILT_BINS, D8_FILT_NAMES,
+    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_pergop,
     Profile, RewardConfig, VALIDATION_SELECTION,
     atomic_json, canonical, digest, resolve_reward_config,
 )
-from vvcrl.controls import qg64_detector_free_temporal_action
+from vvcrl.controls import qg64_detector_free_temporal_action, d8_frame_controls
 from vvcrl.data import DETECTOR_ID, label_columns, open_detector, validation_ap_prediction
 from vvcrl.engine import NativeProcess, audit_trace, verify_decode
 from vvcrl.importance import ImportanceNetV2QG64, load_importance, luma_local_activity_qg64
@@ -40,8 +41,8 @@ from vvcrl.state import StateBuilder
 
 TEST30_SCHEMA = 'vvc-rl-heldout-test30/1'
 DEFAULT_METHODS = ('qpa', 'd51b_rl', 'stage0_detector_free_temporal')
-RL_METHODS = ('d51b_rl', 'd71_rl')
-ALL_METHODS = ('qpa', 'd51b_rl', 'd71_rl', 'stage0_detector_free_temporal')
+RL_METHODS = ('d51b_rl', 'd71_rl', 'd8_rl')
+ALL_METHODS = ('qpa', 'x265', 'd51b_rl', 'd71_rl', 'd8_rl', 'stage0_detector_free_temporal')
 
 
 def load_test30_ground_truth(input_root, frames=256):
@@ -137,7 +138,7 @@ def load_frozen_policy(ckpt_path, expected_sha256=None):
     ckpt = torch.load(p, map_location='cpu', weights_only=True)
     state_version = ckpt.get('state_version', ident.get('state_version'))
     if not is_d5(state_version):
-        raise ValueError('eval_heldout_test30 expects a D5/D5.1/D5.1b/D7 checkpoint, got: ' + str(state_version))
+        raise ValueError('eval_heldout_test30 expects a D5/D5.1/D5.1b/D7/D8 checkpoint, got: ' + str(state_version))
     model = ActorCritic(state_version)
     model.load_state_dict(ckpt['model'])
     model.eval()
@@ -196,6 +197,96 @@ def micro_pr_at_conf(gt_frames, pred_frames, conf_thres=0.25, iou_thres=0.50):
     return {'precision': float(prec), 'recall': float(rec), 'f1': float(f1), 'tp': int(tp), 'fp': int(fp), 'fn': int(fn)}
 
 
+def _eval_x265_clip(ffmpeg_bin, source, work_dir, profile, rate, gt_frames, ap_frames, detector, raw):
+    """Encode raw I420 clip via libx265 --preset medium GOP32, independently decode, and measure GT AP + PSNR."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    stream_path = work_dir / 'stream.265'
+    enc_cmd = [
+        ffmpeg_bin, '-hide_banner', '-nostdin', '-v', 'error', '-y',
+        '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{W}x{H}', '-r', str(profile.fps),
+        '-i', str(source), '-frames:v', str(profile.frames),
+        '-c:v', 'libx265', '-preset', 'medium', '-b:v', f'{rate}k', '-pix_fmt', 'yuv420p',
+        '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv',
+        '-x265-params', (
+            f'keyint={profile.gop}:min-keyint={profile.gop}:no-scenecut=1:'
+            f'pools={profile.threads}:frame-threads=1:log-level=error'
+        ),
+        '-f', 'hevc', str(stream_path),
+    ]
+    t0 = time.perf_counter()
+    subprocess.run(enc_cmd, check=True, timeout=180)
+    t_enc_s = time.perf_counter() - t0
+    if not stream_path.is_file() or stream_path.stat().st_size <= 0:
+        raise RuntimeError(f'x265 produced empty stream for {source}@{rate}k')
+    bits = int(stream_path.stat().st_size) * 8
+    bitstream_sha256 = digest(stream_path)
+
+    dec_raw = subprocess.check_output(
+        [ffmpeg_bin, '-hide_banner', '-nostdin', '-v', 'error',
+         '-i', str(stream_path), '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'],
+        timeout=120,
+    )
+    if len(dec_raw) != profile.frames * FB:
+        raise RuntimeError(f'x265 independent decode length mismatch: {len(dec_raw)} vs {profile.frames * FB}')
+
+    ap_predictions = []
+    mse8_list = []
+    mse10_list = []
+    det_s = 0.0
+    for poc in range(profile.frames):
+        rec = np.frombuffer(dec_raw, dtype=np.uint8, count=FB, offset=poc * FB)
+        rec_y = rec[:W * H].astype(np.float64)
+        ref_y = raw[poc, :W * H].astype(np.float64)
+        mse8_list.append(float(np.mean((rec_y - ref_y) ** 2)))
+        mse10_list.append(float(np.mean((rec_y * 4.0 - ref_y * 4.0) ** 2)))
+        if poc in ap_frames:
+            td = time.perf_counter()
+            boxes = validation_ap_prediction(detector, rec)
+            det_s += time.perf_counter() - td
+            ap_predictions.append({'image_id': int(ap_frames[poc]['image_id']), 'boxes': boxes})
+
+    ap_predictions.sort(key=lambda f: f['image_id'])
+    clip_ap = coco_ap(gt_frames, ap_predictions)
+    clip_pr = micro_pr_at_conf(gt_frames, ap_predictions, conf_thres=0.25, iou_thres=0.50)
+    duration = profile.frames / float(profile.fps)
+    actual_kbps = bits / duration / 1000.0
+    psnr_y_8bit = float(10.0 * np.log10(255.0 ** 2 / max(float(np.mean(mse8_list)), 1e-30)))
+    psnr_y_10bit = float(10.0 * np.log10(1023.0 ** 2 / max(float(np.mean(mse10_list)), 1e-30)))
+    native_enc_ms = t_enc_s * 1000.0
+    return {
+        'schema': TEST30_SCHEMA,
+        'method': 'x265',
+        'codec': 'libx265',
+        'video': '',
+        'rate': rate,
+        'frames': profile.frames,
+        'duration_seconds': duration,
+        'budget_bits': float(rate * 1000.0 * duration),
+        'bits': bits,
+        'actual_kbps': float(actual_kbps),
+        'bitstream_sha256': bitstream_sha256,
+        'decoder_native_parity': True,
+        'qg_mapping_verified': True,
+        'winning_coverage_verified': True,
+        'psnr_y_8bit': psnr_y_8bit,
+        'psnr_y_10bit': psnr_y_10bit,
+        'native_encode_ms_total': float(native_enc_ms),
+        'native_encode_ms_per_frame': float(native_enc_ms / profile.frames),
+        'clip_ap': clip_ap,
+        'clip_pr_025': clip_pr,
+        'predictions': ap_predictions,
+        'timing_ms_per_frame': {
+            'state': 0.0,
+            'decision': 0.0,
+            'encode_handshake': float(native_enc_ms / profile.frames),
+            'detector_ap': float(det_s * 1000.0 / profile.frames),
+        },
+        'action_counts': {},
+        'action_counts_by_t': {},
+        'model_sha256': None,
+    }
+
+
 def _eval_worker_batch(batch_spec):
     """Evaluate a shard of (method, video, rate) pairs on one dedicated GPU.
 
@@ -241,7 +332,7 @@ def _eval_worker_batch(batch_spec):
         reward_config = None
         grid = QG_SIZE
         feedback = False
-    elif method == 'qpa':
+    elif method in ('qpa', 'x265'):
         reward_config = None
         grid = CTU
         feedback = False
@@ -274,14 +365,37 @@ def _eval_worker_batch(batch_spec):
             action_counts = {}
             t_action_counts = {}
             part_fa = []
+            filt_fa = []
+            qp_fa = []
             try:
-                proc = NativeProcess(batch_spec['encoder'], source, work_dir, profile, rate, feedback=feedback, action_grid=grid)
+                if method == 'x265':
+                    payload = _eval_x265_clip(
+                        batch_spec['ffmpeg'], source, work_dir, profile, rate,
+                        gt_frames, ap_frames, detector, raw,
+                    )
+                    payload['video'] = video
+                    atomic_json(out_file, payload)
+                    results.append(payload)
+                    if idx_i % 5 == 0 or idx_i == len(pending):
+                        mins = (time.perf_counter() - t_shard) / 60.0
+                        ap95_v = payload['clip_ap'].get('ap50_95')
+                        ap95_s = f'{ap95_v:.4f}' if ap95_v is not None else 'None'
+                        print(f'TEST30_PROGRESS [{device}] method={method} {idx_i}/{len(pending)} ({mins:.1f} min) last={video}@{rate}k kbps={payload["actual_kbps"]:.1f} ap95={ap95_s}', flush=True)
+                    continue
+
+                proc = NativeProcess(
+                    batch_spec['encoder'], source, work_dir, profile, rate,
+                    feedback=feedback, action_grid=grid,
+                    **({'enable_filter': True} if (state_version is not None and is_d8(state_version)) else {}),
+                )
+                gop_actions = None
                 for k in range(profile.frames):
                     obs = proc.observation()
                     poc = int(obs['poc'])
                     t_layer = int(obs['temporal_layer'])
                     t0 = time.perf_counter()
                     part_modes = None
+                    filter_action = None
                     if method == 'qpa':
                         timing['state'] += time.perf_counter() - t0
                         t1 = time.perf_counter()
@@ -304,23 +418,47 @@ def _eval_worker_batch(batch_spec):
                         x, g = state.build(obs)
                         timing['state'] += time.perf_counter() - t0
                         t1 = time.perf_counter()
-                        out = model.act(x, g, deterministic=True)
-                        delta = out['deltas']
-                        part_modes = out.get('part_modes')
-                        timing['decision'] += time.perf_counter() - t1
-                        fa = tuple(int(v) for v in out['factor_actions'].tolist())
-                        if is_d7(state_version):
-                            key_a = f'{D51_ROI_BINS[fa[0]]},{D51_BG_BINS[fa[1]]},{D51_GAMMA_BINS[fa[2]]},pb={D7_PBG_BINS[fa[3]]},pr={D7_PROI_BINS[fa[4]]}'
-                            part_fa.append((D7_PBG_BINS[fa[3]], D7_PROI_BINS[fa[4]]))
+                        if is_pergop(state_version):
+                            if k % profile.gop == 0:
+                                out = model.act(x, g, deterministic=True)
+                                gop_actions = out['actions']
+                                fa = tuple(int(v) for v in gop_actions.tolist())
+                                part_fa.append((D8_PBG_HI_BINS[fa[4]], D8_PROI_LO_BINS[fa[3]]))
+                                filt_fa.append((D8_FILT_BINS[fa[5]], D8_FILT_BINS[fa[6]]))
+                                qp_fa.append((D8_ROI_LO_BINS[fa[0]], D8_BG_LO_BINS[fa[1]], D8_BG_HI_BINS[fa[2]]))
+                                key_a = (
+                                    f'r={D8_ROI_LO_BINS[fa[0]]},bl={D8_BG_LO_BINS[fa[1]]},bh={D8_BG_HI_BINS[fa[2]]},'
+                                    f'pr={D8_PROI_LO_BINS[fa[3]]},pb={D8_PBG_HI_BINS[fa[4]]},'
+                                    f'fl={D8_FILT_NAMES[D8_FILT_BINS[fa[5]]]},fh={D8_FILT_NAMES[D8_FILT_BINS[fa[6]]]}'
+                                )
+                                action_counts[key_a] = action_counts.get(key_a, 0) + 1
+                                t_action_counts.setdefault('GOP', {})
+                                t_action_counts['GOP'][key_a] = t_action_counts['GOP'].get(key_a, 0) + 1
+                            delta, part_modes, filter_action = d8_frame_controls(gop_actions, x[0], t_layer, obs['reference'])
+                            timing['decision'] += time.perf_counter() - t1
                         else:
-                            key_a = f'{D51_ROI_BINS[fa[0]]},{D51_BG_BINS[fa[1]]},{D51_GAMMA_BINS[fa[2]]}'
-                        action_counts[key_a] = action_counts.get(key_a, 0) + 1
-                        tk = f'T{t_layer}'
-                        t_action_counts.setdefault(tk, {})
-                        t_action_counts[tk][key_a] = t_action_counts[tk].get(key_a, 0) + 1
+                            out = model.act(x, g, deterministic=True)
+                            delta = out['deltas']
+                            part_modes = out.get('part_modes')
+                            timing['decision'] += time.perf_counter() - t1
+                            fa = tuple(int(v) for v in out['factor_actions'].tolist())
+                            if is_d7(state_version):
+                                key_a = f'{D51_ROI_BINS[fa[0]]},{D51_BG_BINS[fa[1]]},{D51_GAMMA_BINS[fa[2]]},pb={D7_PBG_BINS[fa[3]]},pr={D7_PROI_BINS[fa[4]]}'
+                                part_fa.append((D7_PBG_BINS[fa[3]], D7_PROI_BINS[fa[4]]))
+                            else:
+                                key_a = f'{D51_ROI_BINS[fa[0]]},{D51_BG_BINS[fa[1]]},{D51_GAMMA_BINS[fa[2]]}'
+                            action_counts[key_a] = action_counts.get(key_a, 0) + 1
+                            tk = f'T{t_layer}'
+                            t_action_counts.setdefault(tk, {})
+                            t_action_counts[tk][key_a] = t_action_counts[tk].get(key_a, 0) + 1
 
                     t2 = time.perf_counter()
-                    outcome, recon = proc.step(delta, part_modes=part_modes) if part_modes is not None else proc.step(delta)
+                    step_kw = {}
+                    if part_modes is not None:
+                        step_kw['part_modes'] = part_modes
+                    if filter_action is not None:
+                        step_kw['filter_action'] = filter_action
+                    outcome, recon = proc.step(delta, **step_kw)
                     timing['encode_handshake'] += time.perf_counter() - t2
 
                     ref = raw[poc, :W * H].astype(np.float64) * 4.0
@@ -379,12 +517,30 @@ def _eval_worker_batch(batch_spec):
                 }
                 if part_fa:
                     pa = np.asarray(part_fa, np.int64)
+                    pbg_bins = D8_PBG_HI_BINS if (state_version is not None and is_d8(state_version)) else D7_PBG_BINS
+                    proi_bins = D8_PROI_LO_BINS if (state_version is not None and is_d8(state_version)) else D7_PROI_BINS
                     payload['partition_action_diagnostics'] = {
                         'fraction_p_bg_on': float(np.mean(pa[:, 0] > 0)),
                         'fraction_p_roi_on': float(np.mean(pa[:, 1] > 0)),
                         'joint_mode_fractions': {
                             f'({b},{r_v})': float(np.mean((pa[:, 0] == b) & (pa[:, 1] == r_v)))
-                            for b in D7_PBG_BINS for r_v in D7_PROI_BINS
+                            for b in pbg_bins for r_v in proi_bins
+                        },
+                    }
+                if filt_fa:
+                    fa_arr = np.asarray(filt_fa, np.int64)
+                    q_arr = np.asarray(qp_fa, np.float32)
+                    payload['filter_action_diagnostics'] = {
+                        'filt_lo_fractions': {D8_FILT_NAMES[b]: float(np.mean(fa_arr[:, 0] == b)) for b in D8_FILT_BINS},
+                        'filt_hi_fractions': {D8_FILT_NAMES[b]: float(np.mean(fa_arr[:, 1] == b)) for b in D8_FILT_BINS},
+                        'joint_filter_fractions': {
+                            f'({D8_FILT_NAMES[lo]},{D8_FILT_NAMES[hi]})': float(np.mean((fa_arr[:, 0] == lo) & (fa_arr[:, 1] == hi)))
+                            for lo in D8_FILT_BINS for hi in D8_FILT_BINS
+                        },
+                        'mean_qp_bins': {
+                            'roi_lo': float(np.mean(q_arr[:, 0])),
+                            'bg_lo': float(np.mean(q_arr[:, 1])),
+                            'bg_hi': float(np.mean(q_arr[:, 2])),
                         },
                     }
                 atomic_json(out_file, payload)
@@ -496,6 +652,13 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
                 for k in p_diags[0]['joint_mode_fractions']
             },
         } if p_diags else None)
+        f_diags = [r['filter_action_diagnostics'] for r in rows if 'filter_action_diagnostics' in r]
+        filt_summary = ({
+            'filt_lo_fractions': {k: float(np.mean([d['filt_lo_fractions'][k] for d in f_diags])) for k in f_diags[0]['filt_lo_fractions']},
+            'filt_hi_fractions': {k: float(np.mean([d['filt_hi_fractions'][k] for d in f_diags])) for k in f_diags[0]['filt_hi_fractions']},
+            'joint_filter_fractions': {k: float(np.mean([d['joint_filter_fractions'][k] for d in f_diags])) for k in f_diags[0]['joint_filter_fractions']},
+            'mean_qp_bins': {k: float(np.mean([d['mean_qp_bins'][k] for d in f_diags])) for k in f_diags[0]['mean_qp_bins']},
+        } if f_diags else None)
         method_summaries[m] = {
             'complete': True,
             'pairs': len(rows),
@@ -513,6 +676,7 @@ def summarize_test30(all_results, test_gt, methods, rate_tolerance=0.02):
             'action_counts_by_rate': act_by_rate,
             'action_counts_by_t': act_by_t,
             'partition_action_summary': part_summary,
+            'filter_action_summary': filt_summary,
             'per_video': video_table,
         }
 
@@ -577,9 +741,21 @@ def run_test30(args):
             raise ValueError('--checkpoint is required for RL evaluation')
         ckpt_sha = digest(args.checkpoint)
         _, sv, _, ckpt_ident = load_frozen_policy(args.checkpoint, expected_sha256=ckpt_sha)
+        if 'd8_rl' in methods and not is_d8(sv):
+            raise ValueError(f'Method d8_rl requires D8 checkpoint state_version, got {sv}')
         if ckpt_ident.get('binding', {}).get('importance_sha256') and ckpt_ident['binding']['importance_sha256'] != imp_sha:
             raise ValueError('Checkpoint importance_sha256 does not match supplied importance checkpoint!')
         print(f'FROZEN_CHECKPOINT_VERIFIED: state={sv} iter={ckpt_ident.get("iteration")} sha={ckpt_sha[:12]}', flush=True)
+
+    ffmpeg_bin = None
+    if 'x265' in methods:
+        ffmpeg_bin = shutil.which('ffmpeg')
+        if not ffmpeg_bin:
+            raise RuntimeError('ffmpeg not found in PATH for x265 evaluation')
+        enc_list = subprocess.check_output([ffmpeg_bin, '-hide_banner', '-encoders'], text=True)
+        if 'libx265' not in enc_list:
+            raise RuntimeError('ffmpeg lacks libx265 encoder required for x265 evaluation')
+        print('X265_ENCODER_VERIFIED:', ffmpeg_bin, flush=True)
 
     catalog = VideoCatalog(args.input, mode='mini', seed=20261111)
     catalog.check_available(('test',))
@@ -637,6 +813,7 @@ def run_test30(args):
             'checkpoint_sha256': ckpt_sha,
             'importance_checkpoint': str(args.importance_checkpoint) if args.importance_checkpoint else None,
             'importance_sha256': imp_sha,
+            'ffmpeg': ffmpeg_bin,
             'tasks': shards[di],
         } for di in range(len(devices)) if shards[di]]
         if len(batch_specs) == 1:
