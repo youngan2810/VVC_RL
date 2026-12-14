@@ -75,6 +75,10 @@ D8_PPO_MINIBATCH=32
 D8_GAE_LAMBDA=0.95
 D8_ENTROPY_COEF=0.005
 D8_TARGET_KL=0.03
+D8_MLP_RESIDUAL_SCALE=0.15
+D8_SKIP_LR_MULT=3.0
+D8_MLP_LR_MULT=0.3
+D8_MLP_WEIGHT_DECAY=1e-2
 D51_PPO_EPOCHS=4
 D51_GAE_LAMBDA=0.985
 D51B_ENTROPY_COEF=0.001
@@ -163,7 +167,7 @@ class RewardConfig:
 def resolve_reward_config(state_version=LEGACY_STATE,config=None):
     state_shape(state_version)
     if config is None:
-        if state_version==D8_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
+        if state_version==D8_STATE:config=RewardConfig(D51_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
         elif state_version==D7_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D7_RATE_SAVE_COEF)
         elif state_version==D51B_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D51B_RATE_SAVE_COEF)
         elif state_version==D51_STATE:config=RewardConfig(D51_REWARD,rate_save_coef=D51_RATE_SAVE_COEF)

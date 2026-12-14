@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from .config import (Profile,FB,W,H,QG_SIZE,QG_N,atomic_json,digest,LEGACY_STATE,FEEDBACK_STATE,
                      RewardConfig,D1_STATE,D2_STATE,D3_STATE,D5_STATE,D8_STATE,COMBINED_REWARD,ONLINE_REWARD,
-                     D5_REWARD,D51B_REWARD,D5_RATE_SAVE_COEF,D8_RATE_SAVE_COEF)
+                     D5_REWARD,D51_REWARD,D5_RATE_SAVE_COEF,D8_RATE_SAVE_COEF)
 from .episode import run_episode
 from .model import ActorCritic,model_hash
 from .ppo import PPO,residual_mechanics_ok
@@ -120,10 +120,10 @@ def run_smoke(toolchain,output):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(721);m8=ActorCritic(D8_STATE);prof64=Profile(frames=64)
         src64=root/'fixture64.yuv';boxes64=fixture(src64,frames=64)
-        from .config import D51B_REWARD_PROTOCOL
+        from .config import D51_REWARD_PROTOCOL
         syn64_frames=[{'image_id':k+1,'video_id':'fixture','poc':k,'boxes':[b[:4] for b in boxes64[k]]} for k in range(0,prof64.frames,6)]
-        syn64={'protocol':D51B_REWARD_PROTOCOL,'frames':syn64_frames,'gt_sha256':hashlib.sha256(canonical(syn64_frames).encode()).hexdigest()}
-        cfg8=RewardConfig(D51B_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
+        syn64={'protocol':D51_REWARD_PROTOCOL,'frames':syn64_frames,'gt_sha256':hashlib.sha256(canonical(syn64_frames).encode()).hexdigest()}
+        cfg8=RewardConfig(D51_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
         anc8,_=run_episode(encoder=toolchain['encoder'],decoder=toolchain['decoder'],source=src64,boxes=boxes64,detector=detector,detector_identity=identity,
             profile=prof64,rate=120,folder=root/'d8_anchor',deterministic=True,split='train',state_version=D8_STATE,reward_config=cfg8,training_gt=syn64)
         res8,batch8=run_episode(encoder=toolchain['encoder'],decoder=toolchain['decoder'],source=src64,boxes=boxes64,detector=detector,detector_identity=identity,

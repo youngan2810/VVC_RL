@@ -7,9 +7,10 @@ import torch
 
 from vvcrl.config import (
     W, H, FB, QG_NY, QG_NX, QG_N, Profile,
-    D51B_STATE, D7_STATE, D8_STATE, D51B_REWARD,
+    D51B_STATE, D7_STATE, D8_STATE, D51_REWARD, D51B_REWARD,
     D8_ROI_LO_BINS, D8_BG_LO_BINS, D8_BG_HI_BINS,
     D8_PROI_LO_BINS, D8_PBG_HI_BINS, D8_FILT_BINS,
+    D8_MLP_RESIDUAL_SCALE, D8_SKIP_LR_MULT, D8_MLP_LR_MULT, D8_MLP_WEIGHT_DECAY,
     is_d8, is_pergop, transitions_per_episode,
     resolve_ppo_config, resolve_reward_config,
 )
@@ -32,7 +33,8 @@ class TestD8PerGopThreeActionRL(unittest.TestCase):
 
         ppo8 = resolve_ppo_config(D8_STATE)
         rew8 = resolve_reward_config(D8_STATE)
-        self.assertEqual(rew8.version, D51B_REWARD)
+        self.assertEqual(rew8.version, D51_REWARD)
+        self.assertFalse(rew8.relative_train_cap)
         self.assertAlmostEqual(rew8.rate_save_coef, 0.08)
         self.assertEqual(ppo8.minibatch, 32)
         self.assertEqual(ppo8.epochs, 6)
@@ -41,7 +43,9 @@ class TestD8PerGopThreeActionRL(unittest.TestCase):
         self.assertAlmostEqual(ppo8.target_kl, 0.03)
 
         # Prior locked baselines stay bit-exact unchanged
+        self.assertEqual(resolve_reward_config(D51B_STATE).version, D51B_REWARD)
         self.assertAlmostEqual(resolve_reward_config(D51B_STATE).rate_save_coef, 0.025)
+        self.assertEqual(resolve_reward_config(D7_STATE).version, D51B_REWARD)
         self.assertAlmostEqual(resolve_ppo_config(D7_STATE).learning_rate, 1.5e-4)
 
     def test_d8_frame_controls_reproduce_probe_oracle_configs_exact(self):
@@ -91,6 +95,9 @@ class TestD8PerGopThreeActionRL(unittest.TestCase):
         ap, cp = model.actor_parameters(), model.critic_parameters()
         self.assertFalse(set(map(id, ap)) & set(map(id, cp)))
         self.assertEqual(set(map(id, ap + cp)), set(map(id, model.parameters())))
+        skip_p, mlp_p = model.d8_actor_param_groups()
+        self.assertFalse(set(map(id, skip_p)) & set(map(id, mlp_p)))
+        self.assertEqual(set(map(id, skip_p + mlp_p)), set(map(id, ap)))
 
         x = torch.zeros((4, 9, QG_NY, QG_NX), dtype=torch.float32)
         x[:, 0, 0:2, :] = 0.05
@@ -104,14 +111,14 @@ class TestD8PerGopThreeActionRL(unittest.TestCase):
         out = model.evaluate(x, g, deterministic=True)
         act = out['actions'].numpy()
         self.assertEqual(act.shape, (4, 7))
-        # Warm-start argmax equals D7.1 + f8_alf_off on all rows
+        # Warm-start argmax equals D7.1 + f12_alf_off_t0_on on all rows
         for row in act:
             self.assertEqual(D8_ROI_LO_BINS[row[0]], -3)
             self.assertEqual(D8_BG_LO_BINS[row[1]], 5)
             self.assertEqual(D8_BG_HI_BINS[row[2]], 6)
             self.assertEqual(D8_PROI_LO_BINS[row[3]], 1)
             self.assertEqual(D8_PBG_HI_BINS[row[4]], 2)
-            self.assertEqual(D8_FILT_BINS[row[5]], 1)
+            self.assertEqual(D8_FILT_BINS[row[5]], 0)
             self.assertEqual(D8_FILT_BINS[row[6]], 1)
 
         # Replay exact log_prob and value
@@ -121,12 +128,59 @@ class TestD8PerGopThreeActionRL(unittest.TestCase):
         with self.assertRaises(ValueError):
             model.evaluate(x, g, actions=torch.zeros((4, 5), dtype=torch.long))
 
+        # Bounded MLP residual invariant: |logits - skip(s_ctrl)| <= D8_MLP_RESIDUAL_SCALE
+        # Even if MLP head weights are scaled 100x, MLP alone cannot flip warm-start argmax
+        # for bg_lo, proi_lo, pbg_hi, filt_lo, filt_hi.
+        with torch.no_grad():
+            s_ctrl = torch.stack([
+                torch.ones_like(g[:, 0]),
+                g[:, 0],
+                ((g[:, 5] - 0.50) * 4.0).clamp(-3.0, 3.0),
+                (g[:, 18] * 4.0).clamp(-2.0, 2.0),
+                g[:, 19].clamp(-1.0, 1.0),
+                ((g[:, 20] - 0.25) * 3.0).clamp(-2.0, 2.0),
+                ((g[:, 22] - 0.30) * 3.0).clamp(-2.0, 2.0),
+            ], dim=1)
+            for name, _, _, _ in model._d8_head_specs:
+                skip_lg = getattr(model, f'd8_skip_{name}')(s_ctrl)
+                diff = (out[f'{name}_logits'] - skip_lg).abs().max().item()
+                self.assertLessEqual(diff, D8_MLP_RESIDUAL_SCALE + 1e-6)
+
+            for name, _, _, _ in model._d8_head_specs:
+                head = getattr(model, f'd8_{name}_head')
+                head.weight.mul_(100.0)
+                head.bias.add_(torch.linspace(-10.0, 10.0, head.bias.numel()))
+            # Zero context slopes on skip so only intercept + scaled MLP act
+            for name, _, _, _ in model._d8_head_specs:
+                getattr(model, f'd8_skip_{name}').weight[:, 1:].zero_()
+            extreme_out = model.evaluate(x, g, deterministic=True)
+            for name, _, _, _ in model._d8_head_specs:
+                skip_lg = getattr(model, f'd8_skip_{name}')(s_ctrl)
+                diff = (extreme_out[f'{name}_logits'] - skip_lg).abs().max().item()
+                self.assertLessEqual(diff, D8_MLP_RESIDUAL_SCALE + 1e-6)
+            ext_act = extreme_out['actions'].numpy()
+            for row in ext_act:
+                self.assertEqual(D8_BG_LO_BINS[row[1]], 5)
+                self.assertEqual(D8_PROI_LO_BINS[row[3]], 1)
+                self.assertEqual(D8_PBG_HI_BINS[row[4]], 2)
+                self.assertEqual(D8_FILT_BINS[row[5]], 0)
+                self.assertEqual(D8_FILT_BINS[row[6]], 1)
+
     def test_d8_ppo_update_and_checkpoint_roundtrip(self):
         torch.manual_seed(123)
         rng = np.random.default_rng(123)
         model = ActorCritic(D8_STATE)
         ppo_cfg = resolve_ppo_config(D8_STATE)
         ppo = PPO(model, ppo_cfg)
+        self.assertIsInstance(ppo.optimizer, torch.optim.AdamW)
+        pg_by_name = {pg['name']: pg for pg in ppo.optimizer.param_groups}
+        self.assertEqual(set(pg_by_name.keys()), {'actor_skip', 'actor_mlp', 'critic'})
+        self.assertAlmostEqual(pg_by_name['actor_skip']['lr'], ppo_cfg.learning_rate * D8_SKIP_LR_MULT)
+        self.assertAlmostEqual(pg_by_name['actor_skip']['weight_decay'], 0.0)
+        self.assertAlmostEqual(pg_by_name['actor_mlp']['lr'], ppo_cfg.learning_rate * D8_MLP_LR_MULT)
+        self.assertAlmostEqual(pg_by_name['actor_mlp']['weight_decay'], D8_MLP_WEIGHT_DECAY)
+        self.assertAlmostEqual(pg_by_name['critic']['lr'], ppo_cfg.learning_rate)
+        self.assertAlmostEqual(pg_by_name['critic']['weight_decay'], 0.0)
 
         # Test both small preflight batch (16 transitions = 2 clips) and full 64-transition batch (8 clips)
         for n in (16, 64):

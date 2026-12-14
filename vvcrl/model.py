@@ -7,6 +7,7 @@ from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
                      D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,
                      D8_ROI_LO_BINS,D8_BG_LO_BINS,D8_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,
+                     D8_MLP_RESIDUAL_SCALE,
                      uses_budget_offset,uses_disjoint_critic)
 
 class ActorCritic(nn.Module):
@@ -199,11 +200,11 @@ class ActorCritic(nn.Module):
         self.actor=nn.Sequential(nn.Linear(ctx,96),nn.Tanh())
         self._d8_head_specs=(
             ('roi_lo',D8_ROI_LO_BINS,-3,0.55),
-            ('bg_lo',D8_BG_LO_BINS,5,0.55),
+            ('bg_lo',D8_BG_LO_BINS,5,0.45),
             ('bg_hi',D8_BG_HI_BINS,6,0.55),
-            ('proi_lo',D8_PROI_LO_BINS,1,0.60),
-            ('pbg_hi',D8_PBG_HI_BINS,2,0.60),
-            ('filt_lo',D8_FILT_BINS,1,0.55),
+            ('proi_lo',D8_PROI_LO_BINS,1,0.65),
+            ('pbg_hi',D8_PBG_HI_BINS,2,0.65),
+            ('filt_lo',D8_FILT_BINS,0,0.45),
             ('filt_hi',D8_FILT_BINS,1,0.55),
         )
         def _gap(p,k):return math.log((p/(1.0-p))*(k-1))
@@ -225,6 +226,12 @@ class ActorCritic(nn.Module):
         self.register_buffer('_d8_roi_lo',torch.tensor(D8_ROI_LO_BINS,dtype=torch.float32),persistent=False)
         self.register_buffer('_d8_bg_lo',torch.tensor(D8_BG_LO_BINS,dtype=torch.float32),persistent=False)
         self.register_buffer('_d8_bg_hi',torch.tensor(D8_BG_HI_BINS,dtype=torch.float32),persistent=False)
+
+    def d8_actor_param_groups(self):
+        if not is_d8(self.state_version):raise ValueError('d8_actor_param_groups requires D8 state_version')
+        skip_mods=[getattr(self,f'd8_skip_{name}') for name,_,_,_ in self._d8_head_specs]
+        mlp_mods=[self.spatial,self.global_net,self.actor]+[getattr(self,f'd8_{name}_head') for name,_,_,_ in self._d8_head_specs]
+        return [p for m in skip_mods for p in m.parameters()],[p for m in mlp_mods for p in m.parameters()]
 
     def actor_parameters(self):
         if is_d8(self.state_version):
@@ -441,7 +448,7 @@ class ActorCritic(nn.Module):
         ],dim=1)
         logits_map={};dists=[]
         for name,bins,_,_ in self._d8_head_specs:
-            lg=getattr(self,f'd8_skip_{name}')(s_ctrl)+0.5*torch.tanh(getattr(self,f'd8_{name}_head')(h))
+            lg=getattr(self,f'd8_skip_{name}')(s_ctrl)+D8_MLP_RESIDUAL_SCALE*torch.tanh(getattr(self,f'd8_{name}_head')(h))
             logits_map[name]=lg
             dists.append((name,len(bins),lg,Categorical(logits=lg)))
         if actions is None:

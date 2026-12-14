@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from .config import (PPOConfig,D_STATES,ISOLATED_STATES,REGION_STATES,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d51,is_d51b,is_d7,is_d8,
                      BUDGET_VALUE_SCALE,resolve_ppo_config,grid_dims,
+                     D8_SKIP_LR_MULT,D8_MLP_LR_MULT,D8_MLP_WEIGHT_DECAY,
                      uses_isolated_clipping,uses_disjoint_critic,uses_budget_offset)
 
 def gae(rewards,values,terminated,gamma=1.,lam=.95,last_value=0.):
@@ -210,8 +211,19 @@ class PPO:
         # Separate Adam parameter groups have independent per-parameter moments.
         # D1 retains the original joint clipping to isolate representation;
         # D1-isolated and later variants use separate clipping budgets.
-        params=[{'params':ap,'name':'actor'},{'params':cp,'name':'critic'}] if self.isolated else model.parameters()
-        self.optimizer=torch.optim.Adam(params,lr=config.learning_rate)
+        if is_d8(model.state_version):
+            skip_p,mlp_p=model.d8_actor_param_groups()
+            if set(map(id,skip_p)) & set(map(id,mlp_p)) or set(map(id,skip_p+mlp_p))!=set(map(id,ap)):
+                raise ValueError('D8 actor skip/MLP parameter partition is not disjoint and exhaustive')
+            params=[
+                {'params':skip_p,'name':'actor_skip','lr':config.learning_rate*D8_SKIP_LR_MULT,'weight_decay':0.0},
+                {'params':mlp_p,'name':'actor_mlp','lr':config.learning_rate*D8_MLP_LR_MULT,'weight_decay':D8_MLP_WEIGHT_DECAY},
+                {'params':cp,'name':'critic','lr':config.learning_rate,'weight_decay':0.0},
+            ]
+            self.optimizer=torch.optim.AdamW(params,lr=config.learning_rate)
+        else:
+            params=[{'params':ap,'name':'actor'},{'params':cp,'name':'critic'}] if self.isolated else model.parameters()
+            self.optimizer=torch.optim.Adam(params,lr=config.learning_rate)
     def update(self,batch,diagnostics_path=None):
         c=self.config;m=self.model
         done_flags=np.asarray(batch['done'])
