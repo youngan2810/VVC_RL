@@ -7,6 +7,7 @@ from .config import Profile,PPOConfig,RewardConfig,atomic_json,digest,LEGACY_STA
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash
 from .ppo import PPO,residual_mechanics_ok
+from .world_model import make_learner
 from .collect import collect,load_batches
 from .gates import required_checks,binding,write_gate
 from .native_smoke import run_smoke
@@ -40,7 +41,7 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
         from .locked.pixels import verify_conversion
         atomic_json(output/'RGB_PROTOCOL.json',verify_conversion());checks['rgb_protocol']=True
         native=run_smoke(toolchain,output/'native_smoke');checks.update(native['checks'])
-        torch.set_num_threads(1);torch.manual_seed(seed);model=ActorCritic(state_version);ppo=PPO(model,ppo_config)
+        torch.set_num_threads(1);torch.manual_seed(seed);model=ActorCritic(state_version);ppo=make_learner(model,ppo_config)
         snapshot=output/'collector_initial.pt';torch.save({'model':model.state_dict(),'state_version':state_version},snapshot)
         catalog=VideoCatalog(input_root,mode=dataset_mode,seed=20261111)
         catalog.check_available(('train','val'))
@@ -78,7 +79,7 @@ def full_preflight(root,output,toolchain,input_root,tools,profile=Profile(),work
         after=output/'mechanical_checkpoint.pt';prices=RatePrices();prices.update([r['result'] for r in train],config=reward_config)
         rng=torch.get_rng_state().clone()
         save_checkpoint(after,model,ppo,prices,1,len(train),bind,0.,seed)
-        restored=ActorCritic(state_version);restored_ppo=PPO(restored,ppo_config)
+        restored=ActorCritic(state_version);restored_ppo=make_learner(restored,ppo_config)
         restored_state=load_checkpoint(after,restored,restored_ppo,bind)
         checks['checkpoint_reload']=model_hash(restored)==model_hash(model) and torch.equal(torch.get_rng_state(),rng) and restored_state['prices']==prices.state() and restored_state['iteration']==1 and restored_state['episodes']==len(train)
         if not checks['checkpoint_reload']:raise ValueError('Production checkpoint reload failed')

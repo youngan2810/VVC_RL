@@ -52,15 +52,17 @@ D51_STATE='d51-qg64-ortho-focus-v1'
 D51B_STATE='d51b-qg64-ortho-split-v1'
 D7_STATE='d7-qg64-joint-qp-part-v1'
 D8_STATE='d8-qg64-pergop-3act-v1'
-D5_FAMILY=(D5_STATE,D51_STATE,D51B_STATE,D7_STATE,D8_STATE)
-D51_FAMILY=(D51_STATE,D51B_STATE,D7_STATE,D8_STATE)
+D8_WM_STATE='d8-wm-mpc-pergop-3act-v1'
+D8_FAMILY=(D8_STATE,D8_WM_STATE)
+D5_FAMILY=(D5_STATE,D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
+D51_FAMILY=(D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
 ONLINE_STATES=(D3_STATE,D4_STATE)
 D_STATES=(D1_STATE,D1_ISOLATED_STATE,D2_STATE,D2_NEUTRAL_STATE,*ONLINE_STATES)
 REGION_STATES=(D2_STATE,D2_NEUTRAL_STATE,*ONLINE_STATES)
 ISOLATED_STATES=(D1_ISOLATED_STATE,*REGION_STATES)
 STATE_SHAPES={LEGACY_STATE:(8,15),FEEDBACK_STATE:(11,18),
               **{v:(11,18) for v in D_STATES},**{v:(11,20) for v in ONLINE_STATES},
-              D5_STATE:(9,23),D51_STATE:(9,23),D51B_STATE:(9,23),D7_STATE:(9,23),D8_STATE:(9,23)}
+              D5_STATE:(9,23),D51_STATE:(9,23),D51B_STATE:(9,23),D7_STATE:(9,23),D8_STATE:(9,23),D8_WM_STATE:(9,23)}
 BUDGET_VALUE_SCALE=100.
 D5_RATE_SAVE_COEF=0.08
 D51_RATE_SAVE_COEF=0.015
@@ -79,6 +81,21 @@ D8_MLP_RESIDUAL_SCALE=0.15
 D8_SKIP_LR_MULT=3.0
 D8_MLP_LR_MULT=0.3
 D8_MLP_WEIGHT_DECAY=1e-2
+D8_WM_ENSEMBLE_SIZE=5
+D8_WM_BUFFER_CAPACITY=2048
+D8_WM_BATCH_SIZE=64
+D8_WM_TRAIN_STEPS=24
+D8_WM_INIT_TRAIN_STEPS=32
+D8_WM_LR=1e-3
+D8_WM_SKIP_LR_MULT=2.0
+D8_WM_SKIP_WEIGHT_DECAY=2e-3
+D8_WM_MLP_WEIGHT_DECAY=1e-2
+D8_WM_BETA_NLL=0.5
+D8_WM_WARMUP_GOPS=192
+D8_WM_UNCERTAINTY_BETA=0.75
+D8_WM_MPC_TEMP=0.35
+D8_WM_DU_CLIP=8.0
+D8_WM_DR_CLIP=1.5
 D51_PPO_EPOCHS=4
 D51_GAE_LAMBDA=0.985
 D51B_ENTROPY_COEF=0.001
@@ -87,8 +104,9 @@ def is_d5(version):return version in D5_FAMILY
 def is_d51(version):return version in D51_FAMILY
 def is_d51b(version):return version in (D51B_STATE,D7_STATE)
 def is_d7(version):return version==D7_STATE
-def is_d8(version):return version==D8_STATE
-def is_pergop(version):return version==D8_STATE
+def is_d8(version):return version in D8_FAMILY
+def is_d8_wm(version):return version==D8_WM_STATE
+def is_pergop(version):return version in D8_FAMILY
 def transitions_per_episode(version,profile):
     frames=profile['frames'] if isinstance(profile,dict) else profile.frames
     if not is_pergop(version):return frames
@@ -115,7 +133,7 @@ COMBINED_REWARD='task-budget-v3-progressive-soft-iou'
 
 def validate_experiment(state_version,reward_config):
     state_shape(state_version);reward_config.validate()
-    if state_version in (D51B_STATE,D7_STATE,D8_STATE):
+    if state_version in (D51B_STATE,D7_STATE,*D8_FAMILY):
         if reward_config.version not in (D51B_REWARD,D51_REWARD,D5_REWARD,GT_REWARD):raise ValueError('D5.1b/D7/D8 requires a D5.1b/D5.1/D5/GT task reward')
     elif state_version==D51_STATE:
         if reward_config.version not in (D51_REWARD,D5_REWARD,GT_REWARD):raise ValueError('D5.1 requires task-budget-v7-gop-ap-rate, task-budget-v6-gop-gt-rate or task-budget-v5-online-gt-ap50-95')
@@ -167,7 +185,7 @@ class RewardConfig:
 def resolve_reward_config(state_version=LEGACY_STATE,config=None):
     state_shape(state_version)
     if config is None:
-        if state_version==D8_STATE:config=RewardConfig(D51_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
+        if state_version in D8_FAMILY:config=RewardConfig(D51_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
         elif state_version==D7_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D7_RATE_SAVE_COEF)
         elif state_version==D51B_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D51B_RATE_SAVE_COEF)
         elif state_version==D51_STATE:config=RewardConfig(D51_REWARD,rate_save_coef=D51_RATE_SAVE_COEF)
@@ -210,7 +228,9 @@ def resolve_ppo_config(state_version=LEGACY_STATE,config=None):
     """
     state_shape(state_version)
     if config is None:
-        if state_version==D8_STATE:
+        if state_version==D8_WM_STATE:
+            config=PPOConfig(learning_rate=D8_WM_LR,epochs=D8_WM_TRAIN_STEPS,minibatch=D8_WM_BATCH_SIZE,gae_lambda=D8_GAE_LAMBDA,entropy_coef=D8_ENTROPY_COEF,target_kl=D8_TARGET_KL)
+        elif state_version==D8_STATE:
             config=PPOConfig(learning_rate=D8_PPO_LR,epochs=D8_PPO_EPOCHS,minibatch=D8_PPO_MINIBATCH,gae_lambda=D8_GAE_LAMBDA,entropy_coef=D8_ENTROPY_COEF,target_kl=D8_TARGET_KL)
         elif state_version==D7_STATE:
             config=PPOConfig(learning_rate=D7_PPO_LR,epochs=D51_PPO_EPOCHS,gae_lambda=D51_GAE_LAMBDA,entropy_coef=D51B_ENTROPY_COEF)

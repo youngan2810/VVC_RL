@@ -8,6 +8,7 @@ from .config import (Profile,PPOConfig,RewardConfig,RATES,atomic_json,digest,LEG
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash,state_dict_hash
 from .ppo import PPO,policy_state_diagnostics
+from .world_model import make_learner
 from .reward import RatePrices
 from .validation import validation_summary,rd_validation_summary,better_rd_checkpoint,selection_progress,rollout_summary
 from .collect import collect,load_batches
@@ -60,9 +61,11 @@ def save_checkpoint(path,model,ppo,prices,iteration,episodes,bind,best,seed):
     if bind.get('state_version',LEGACY_STATE)!=model.state_version:raise ValueError('Checkpoint state schema differs from model')
     if ppo.model is not model:raise ValueError('Checkpoint optimizer/model mismatch')
     p=Path(path);p.parent.mkdir(parents=True,exist_ok=True);tmp=p.with_name(p.name+'.tmp')
-    torch.save({'schema':CHECKPOINT_SCHEMA,'model':model.state_dict(),'optimizer':ppo.optimizer.state_dict(),
+    payload={'schema':CHECKPOINT_SCHEMA,'model':model.state_dict(),'optimizer':ppo.optimizer.state_dict(),
       'prices':prices.state(),'iteration':iteration,'episodes':episodes,'binding':bind,'best_validation':best,'seed':seed,
-      'torch_rng':torch.get_rng_state(),'model_sha256':model_hash(model),'ppo_config':asdict(ppo.config),'state_version':model.state_version},tmp)
+      'torch_rng':torch.get_rng_state(),'model_sha256':model_hash(model),'ppo_config':asdict(ppo.config),'state_version':model.state_version}
+    if hasattr(ppo,'extra_state_dict'):payload['learner_state']=ppo.extra_state_dict()
+    torch.save(payload,tmp)
     tmp.replace(p);atomic_json(p.with_suffix('.identity.json'),{'sha256':digest(p),'model_sha256':model_hash(model),'iteration':iteration,'binding':bind,'checkpoint_schema':CHECKPOINT_SCHEMA,'state_version':model.state_version})
 
 def load_checkpoint(path,model,ppo,expected):
@@ -83,6 +86,7 @@ def load_checkpoint(path,model,ppo,expected):
     weights=c['model'];target=model.state_dict()
     if set(weights)!=set(target) or any(weights[k].shape!=target[k].shape or weights[k].dtype!=target[k].dtype for k in target) or state_dict_hash(weights)!=c['model_sha256']:raise ValueError('Checkpoint weight identity/shape differs')
     model.load_state_dict(weights);ppo.optimizer.load_state_dict(c['optimizer'])
+    if 'learner_state' in c and hasattr(ppo,'load_extra_state_dict'):ppo.load_extra_state_dict(c['learner_state'])
     if model_hash(model)!=c['model_sha256']:raise ValueError('Checkpoint weight identity differs')
     torch.set_rng_state(c['torch_rng']);return c
 
@@ -159,7 +163,7 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
     if resume and train_gt and json.loads((output/'TRAINING_GT.json').read_text())!=train_gt:
         raise ValueError('Resume Training GT coverage/identity differs')
     torch.set_num_threads(1);torch.manual_seed(seed)
-    model=ActorCritic(state_version);ppo=PPO(model,ppo_config);prices=RatePrices();iteration=episodes=0;best=None if rd_selection else 0.;pending=False
+    model=ActorCritic(state_version);ppo=make_learner(model,ppo_config);prices=RatePrices();iteration=episodes=0;best=None if rd_selection else 0.;pending=False
     if resume:
         state=load_checkpoint(resume,model,ppo,bind);iteration=state['iteration'];episodes=state['episodes'];seed=state['seed'];best=state['best_validation']
         if seed!=run_contract['seed']:raise ValueError('Checkpoint seed differs from run protocol')
