@@ -208,7 +208,7 @@ def _eval_x265_clip(ffmpeg_bin, source, work_dir, profile, rate, gt_frames, ap_f
         '-c:v', 'libx265', '-preset', 'medium', '-b:v', f'{rate}k', '-pix_fmt', 'yuv420p',
         '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv',
         '-x265-params', (
-            f'keyint={profile.gop}:min-keyint={profile.gop}:no-scenecut=1:'
+            f'keyint={profile.gop}:min-keyint={profile.gop}:scenecut=0:'
             f'pools={profile.threads}:frame-threads=1:log-level=error'
         ),
         '-f', 'hevc', str(stream_path),
