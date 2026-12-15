@@ -1,5 +1,5 @@
 """Unit tests, pairwise consistency, online video calibration, latency, and 20-update noisy stress test for WM-MPC v2."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 import tempfile, time, unittest
 import numpy as np
@@ -8,9 +8,9 @@ import torch
 from vvcrl.config import (
     D51_REWARD, D8_BG_HI_BINS, D8_BG_LO_BINS, D8_FILT_BINS,
     D8_PBG_HI_BINS, D8_PROI_LO_BINS, D8_ROI_LO_BINS,
-    D8_STATE, D8_WM2_BUFFER_CAPACITY, D8_WM2_PRIOR_MIN, D8_WM2_STATE,
+    D8_STATE, D8_WM2_BUFFER_CAPACITY, D8_WM2_MPC_TEMP, D8_WM2_PRIOR_MIN, D8_WM2_SKIP_WEIGHT_DECAY, D8_WM2_STATE,
     D8_WM_BUFFER_CAPACITY, D8_WM_ENSEMBLE_SIZE, D8_WM_LR,
-    D8_WM_SKIP_LR_MULT, D8_WM_STATE, D8_WM_TRAIN_STEPS,
+    D8_WM_SKIP_LR_MULT, D8_WM_SKIP_WEIGHT_DECAY, D8_WM_STATE, D8_WM_TRAIN_STEPS,
     Profile, QG_NX, QG_NY, RATES,
     is_d8, is_d8_wm, is_d8_wm2, is_pergop, resolve_ppo_config,
     resolve_reward_config, transitions_per_episode,
@@ -19,7 +19,7 @@ from vvcrl.model import ActorCritic, model_hash
 from vvcrl.ppo import residual_mechanics_ok
 from vvcrl.reward import RatePrices
 from vvcrl.train import load_checkpoint, save_checkpoint
-from vvcrl.world_model import WorldModelLearner, make_learner
+from vvcrl.world_model import WorldModelLearner, joint_mpc_evaluate, make_learner
 
 
 def _make_d8_state(rng, gop_idx, u_pct, p_imp_mean, p_imp_frac, log_rate, sqp_norm):
@@ -252,10 +252,13 @@ class TestD8WorldModelV2(unittest.TestCase):
         self.assertEqual(set(pg['name'] for pg in learner.optimizer.param_groups), {'wm_skip', 'wm_mlp', 'critic'})
         pg_map = {pg['name']: pg for pg in learner.optimizer.param_groups}
         self.assertAlmostEqual(pg_map['wm_skip']['lr'], cfg.learning_rate * D8_WM_SKIP_LR_MULT)
+        self.assertAlmostEqual(pg_map['wm_skip']['weight_decay'], D8_WM2_SKIP_WEIGHT_DECAY)
 
-        # Ensure v1 still uses v1 buffer capacity (2048)
+        # Ensure v1 still uses v1 buffer capacity (2048) and v1 skip weight decay
         v1_learner = make_learner(ActorCritic(D8_WM_STATE), resolve_ppo_config(D8_WM_STATE))
         self.assertEqual(v1_learner.buffer.capacity, D8_WM_BUFFER_CAPACITY)
+        v1_pg_map = {pg['name']: pg for pg in v1_learner.optimizer.param_groups}
+        self.assertAlmostEqual(v1_pg_map['wm_skip']['weight_decay'], D8_WM_SKIP_WEIGHT_DECAY)
 
         for n in (16, 64):
             x = np.zeros((n, 9, QG_NY, QG_NX), np.float32)
@@ -418,6 +421,105 @@ class TestD8WorldModelV2(unittest.TestCase):
         self.assertLess(last_stats['kl_to_init'], 2.20)
         self.assertGreater(final_non_f12, 0.05)
         self.assertGreater(final_ret, base_ret)
+
+    def test_wm2_anchor_relative_lcb_zero_uncertainty_at_f12_and_noise_immunity(self):
+        torch.manual_seed(20261120)
+        rng = np.random.default_rng(20261120)
+        model = ActorCritic(D8_WM2_STATE)
+        with torch.no_grad():
+            for mem in model.wm_ensemble:
+                for p in mem.parameters():
+                    p.add_(torch.randn_like(p) * 0.05)
+
+        x_probe = torch.from_numpy(rng.uniform(0.0, 1.0, (8, 9, QG_NY, QG_NX)).astype(np.float32))
+        x_probe[:, 6] = 1.0
+        g_probe = torch.from_numpy(rng.uniform(-0.2, 0.2, (8, 23)).astype(np.float32))
+        g_probe[:, 1] = torch.arange(8, dtype=torch.float32) / 8.0
+        g_probe[:, 3] = 0.4
+        g_probe[:, 14] = 0.1
+        f12_idx = int(model._wm_prior_logp.argmax().item())
+
+        with torch.no_grad():
+            jl_b1, _, qm_1, qs_1, _ = joint_mpc_evaluate(
+                model.wm_ensemble, x_probe, g_probe, 1.0, model._wm_prior_logp,
+                wm_prior_weight=D8_WM2_PRIOR_MIN, video_calibrated_lookahead=True,
+                anchor_relative_lcb=True, beta=1.0, temp=D8_WM2_MPC_TEMP,
+            )
+            jl_b2, _, qm_2, qs_2, _ = joint_mpc_evaluate(
+                model.wm_ensemble, x_probe, g_probe, 1.0, model._wm_prior_logp,
+                wm_prior_weight=D8_WM2_PRIOR_MIN, video_calibrated_lookahead=True,
+                anchor_relative_lcb=True, beta=2.0, temp=D8_WM2_MPC_TEMP,
+            )
+
+        np.testing.assert_allclose(qm_1[:, f12_idx].numpy(), 0.0, atol=1e-6)
+        np.testing.assert_allclose(qs_1[:, f12_idx].numpy(), 0.0, atol=1e-6)
+        np.testing.assert_allclose(qm_2[:, f12_idx].numpy(), 0.0, atol=1e-6)
+        np.testing.assert_allclose(qs_2[:, f12_idx].numpy(), 0.0, atol=1e-6)
+        gap_b1 = jl_b1[:, f12_idx:f12_idx + 1] - jl_b1
+        gap_b2 = jl_b2[:, f12_idx:f12_idx + 1] - jl_b2
+        self.assertTrue(bool((gap_b2 >= gap_b1 - 1e-6).all().item()))
+
+        # (b) 20 batched updates (1,280 GOPs, full prior annealing) on pure zero-signal N(0, 0.25) noise + exact cap_exact -> false_flip_rate <= 5%
+        torch.manual_seed(20261120)
+        rng = np.random.default_rng(20261120)
+        clean_model = ActorCritic(D8_WM2_STATE)
+        noise_cfg = replace(resolve_ppo_config(D8_WM2_STATE), epochs=12)
+        learner = make_learner(clean_model, noise_cfg)
+        f12_tuple = (
+            D8_ROI_LO_BINS.index(-3), D8_BG_LO_BINS.index(5), D8_BG_HI_BINS.index(6),
+            D8_PROI_LO_BINS.index(1), D8_PBG_HI_BINS.index(2),
+            D8_FILT_BINS.index(0), D8_FILT_BINS.index(1),
+        )
+        u_traj = np.array([0.0, 0.16, 0.275, 0.39, 0.505, 0.62, 0.735, 0.85], dtype=np.float32)
+
+        for _ in range(20):
+            n = 64
+            x = np.zeros((n, 9, QG_NY, QG_NX), np.float32)
+            x[:, 0] = rng.uniform(0.05, 0.6, (n, QG_NY, QG_NX)).astype(np.float32)
+            x[:, 6] = 1.0
+            g = np.zeros((n, 23), np.float32)
+            rates = np.repeat(rng.choice(np.asarray(RATES, np.float32), 8), 8)
+            g[:, 0] = np.log(rates / 120.0)
+            g[:, 1] = np.tile(np.arange(8, dtype=np.float32) / 8.0, 8)
+            g[:, 3] = np.tile(u_traj, 8)
+            g[:, 5] = 0.5
+            g[:, 14] = 0.1
+            g[:, 18] = g[:, 3] - 1.02 * g[:, 1]
+            with torch.no_grad():
+                o = clean_model.evaluate(torch.from_numpy(x), torch.from_numpy(g), deterministic=False)
+                acts = o['actions'].numpy()
+                lps = o['log_prob'].numpy().astype(np.float32)
+                vals = o['value'].numpy().astype(np.float32)
+            done = np.zeros(n, dtype=bool)
+            done[7::8] = True
+            ng18 = np.roll(g[:, 18], -1)
+            ng18[done] = g[done, 18]
+            cap_ex = -100.0 * 1.0 * (np.maximum(0.0, ng18) - np.maximum(0.0, g[:, 18]))
+            rew = (rng.normal(0.0, 0.25, n) + cap_ex).astype(np.float32)
+            learner.update({
+                'x': x, 'g': g, 'actions': acts, 'log_prob': lps, 'value': vals,
+                'reward': rew, 'done': done,
+                'aux_target': np.zeros((n, QG_NY, QG_NX), np.float32),
+                'aux_weight': np.ones((n, QG_NY, QG_NX), np.float32),
+            })
+
+        self.assertAlmostEqual(float(clean_model.wm_prior_weight.item()), D8_WM2_PRIOR_MIN, places=5)
+        ex = np.zeros((64, 9, QG_NY, QG_NX), np.float32)
+        ex[:, 0] = rng.uniform(0.05, 0.6, (64, QG_NY, QG_NX)).astype(np.float32)
+        ex[:, 6] = 1.0
+        eg = np.zeros((64, 23), np.float32)
+        erates = np.repeat(np.array([50, 80, 120, 160, 200, 160, 200, 50], np.float32), 8)
+        eg[:, 0] = np.log(erates / 120.0)
+        eg[:, 1] = np.tile(np.arange(8, dtype=np.float32) / 8.0, 8)
+        eg[:, 3] = np.tile(u_traj, 8)
+        eg[:, 5] = 0.5
+        eg[:, 14] = 0.1
+        eg[:, 18] = eg[:, 3] - 1.02 * eg[:, 1]
+        with torch.no_grad():
+            det_a = clean_model.evaluate(torch.from_numpy(ex), torch.from_numpy(eg), deterministic=True)['actions'].numpy()
+        false_flip_rate = float(np.mean([tuple(int(v) for v in row) != f12_tuple for row in det_a]))
+        print(f'\n[WM-MPC v2 Pure-Noise Test] false_flip={false_flip_rate*100:.1f}%', flush=True)
+        self.assertLessEqual(false_flip_rate, 0.05)
 
 
 if __name__ == '__main__':

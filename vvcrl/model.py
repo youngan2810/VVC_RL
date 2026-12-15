@@ -530,7 +530,7 @@ class ActorCritic(nn.Module):
             joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(
                 self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp,
                 wm_prior_weight=self.wm_prior_weight,video_calibrated_lookahead=True,
-                beta=D8_WM2_UNCERTAINTY_BETA,temp=D8_WM2_MPC_TEMP)
+                anchor_relative_lcb=True,beta=D8_WM2_UNCERTAINTY_BETA,temp=D8_WM2_MPC_TEMP)
         else:
             joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(
                 self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp)

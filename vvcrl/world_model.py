@@ -15,7 +15,9 @@ from .config import (
     D8_WM2_PAIR_SCALE,
     D8_WM2_PRIOR_MIN,
     D8_WM2_R_LOSS_WEIGHT,
+    D8_WM2_R_SKIP_SCALE,
     D8_WM2_R_TARGET_CLIP,
+    D8_WM2_SKIP_WEIGHT_DECAY,
     D8_WM_BATCH_SIZE,
     D8_WM_BETA_NLL,
     D8_WM_BUFFER_CAPACITY,
@@ -349,10 +351,11 @@ class ProbabilisticDynamicsNet(nn.Module):
         logvar_r = self.logvar_r_head(h).squeeze(-1).clamp(-4.0, 3.0)
         du = {}
         dr = {}
+        r_skip_scale = D8_WM2_R_SKIP_SCALE if getattr(self, 'version', 'v1') == 'v2' else 1.0
         for name, _ in self.head_specs:
             raw_du = getattr(self, f'u_skip_{name}')(s_ctrl) + D8_MLP_RESIDUAL_SCALE * torch.tanh(getattr(self, f'u_head_{name}')(h))
             du[name] = (raw_du - raw_du.mean(dim=-1, keepdim=True)).clamp(-D8_WM_DU_CLIP, D8_WM_DU_CLIP)
-            raw_dr = getattr(self, f'r_skip_{name}')(s_ctrl) + D8_MLP_RESIDUAL_SCALE * torch.tanh(getattr(self, f'r_head_{name}')(h))
+            raw_dr = r_skip_scale * getattr(self, f'r_skip_{name}')(s_ctrl) + D8_MLP_RESIDUAL_SCALE * torch.tanh(getattr(self, f'r_head_{name}')(h))
             dr[name] = (raw_dr - raw_dr.mean(dim=-1, keepdim=True)).clamp(-D8_WM_DR_CLIP, D8_WM_DR_CLIP)
         return u0, r0, logvar_u, logvar_r, du, dr
 
@@ -395,6 +398,7 @@ def joint_mpc_evaluate(
     *,
     wm_prior_weight=1.0,
     video_calibrated_lookahead=False,
+    anchor_relative_lcb=False,
     rate_tolerance=0.02,
     beta=D8_WM_UNCERTAINTY_BETA,
     temp=D8_WM_MPC_TEMP,
@@ -438,6 +442,10 @@ def joint_mpc_evaluate(
 
     dq_stack = torch.stack(dq_members, dim=0)
     dr_stack = torch.stack(dr_members, dim=0)
+    if anchor_relative_lcb:
+        anchor_idx = int(prior_logp.argmax().item())
+        dq_stack = dq_stack - dq_stack[:, :, anchor_idx:anchor_idx + 1]
+        dr_stack = dr_stack - dr_stack[:, :, anchor_idx:anchor_idx + 1]
     q_mean = dq_stack.mean(dim=0)
     q_std = dq_stack.std(dim=0, unbiased=False)
     dr_mean = dr_stack.mean(dim=0)
@@ -491,15 +499,16 @@ class WorldModelLearner:
         if set(map(id, skip_params)) & set(map(id, mlp_params)) or set(map(id, skip_params + mlp_params)) != set(map(id, ap)):
             raise ValueError('WM skip/MLP parameter partition is not disjoint and exhaustive')
 
+        self.is_v2 = is_d8_wm2(model.state_version)
+        skip_wd = D8_WM2_SKIP_WEIGHT_DECAY if self.is_v2 else D8_WM_SKIP_WEIGHT_DECAY
         self.optimizer = torch.optim.AdamW(
             [
-                {'params': skip_params, 'name': 'wm_skip', 'lr': config.learning_rate * D8_WM_SKIP_LR_MULT, 'weight_decay': D8_WM_SKIP_WEIGHT_DECAY},
+                {'params': skip_params, 'name': 'wm_skip', 'lr': config.learning_rate * D8_WM_SKIP_LR_MULT, 'weight_decay': skip_wd},
                 {'params': mlp_params, 'name': 'wm_mlp', 'lr': config.learning_rate, 'weight_decay': D8_WM_MLP_WEIGHT_DECAY},
                 {'params': cp, 'name': 'critic', 'lr': D8_PPO_LR, 'weight_decay': 0.0},
             ],
             lr=config.learning_rate,
         )
-        self.is_v2 = is_d8_wm2(model.state_version)
         self.buffer = WMReplayBuffer(D8_WM2_BUFFER_CAPACITY if self.is_v2 else D8_WM_BUFFER_CAPACITY, len(model.wm_ensemble))
         self.update_count = 0
 
