@@ -285,6 +285,16 @@ class TestD8ColdStart(unittest.TestCase):
             out = m.evaluate(x, g, deterministic=True)
         self.assertEqual(int(out['actions'][0, 0].item()), idx_m3)
 
+        # Verify nominal 12.5% GOP (u = u_anchor = 12.5%, ΔAP = 0 -> reward = 0) decoupled target is zero-centered
+        from vvcrl.world_model import extract_physics_targets
+        g_pair = torch.zeros((2, 23), dtype=torch.float32)
+        g_pair[1, 3] = 0.125  # +12.5% nominal GOP bit usage
+        rew_nom = torch.tensor([0.0, 0.0], dtype=torch.float32)
+        done_nom = torch.tensor([False, True], dtype=torch.bool)
+        valid, tu, tr, _ = extract_physics_targets(g_pair, rew_nom, torch.cat([g_pair[1:], g_pair[1:]], dim=0), done_nom)
+        decoupled_centered = tr[valid] + D5_RATE_SAVE_COEF * (tu[valid] - 12.5)
+        self.assertLess(float(decoupled_centered.abs().max().item()), 1e-5)
+
     def test_coldstart_head_to_head_20_update_benchmark_ppo_vs_sac_vs_wm(self):
         results = {}
         curves = {}

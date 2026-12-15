@@ -566,7 +566,7 @@ class WorldModelLearner:
             done = data['done']
             valid, target_u, target_r, _ = extract_physics_targets(g, reward, next_g, done)
             if self.is_cs:
-                target_r = target_r + D5_RATE_SAVE_COEF * target_u
+                target_r = target_r + D5_RATE_SAVE_COEF * (target_u - 12.5)
             if not valid.any():
                 return {'wm_u_mae': 0.0, 'wm_u_r2': 0.0, 'wm_r_mae': 0.0, 'wm_r_r2': 0.0}
             u_preds = []
@@ -662,7 +662,7 @@ class WorldModelLearner:
             wm_r_loss = x.new_tensor(0.0)
             if bvalid.any():
                 vf = bvalid.to(torch.float32)
-                bt_r_raw = (bt_r + D5_RATE_SAVE_COEF * bt_u) if self.is_cs else bt_r
+                bt_r_raw = (bt_r + D5_RATE_SAVE_COEF * (bt_u - 12.5)) if self.is_cs else bt_r
                 bt_r_fit = bt_r_raw.clamp(-D8_WM2_R_TARGET_CLIP, D8_WM2_R_TARGET_CLIP) if self.is_v2_family else bt_r_raw
                 for k_idx, member in enumerate(m.wm_ensemble):
                     up, rp, lvu, lvr = member.predict_for_actions(bx, bg, bact)
