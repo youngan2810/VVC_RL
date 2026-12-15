@@ -3,11 +3,12 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
-                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,D8_STATE,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_wm,is_d8_wm2,BUDGET_VALUE_SCALE,
+                     D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,D8_STATE,
+                     d8_action_bins,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_cs,is_d8_wm,is_d8_wm2,is_d8_wm_cs,BUDGET_VALUE_SCALE,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
                      D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,
-                     D8_ROI_LO_BINS,D8_BG_LO_BINS,D8_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,
                      D8_MLP_RESIDUAL_SCALE,D8_WM_ENSEMBLE_SIZE,D8_WM2_UNCERTAINTY_BETA,D8_WM2_MPC_TEMP,
+                     D8_WM_CS_UNCERTAINTY_BETA,D8_WM_CS_MPC_TEMP,
                      uses_budget_offset,uses_disjoint_critic)
 from .world_model import ProbabilisticDynamicsNet,build_d8_joint_prior,d8_skip_features,joint_mpc_evaluate
 
@@ -194,6 +195,33 @@ class ActorCritic(nn.Module):
             self.register_buffer('_d7_pbg',torch.tensor(D7_PBG_BINS,dtype=torch.long),persistent=False)
             self.register_buffer('_d7_proi',torch.tensor(D7_PROI_BINS,dtype=torch.long),persistent=False)
 
+    @staticmethod
+    def _d8_specs_for(state_version):
+        roi_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,filt_bins=d8_action_bins(state_version)
+        if is_d8_cs(state_version):
+            return (
+                ('roi_lo',roi_bins,0,0.25),
+                ('bg_lo',bg_lo_bins,0,0.30),
+                ('bg_hi',bg_hi_bins,0,0.38),
+                ('proi_lo',proi_bins,0,0.55),
+                ('pbg_hi',pbg_bins,0,0.55),
+                ('filt_lo',filt_bins,0,0.38),
+                ('filt_hi',filt_bins,0,0.38),
+            )
+        return (
+            ('roi_lo',roi_bins,-3,0.55),
+            ('bg_lo',bg_lo_bins,5,0.45),
+            ('bg_hi',bg_hi_bins,6,0.55),
+            ('proi_lo',proi_bins,1,0.65),
+            ('pbg_hi',pbg_bins,2,0.65),
+            ('filt_lo',filt_bins,0,0.45),
+            ('filt_hi',filt_bins,1,0.55),
+        )
+
+    @staticmethod
+    def d8_skip_features(g):
+        return d8_skip_features(g)
+
     def _init_d8(self,spatial_channels,global_channels):
         """D8 Per-GOP Joint 3-Action Actor (QP + Partition + In-Loop Filter) + disjoint Critic/Aux."""
         self.spatial=nn.Sequential(
@@ -202,15 +230,8 @@ class ActorCritic(nn.Module):
         self.global_net=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
         ctx=32*2+64+spatial_channels*2+global_channels
         self.actor=nn.Sequential(nn.Linear(ctx,96),nn.Tanh())
-        self._d8_head_specs=(
-            ('roi_lo',D8_ROI_LO_BINS,-3,0.55),
-            ('bg_lo',D8_BG_LO_BINS,5,0.45),
-            ('bg_hi',D8_BG_HI_BINS,6,0.55),
-            ('proi_lo',D8_PROI_LO_BINS,1,0.65),
-            ('pbg_hi',D8_PBG_HI_BINS,2,0.65),
-            ('filt_lo',D8_FILT_BINS,0,0.45),
-            ('filt_hi',D8_FILT_BINS,1,0.55),
-        )
+        self._d8_head_specs=self._d8_specs_for(self.state_version)
+        roi_bins,bg_lo_bins,bg_hi_bins,*_=d8_action_bins(self.state_version)
         def _gap(p,k):return math.log((p/(1.0-p))*(k-1))
         for name,bins,ws_val,ws_prob in self._d8_head_specs:
             h_lin=nn.Linear(96,len(bins))
@@ -227,25 +248,18 @@ class ActorCritic(nn.Module):
         self.critic_global=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
         self.critic=nn.Sequential(nn.Linear(32+64,64),nn.Tanh(),nn.Linear(64,1))
         self.auxiliary=nn.Sequential(nn.Conv2d(98,32,1),nn.Tanh(),nn.Conv2d(32,1,1))
-        self.register_buffer('_d8_roi_lo',torch.tensor(D8_ROI_LO_BINS,dtype=torch.float32),persistent=False)
-        self.register_buffer('_d8_bg_lo',torch.tensor(D8_BG_LO_BINS,dtype=torch.float32),persistent=False)
-        self.register_buffer('_d8_bg_hi',torch.tensor(D8_BG_HI_BINS,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d8_roi_lo',torch.tensor(roi_bins,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d8_bg_lo',torch.tensor(bg_lo_bins,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d8_bg_hi',torch.tensor(bg_hi_bins,dtype=torch.float32),persistent=False)
 
     def _init_d8_wm(self,spatial_channels,global_channels):
         """D8-WM: PETS Probabilistic Ensemble World Model + Exact Joint MPC + disjoint Critic/Aux."""
-        self._d8_head_specs=(
-            ('roi_lo',D8_ROI_LO_BINS,-3,0.55),
-            ('bg_lo',D8_BG_LO_BINS,5,0.45),
-            ('bg_hi',D8_BG_HI_BINS,6,0.55),
-            ('proi_lo',D8_PROI_LO_BINS,1,0.65),
-            ('pbg_hi',D8_PBG_HI_BINS,2,0.65),
-            ('filt_lo',D8_FILT_BINS,0,0.45),
-            ('filt_hi',D8_FILT_BINS,1,0.55),
-        )
-        is_v2=is_d8_wm2(self.state_version)
-        self.wm_ensemble=nn.ModuleList([ProbabilisticDynamicsNet(self._d8_head_specs,version=('v2' if is_v2 else 'v1')) for _ in range(D8_WM_ENSEMBLE_SIZE)])
+        self._d8_head_specs=self._d8_specs_for(self.state_version)
+        roi_bins,bg_lo_bins,bg_hi_bins,*_=d8_action_bins(self.state_version)
+        wm_ver='cs' if is_d8_wm_cs(self.state_version) else ('v2' if is_d8_wm2(self.state_version) else 'v1')
+        self.wm_ensemble=nn.ModuleList([ProbabilisticDynamicsNet(self._d8_head_specs,version=wm_ver) for _ in range(D8_WM_ENSEMBLE_SIZE)])
         self.register_buffer('wm_confidence',torch.tensor(0.0,dtype=torch.float32))
-        if is_v2:
+        if wm_ver in ('v2','cs'):
             self.register_buffer('wm_prior_weight',torch.tensor(1.0,dtype=torch.float32))
         joint_table,strides,prior_logp=build_d8_joint_prior(self._d8_head_specs)
         self.register_buffer('_wm_joint_table',joint_table,persistent=False)
@@ -257,20 +271,20 @@ class ActorCritic(nn.Module):
         self.critic_global=nn.Sequential(nn.Linear(global_channels,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh())
         self.critic=nn.Sequential(nn.Linear(32+64,64),nn.Tanh(),nn.Linear(64,1))
         self.auxiliary=nn.Sequential(nn.Conv2d(98,32,1),nn.Tanh(),nn.Conv2d(32,1,1))
-        self.register_buffer('_d8_roi_lo',torch.tensor(D8_ROI_LO_BINS,dtype=torch.float32),persistent=False)
-        self.register_buffer('_d8_bg_lo',torch.tensor(D8_BG_LO_BINS,dtype=torch.float32),persistent=False)
-        self.register_buffer('_d8_bg_hi',torch.tensor(D8_BG_HI_BINS,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d8_roi_lo',torch.tensor(roi_bins,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d8_bg_lo',torch.tensor(bg_lo_bins,dtype=torch.float32),persistent=False)
+        self.register_buffer('_d8_bg_hi',torch.tensor(bg_hi_bins,dtype=torch.float32),persistent=False)
 
     def d8_wm_param_groups(self):
         if not is_d8_wm(self.state_version):raise ValueError('d8_wm_param_groups requires D8_WM_STATE')
         skip_mods=[];mlp_mods=[]
         extra_pair_params=[]
-        is_v2=is_d8_wm2(self.state_version)
+        is_v2_arch=is_d8_wm2(self.state_version) or is_d8_wm_cs(self.state_version)
         for m in self.wm_ensemble:
             for name,_,_,_ in self._d8_head_specs:
                 skip_mods.extend([getattr(m,f'u_skip_{name}'),getattr(m,f'r_skip_{name}')])
                 mlp_mods.extend([getattr(m,f'u_head_{name}'),getattr(m,f'r_head_{name}')])
-                if is_v2:
+                if is_v2_arch:
                     extra_pair_params.extend([getattr(m,f'u_pair_{name}'),getattr(m,f'r_pair_{name}')])
             mlp_mods.extend([m.spatial,m.global_net,m.trunk,m.u_base,m.r_base,m.logvar_u_head,m.logvar_r_head])
         return [p for mod in skip_mods for p in mod.parameters()],[p for mod in mlp_mods for p in mod.parameters()]+extra_pair_params
@@ -474,7 +488,7 @@ class ActorCritic(nn.Module):
         }
 
     def _evaluate_d8(self,x,g,actions=None,deterministic=False):
-        sc,gc=state_shape(D8_STATE)
+        sc,gc=state_shape(self.state_version)
         if x.ndim!=4 or x.shape[1:]!=(sc,QG_NY,QG_NX) or g.shape!=(len(x),gc):raise ValueError('D8 state shape mismatch')
         batch=len(x)
         z=self.spatial(x);gz=self.global_net(g)
@@ -526,7 +540,13 @@ class ActorCritic(nn.Module):
         if x.ndim!=4 or x.shape[1:]!=(sc,QG_NY,QG_NX) or g.shape!=(len(x),gc):raise ValueError('D8-WM state shape mismatch')
         batch=len(x)
         p_imp=x[:,0].clamp(0.0,1.0)
-        if is_d8_wm2(self.state_version):
+        if is_d8_wm_cs(self.state_version):
+            joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(
+                self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp,
+                wm_prior_weight=self.wm_prior_weight,video_calibrated_lookahead=True,
+                anchor_relative_lcb=False,rd_lagrangian=True,
+                beta=D8_WM_CS_UNCERTAINTY_BETA,temp=D8_WM_CS_MPC_TEMP)
+        elif is_d8_wm2(self.state_version):
             joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(
                 self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp,
                 wm_prior_weight=self.wm_prior_weight,video_calibrated_lookahead=True,

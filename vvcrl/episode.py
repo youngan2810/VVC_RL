@@ -5,7 +5,7 @@ import numpy as np
 from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
                      UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,is_d8,is_pergop,
-                     D7_PBG_BINS,D7_PROI_BINS,D8_ROI_LO_BINS,D8_BG_LO_BINS,D8_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,
+                     D7_PBG_BINS,D7_PROI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,d8_action_bins,
                      BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
@@ -102,7 +102,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                 if model is None:
                     delta=np.zeros(n_cells,np.int64)
                 else:
-                    delta,part_modes,filter_action=d8_frame_controls(actions,x[0],obs['temporal_layer'],obs['reference'])
+                    delta,part_modes,filter_action=d8_frame_controls(actions,x[0],obs['temporal_layer'],obs['reference'],state_version=state_version)
             elif fixed is not None:
                 requested=np.asarray(fixed(obs))
                 if requested.size!=n_cells or requested.dtype.kind not in 'iu' or (requested<min_d).any() or (requested>max_d).any():
@@ -251,9 +251,9 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                 'filt_hi_fractions':{D8_FILT_NAMES[b]:float(np.mean(f_hi_vals==b)) for b in D8_FILT_BINS},
                 'joint_filter_fractions':{f'({D8_FILT_NAMES[lo]},{D8_FILT_NAMES[hi]})':float(np.mean((f_lo_vals==lo)&(f_hi_vals==hi))) for lo in D8_FILT_BINS for hi in D8_FILT_BINS},
                 'mean_qp_bins':{
-                    'roi_lo':float(np.mean(np.asarray(D8_ROI_LO_BINS,np.float32)[gop_fa[:,0]])),
-                    'bg_lo':float(np.mean(np.asarray(D8_BG_LO_BINS,np.float32)[gop_fa[:,1]])),
-                    'bg_hi':float(np.mean(np.asarray(D8_BG_HI_BINS,np.float32)[gop_fa[:,2]])),
+                    'roi_lo':float(np.mean(np.asarray(d8_action_bins(state_version)[0],np.float32)[gop_fa[:,0]])),
+                    'bg_lo':float(np.mean(np.asarray(d8_action_bins(state_version)[1],np.float32)[gop_fa[:,1]])),
+                    'bg_hi':float(np.mean(np.asarray(d8_action_bins(state_version)[2],np.float32)[gop_fa[:,2]])),
                 },
             }
         elif is_d7(state_version) and model is not None:

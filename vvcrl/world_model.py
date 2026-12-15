@@ -7,6 +7,7 @@ from torch import nn
 
 from .config import (
     BUDGET_VALUE_SCALE,
+    D5_RATE_SAVE_COEF,
     D8_MLP_RESIDUAL_SCALE,
     D8_PPO_LR,
     D8_WM2_ANNEAL_GOPS,
@@ -18,6 +19,10 @@ from .config import (
     D8_WM2_R_SKIP_SCALE,
     D8_WM2_R_TARGET_CLIP,
     D8_WM2_SKIP_WEIGHT_DECAY,
+    D8_WM_CS_ANNEAL_GOPS,
+    D8_WM_CS_PRIOR_MIN,
+    D8_WM_CS_R_LOSS_WEIGHT,
+    D8_WM_CS_R_SKIP_SCALE,
     D8_WM_BATCH_SIZE,
     D8_WM_BETA_NLL,
     D8_WM_BUFFER_CAPACITY,
@@ -36,8 +41,10 @@ from .config import (
     QG_N,
     QG_NX,
     QG_NY,
+    is_d8_sac,
     is_d8_wm,
     is_d8_wm2,
+    is_d8_wm_cs,
     resolve_ppo_config,
     state_shape,
 )
@@ -232,10 +239,10 @@ class ProbabilisticDynamicsNet(nn.Module):
 
     def __init__(self, head_specs, *, version='v1'):
         super().__init__()
-        if version not in ('v1', 'v2'):
+        if version not in ('v1', 'v2', 'cs'):
             raise ValueError(f'Unknown ProbabilisticDynamicsNet version: {version}')
         self.version = version
-        skip_dim = 9 if version == 'v2' else 7
+        skip_dim = 9 if version in ('v2', 'cs') else 7
         sc, gc = state_shape(D8_WM_STATE)
         self.head_specs = tuple((name, tuple(bins)) for name, bins, _, _ in head_specs)
         self.dims = tuple(len(bins) for _, bins in self.head_specs)
@@ -291,7 +298,7 @@ class ProbabilisticDynamicsNet(nn.Module):
             nn.init.normal_(rsk.weight, std=0.005)
             setattr(self, f'r_skip_{name}', rsk)
 
-            if version == 'v2':
+            if version in ('v2', 'cs'):
                 up = nn.Parameter(torch.empty(len(bins), D8_WM2_PAIR_RANK))
                 nn.init.normal_(up, std=0.02)
                 self.register_parameter(f'u_pair_{name}', up)
@@ -313,11 +320,11 @@ class ProbabilisticDynamicsNet(nn.Module):
             return (f * w[:, None, :]).sum(-1) / w.sum(-1, keepdim=True).clamp_min(1e-8)
 
         ctx = torch.cat([wpool(z, w_hi), wpool(z, w_lo), gz, wpool(x, w_hi), wpool(x, w_lo), g], dim=1)
-        s_ctrl = d8_wm2_skip_features(g) if getattr(self, 'version', 'v1') == 'v2' else d8_skip_features(g)
+        s_ctrl = d8_wm2_skip_features(g) if getattr(self, 'version', 'v1') in ('v2', 'cs') else d8_skip_features(g)
         return self.trunk(ctx), s_ctrl
 
     def _pairwise_for_actions(self, actions, prefix):
-        if getattr(self, 'version', 'v1') != 'v2':
+        if getattr(self, 'version', 'v1') not in ('v2', 'cs'):
             return actions.new_zeros((len(actions),), dtype=torch.float32)
         sum_v = None
         sum_sq = None
@@ -351,7 +358,8 @@ class ProbabilisticDynamicsNet(nn.Module):
         logvar_r = self.logvar_r_head(h).squeeze(-1).clamp(-4.0, 3.0)
         du = {}
         dr = {}
-        r_skip_scale = D8_WM2_R_SKIP_SCALE if getattr(self, 'version', 'v1') == 'v2' else 1.0
+        ver = getattr(self, 'version', 'v1')
+        r_skip_scale = D8_WM_CS_R_SKIP_SCALE if ver == 'cs' else (D8_WM2_R_SKIP_SCALE if ver == 'v2' else 1.0)
         for name, _ in self.head_specs:
             raw_du = getattr(self, f'u_skip_{name}')(s_ctrl) + D8_MLP_RESIDUAL_SCALE * torch.tanh(getattr(self, f'u_head_{name}')(h))
             du[name] = (raw_du - raw_du.mean(dim=-1, keepdim=True)).clamp(-D8_WM_DU_CLIP, D8_WM_DU_CLIP)
@@ -367,7 +375,7 @@ class ProbabilisticDynamicsNet(nn.Module):
             a_idx = actions[:, idx].unsqueeze(1)
             total_du = total_du + du[name].gather(1, a_idx).squeeze(1)
             total_dr = total_dr + dr[name].gather(1, a_idx).squeeze(1)
-        if getattr(self, 'version', 'v1') == 'v2':
+        if getattr(self, 'version', 'v1') in ('v2', 'cs'):
             total_du = total_du + self._pairwise_for_actions(actions, 'u')
             total_dr = total_dr + self._pairwise_for_actions(actions, 'r')
         return total_du, total_dr, logvar_u, logvar_r
@@ -383,7 +391,7 @@ class ProbabilisticDynamicsNet(nn.Module):
             dr_joint = dr_joint + dr[name].reshape(shape)
         du_flat = du_joint.reshape(batch, -1)
         dr_flat = dr_joint.reshape(batch, -1)
-        if getattr(self, 'version', 'v1') == 'v2':
+        if getattr(self, 'version', 'v1') in ('v2', 'cs'):
             du_flat = du_flat + self._pairwise_all_joint('u')
             dr_flat = dr_flat + self._pairwise_all_joint('r')
         return u0, du_flat, dr_flat
@@ -399,6 +407,7 @@ def joint_mpc_evaluate(
     wm_prior_weight=1.0,
     video_calibrated_lookahead=False,
     anchor_relative_lcb=False,
+    rd_lagrangian=False,
     rate_tolerance=0.02,
     beta=D8_WM_UNCERTAINTY_BETA,
     temp=D8_WM_MPC_TEMP,
@@ -423,6 +432,11 @@ def joint_mpc_evaluate(
         )
         cal_steady = (11.6 + 0.6 * video_bias).clamp(8.5, 16.0)
 
+    if rd_lagrangian:
+        lam_bd = (0.022 * torch.exp(-0.75 * g[:, 0])).clamp(0.012, 0.042).unsqueeze(1)
+    c_end_eff = (c_end - 2.0) if rd_lagrangian else c_end
+    cur_hot_bias = (0.5 * video_bias.clamp_min(0.0)) if (rd_lagrangian and video_calibrated_lookahead) else 0.0
+
     dq_members = []
     dr_members = []
     for member in ensemble:
@@ -430,15 +444,19 @@ def joint_mpc_evaluate(
         u0_c = u0_k.unsqueeze(1).clamp(4.0, 25.0)
         steady_u0 = u0_c.clamp(8.0, 14.5)
         if video_calibrated_lookahead:
-            u_rem = torch.where(t_gop < 0.5, torch.full_like(u0_c, 11.6), 0.5 * cal_steady + 0.5 * steady_u0)
+            u_rem_mid = 0.5 * cal_steady + 0.5 * steady_u0
+            if rd_lagrangian:
+                u_rem_mid = torch.maximum(u_rem_mid, cal_steady)
+            u_rem = torch.where(t_gop < 0.5, torch.full_like(u0_c, 11.6), u_rem_mid)
         else:
             u_rem = torch.where(t_gop < 0.5, torch.full_like(u0_c, 11.6), 0.5 * 11.6 + 0.5 * steady_u0)
         delta_u_k = (u0_c + du_joint_k).clamp_min(0.5)
-        u_end_k = u_t + delta_u_k + rem_gops * u_rem
-        u_end_base_k = u_t + u0_c + rem_gops * u_rem
-        cap_pen_k = -price * (torch.relu(u_end_k - c_end) - torch.relu(u_end_base_k - c_end))
-        dq_members.append(dr_joint_k + cap_pen_k)
-        dr_members.append(dr_joint_k)
+        u_end_k = u_t + delta_u_k + cur_hot_bias + rem_gops * u_rem
+        u_end_base_k = u_t + u0_c + cur_hot_bias + rem_gops * u_rem
+        cap_pen_k = -price * (torch.relu(u_end_k - c_end_eff) - torch.relu(u_end_base_k - c_end_eff))
+        obj_k = (dr_joint_k - lam_bd * du_joint_k) if rd_lagrangian else dr_joint_k
+        dq_members.append(obj_k + cap_pen_k)
+        dr_members.append(obj_k)
 
     dq_stack = torch.stack(dq_members, dim=0)
     dr_stack = torch.stack(dr_members, dim=0)
@@ -500,7 +518,9 @@ class WorldModelLearner:
             raise ValueError('WM skip/MLP parameter partition is not disjoint and exhaustive')
 
         self.is_v2 = is_d8_wm2(model.state_version)
-        skip_wd = D8_WM2_SKIP_WEIGHT_DECAY if self.is_v2 else D8_WM_SKIP_WEIGHT_DECAY
+        self.is_cs = is_d8_wm_cs(model.state_version)
+        self.is_v2_family = self.is_v2 or self.is_cs
+        skip_wd = D8_WM2_SKIP_WEIGHT_DECAY if self.is_v2_family else D8_WM_SKIP_WEIGHT_DECAY
         self.optimizer = torch.optim.AdamW(
             [
                 {'params': skip_params, 'name': 'wm_skip', 'lr': config.learning_rate * D8_WM_SKIP_LR_MULT, 'weight_decay': skip_wd},
@@ -509,7 +529,7 @@ class WorldModelLearner:
             ],
             lr=config.learning_rate,
         )
-        self.buffer = WMReplayBuffer(D8_WM2_BUFFER_CAPACITY if self.is_v2 else D8_WM_BUFFER_CAPACITY, len(model.wm_ensemble))
+        self.buffer = WMReplayBuffer(D8_WM2_BUFFER_CAPACITY if self.is_v2_family else D8_WM_BUFFER_CAPACITY, len(model.wm_ensemble))
         self.update_count = 0
 
     def extra_state_dict(self):
@@ -545,6 +565,8 @@ class WorldModelLearner:
             next_g = data['next_g']
             done = data['done']
             valid, target_u, target_r, _ = extract_physics_targets(g, reward, next_g, done)
+            if self.is_cs:
+                target_r = target_r + D5_RATE_SAVE_COEF * target_u
             if not valid.any():
                 return {'wm_u_mae': 0.0, 'wm_u_r2': 0.0, 'wm_r_mae': 0.0, 'wm_r_r2': 0.0}
             u_preds = []
@@ -613,7 +635,10 @@ class WorldModelLearner:
         # Transition confidence and optional prior annealing smoothly with buffer growth
         with torch.no_grad():
             m.wm_confidence.fill_(min(1.0, len(self.buffer) / float(D8_WM_WARMUP_GOPS)))
-            if self.is_v2 and hasattr(m, 'wm_prior_weight'):
+            if self.is_cs and hasattr(m, 'wm_prior_weight'):
+                frac = min(1.0, len(self.buffer) / float(D8_WM_CS_ANNEAL_GOPS))
+                m.wm_prior_weight.fill_(max(D8_WM_CS_PRIOR_MIN, 1.0 - (1.0 - D8_WM_CS_PRIOR_MIN) * frac))
+            elif self.is_v2 and hasattr(m, 'wm_prior_weight'):
                 frac = min(1.0, len(self.buffer) / float(D8_WM2_ANNEAL_GOPS))
                 m.wm_prior_weight.fill_(max(D8_WM2_PRIOR_MIN, 1.0 - (1.0 - D8_WM2_PRIOR_MIN) * frac))
 
@@ -637,7 +662,8 @@ class WorldModelLearner:
             wm_r_loss = x.new_tensor(0.0)
             if bvalid.any():
                 vf = bvalid.to(torch.float32)
-                bt_r_fit = bt_r.clamp(-D8_WM2_R_TARGET_CLIP, D8_WM2_R_TARGET_CLIP) if self.is_v2 else bt_r
+                bt_r_raw = (bt_r + D5_RATE_SAVE_COEF * bt_u) if self.is_cs else bt_r
+                bt_r_fit = bt_r_raw.clamp(-D8_WM2_R_TARGET_CLIP, D8_WM2_R_TARGET_CLIP) if self.is_v2_family else bt_r_raw
                 for k_idx, member in enumerate(m.wm_ensemble):
                     up, rp, lvu, lvr = member.predict_for_actions(bx, bg, bact)
                     wk = vf * bbw[:, k_idx]
@@ -645,7 +671,7 @@ class WorldModelLearner:
                     wm_r_loss = wm_r_loss + beta_nll_loss(bt_r_fit, rp, lvr, wk)
                 wm_u_loss = wm_u_loss / float(n_members)
                 wm_r_loss = wm_r_loss / float(n_members)
-            r_w = D8_WM2_R_LOSS_WEIGHT if self.is_v2 else 1.0
+            r_w = D8_WM_CS_R_LOSS_WEIGHT if self.is_cs else (D8_WM2_R_LOSS_WEIGHT if self.is_v2 else 1.0)
             wm_loss = wm_u_loss + r_w * wm_r_loss
 
             # Disjoint Critic & Auxiliary update on fresh rollout states (for diagnostic parity)
@@ -810,7 +836,10 @@ class WorldModelLearner:
 
 
 def make_learner(model, config=None):
-    """Instantiate WorldModelLearner for D8-WM or PPO for all other state schemas."""
+    """Instantiate WorldModelLearner for D8-WM, FactorizedDiscreteSAC for D8-SAC, or PPO otherwise."""
     if is_d8_wm(model.state_version):
         return WorldModelLearner(model, config)
+    if is_d8_sac(model.state_version):
+        from .sac import FactorizedDiscreteSAC
+        return FactorizedDiscreteSAC(model, config)
     return PPO(model, config)

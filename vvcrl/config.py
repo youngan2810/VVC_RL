@@ -32,6 +32,9 @@ D8_PROI_LO_BINS=(0,1)
 D8_PBG_HI_BINS=(0,2)
 D8_FILT_BINS=(0,1,2)
 D8_FILT_NAMES=('default','alf_off','alf_sao_off')
+D8_CS_ROI_LO_BINS=(-4,-3,-2,-1,0)
+D8_CS_BG_LO_BINS=(0,2,4,6)
+D8_CS_BG_HI_BINS=(0,3,6)
 RATES=(50,80,120,160,200)
 W,H,FPS,CTU=480,320,30,128
 NY,NX,N=3,4,12
@@ -52,10 +55,16 @@ D51_STATE='d51-qg64-ortho-focus-v1'
 D51B_STATE='d51b-qg64-ortho-split-v1'
 D7_STATE='d7-qg64-joint-qp-part-v1'
 D8_STATE='d8-qg64-pergop-3act-v1'
+D8_SAC_STATE='d8-sac-pergop-3act-v1'
 D8_WM_STATE='d8-wm-mpc-pergop-3act-v1'
 D8_WM2_STATE='d8-wm-mpc-v2-pergop-3act-v1'
-D8_WM_FAMILY=(D8_WM_STATE,D8_WM2_STATE)
-D8_FAMILY=(D8_STATE,*D8_WM_FAMILY)
+D8_PPO_CS_STATE='d8-ppo-cs-pergop-3act-v1'
+D8_SAC_CS_STATE='d8-sac-cs-pergop-3act-v1'
+D8_WM_CS_STATE='d8-wm-mpc-cs-pergop-3act-v1'
+D8_SAC_FAMILY=(D8_SAC_STATE,D8_SAC_CS_STATE)
+D8_WM_FAMILY=(D8_WM_STATE,D8_WM2_STATE,D8_WM_CS_STATE)
+D8_CS_FAMILY=(D8_PPO_CS_STATE,D8_SAC_CS_STATE,D8_WM_CS_STATE)
+D8_FAMILY=(D8_STATE,D8_PPO_CS_STATE,*D8_SAC_FAMILY,*D8_WM_FAMILY)
 D5_FAMILY=(D5_STATE,D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
 D51_FAMILY=(D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
 ONLINE_STATES=(D3_STATE,D4_STATE)
@@ -64,7 +73,9 @@ REGION_STATES=(D2_STATE,D2_NEUTRAL_STATE,*ONLINE_STATES)
 ISOLATED_STATES=(D1_ISOLATED_STATE,*REGION_STATES)
 STATE_SHAPES={LEGACY_STATE:(8,15),FEEDBACK_STATE:(11,18),
               **{v:(11,18) for v in D_STATES},**{v:(11,20) for v in ONLINE_STATES},
-              D5_STATE:(9,23),D51_STATE:(9,23),D51B_STATE:(9,23),D7_STATE:(9,23),D8_STATE:(9,23),D8_WM_STATE:(9,23),D8_WM2_STATE:(9,23)}
+              D5_STATE:(9,23),D51_STATE:(9,23),D51B_STATE:(9,23),D7_STATE:(9,23),D8_STATE:(9,23),
+              D8_SAC_STATE:(9,23),D8_WM_STATE:(9,23),D8_WM2_STATE:(9,23),
+              D8_PPO_CS_STATE:(9,23),D8_SAC_CS_STATE:(9,23),D8_WM_CS_STATE:(9,23)}
 BUDGET_VALUE_SCALE=100.
 D5_RATE_SAVE_COEF=0.08
 D51_RATE_SAVE_COEF=0.015
@@ -109,6 +120,28 @@ D8_WM2_PAIR_RANK=4
 D8_WM2_PAIR_SCALE=0.06
 D8_WM2_SKIP_WEIGHT_DECAY=0.02
 D8_WM2_R_SKIP_SCALE=0.25
+D8_WM_CS_R_LOSS_WEIGHT=2.5
+D8_WM_CS_PRIOR_MIN=0.0
+D8_WM_CS_ANNEAL_GOPS=256
+D8_WM_CS_UNCERTAINTY_BETA=0.50
+D8_WM_CS_MPC_TEMP=0.15
+D8_WM_CS_R_SKIP_SCALE=0.50
+D8_SAC_BUFFER_CAPACITY=2048
+D8_SAC_BATCH_SIZE=64
+D8_SAC_CRITIC_STEPS=8
+D8_SAC_ACTOR_STEPS=4
+D8_SAC_INIT_CRITIC_STEPS=16
+D8_SAC_INIT_ACTOR_STEPS=2
+D8_SAC_TAU=0.02
+D8_SAC_Q_LR=5e-4
+D8_SAC_ALPHA_INIT=0.05
+D8_SAC_ALPHA_MIN=0.01
+D8_SAC_ALPHA_MAX=0.20
+D8_SAC_ALPHA_LR=3e-4
+D8_SAC_TARGET_ENTROPY=0.75
+D8_SAC_KL_COEF=0.30
+D8_SAC_SKIP_LR_MULT=3.0
+D8_SAC_ADV_CLIP=1.5
 D51_PPO_EPOCHS=4
 D51_GAE_LAMBDA=0.985
 D51B_ENTROPY_COEF=0.001
@@ -118,9 +151,16 @@ def is_d51(version):return version in D51_FAMILY
 def is_d51b(version):return version in (D51B_STATE,D7_STATE)
 def is_d7(version):return version==D7_STATE
 def is_d8(version):return version in D8_FAMILY
+def is_d8_sac(version):return version in D8_SAC_FAMILY
 def is_d8_wm(version):return version in D8_WM_FAMILY
 def is_d8_wm2(version):return version==D8_WM2_STATE
+def is_d8_wm_cs(version):return version==D8_WM_CS_STATE
+def is_d8_cs(version):return version in D8_CS_FAMILY
 def is_pergop(version):return version in D8_FAMILY
+def d8_action_bins(version=D8_STATE):
+    if is_d8_cs(version):
+        return (D8_CS_ROI_LO_BINS,D8_CS_BG_LO_BINS,D8_CS_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS)
+    return (D8_ROI_LO_BINS,D8_BG_LO_BINS,D8_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS)
 def transitions_per_episode(version,profile):
     frames=profile['frames'] if isinstance(profile,dict) else profile.frames
     if not is_pergop(version):return frames
@@ -244,7 +284,9 @@ def resolve_ppo_config(state_version=LEGACY_STATE,config=None):
     if config is None:
         if state_version in D8_WM_FAMILY:
             config=PPOConfig(learning_rate=D8_WM_LR,epochs=D8_WM_TRAIN_STEPS,minibatch=D8_WM_BATCH_SIZE,gae_lambda=D8_GAE_LAMBDA,entropy_coef=D8_ENTROPY_COEF,target_kl=D8_TARGET_KL)
-        elif state_version==D8_STATE:
+        elif state_version in D8_SAC_FAMILY:
+            config=PPOConfig(learning_rate=D8_PPO_LR,epochs=D8_SAC_CRITIC_STEPS,minibatch=D8_SAC_BATCH_SIZE,gae_lambda=D8_GAE_LAMBDA,entropy_coef=D8_ENTROPY_COEF,target_kl=D8_TARGET_KL)
+        elif state_version in (D8_STATE,D8_PPO_CS_STATE):
             config=PPOConfig(learning_rate=D8_PPO_LR,epochs=D8_PPO_EPOCHS,minibatch=D8_PPO_MINIBATCH,gae_lambda=D8_GAE_LAMBDA,entropy_coef=D8_ENTROPY_COEF,target_kl=D8_TARGET_KL)
         elif state_version==D7_STATE:
             config=PPOConfig(learning_rate=D7_PPO_LR,epochs=D51_PPO_EPOCHS,gae_lambda=D51_GAE_LAMBDA,entropy_coef=D51B_ENTROPY_COEF)
