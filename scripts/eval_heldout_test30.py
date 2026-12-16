@@ -25,7 +25,7 @@ from vvcrl.config import (
     W, H, FB, CTU, QG_SIZE, QG_NY, QG_NX, QG_N, RATES,
     D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS, D7_PBG_BINS, D7_PROI_BINS,
     D8_ROI_LO_BINS, D8_BG_LO_BINS, D8_BG_HI_BINS, D8_PROI_LO_BINS, D8_PBG_HI_BINS, D8_FILT_BINS, D8_FILT_NAMES,
-    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_pergop, d8_action_bins,
+    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_pergop, d8_action_bins, d8_uses_partition, d8_uses_filter,
     Profile, RewardConfig, VALIDATION_SELECTION,
     atomic_json, canonical, digest, resolve_reward_config,
 )
@@ -495,7 +495,7 @@ def _eval_worker_batch(batch_spec):
                 proc = NativeProcess(
                     batch_spec['encoder'], source, work_dir, profile, rate,
                     feedback=feedback, action_grid=grid,
-                    **({'enable_filter': True} if ((state_version is not None and is_d8(state_version)) or method == 'fischer_no_ilf') else {}),
+                    **({'enable_filter': True} if ((state_version is not None and d8_uses_filter(state_version)) or method == 'fischer_no_ilf') else {}),
                 )
                 gop_actions = None
                 for k in range(profile.frames):
@@ -554,6 +554,10 @@ def _eval_worker_batch(batch_spec):
                                 t_action_counts.setdefault('GOP', {})
                                 t_action_counts['GOP'][key_a] = t_action_counts['GOP'].get(key_a, 0) + 1
                             delta, part_modes, filter_action = d8_frame_controls(gop_actions, x[0], t_layer, obs['reference'], state_version=state_version)
+                            if not d8_uses_partition(state_version):
+                                part_modes = None
+                            if not d8_uses_filter(state_version):
+                                filter_action = None
                             timing['decision'] += time.perf_counter() - t1
                         else:
                             out = model.act(x, g, deterministic=True)

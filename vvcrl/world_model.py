@@ -88,6 +88,9 @@ def build_d8_joint_prior(head_specs):
     head_logps = []
     for _, bins, ws_val, ws_prob in head_specs:
         k = len(bins)
+        if k <= 1:
+            head_logps.append(torch.zeros(k, dtype=torch.float32))
+            continue
         gap = float(np.log((ws_prob / (1.0 - ws_prob)) * (k - 1)))
         lg = torch.zeros(k, dtype=torch.float32)
         lg[bins.index(ws_val)] = gap
@@ -280,6 +283,8 @@ class ProbabilisticDynamicsNet(nn.Module):
         nn.init.zeros_(self.logvar_r_head.bias)
 
         for name, bins in self.head_specs:
+            if len(bins) <= 1:
+                continue
             uh = nn.Linear(48, len(bins))
             nn.init.orthogonal_(uh.weight, gain=0.02)
             nn.init.zeros_(uh.bias)
@@ -328,7 +333,9 @@ class ProbabilisticDynamicsNet(nn.Module):
             return actions.new_zeros((len(actions),), dtype=torch.float32)
         sum_v = None
         sum_sq = None
-        for idx, (name, _) in enumerate(self.head_specs):
+        for idx, (name, bins) in enumerate(self.head_specs):
+            if len(bins) <= 1:
+                continue
             emb = getattr(self, f'{prefix}_pair_{name}')[actions[:, idx]]
             sum_v = emb if sum_v is None else (sum_v + emb)
             sq = emb.square()
@@ -341,6 +348,8 @@ class ProbabilisticDynamicsNet(nn.Module):
         sum_v = None
         sum_sq = None
         for idx, (name, bins) in enumerate(self.head_specs):
+            if len(bins) <= 1:
+                continue
             emb = getattr(self, f'{prefix}_pair_{name}')
             shape = tuple(len(bins) if j == idx else 1 for j in range(n_heads)) + (D8_WM2_PAIR_RANK,)
             ev = emb.reshape(shape)
@@ -360,7 +369,11 @@ class ProbabilisticDynamicsNet(nn.Module):
         dr = {}
         ver = getattr(self, 'version', 'v1')
         r_skip_scale = D8_WM_CS_R_SKIP_SCALE if ver == 'cs' else (D8_WM2_R_SKIP_SCALE if ver == 'v2' else 1.0)
-        for name, _ in self.head_specs:
+        for name, bins in self.head_specs:
+            if len(bins) <= 1:
+                du[name] = u0.new_zeros((len(x), 1))
+                dr[name] = r0.new_zeros((len(x), 1))
+                continue
             raw_du = getattr(self, f'u_skip_{name}')(s_ctrl) + D8_MLP_RESIDUAL_SCALE * torch.tanh(getattr(self, f'u_head_{name}')(h))
             du[name] = (raw_du - raw_du.mean(dim=-1, keepdim=True)).clamp(-D8_WM_DU_CLIP, D8_WM_DU_CLIP)
             raw_dr = r_skip_scale * getattr(self, f'r_skip_{name}')(s_ctrl) + D8_MLP_RESIDUAL_SCALE * torch.tanh(getattr(self, f'r_head_{name}')(h))
@@ -544,7 +557,9 @@ class WorldModelLearner:
 
     def _named_head_groups(self):
         groups = {}
-        for name, _, _, _ in self.model._d8_head_specs:
+        for name, bins, _, _ in self.model._d8_head_specs:
+            if len(bins) <= 1:
+                continue
             h_ps = []
             s_ps = []
             for m in self.model.wm_ensemble:

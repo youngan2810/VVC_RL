@@ -174,7 +174,8 @@ def norm_of(grads):
 def residual_mechanics_ok(model,stats):
     """Check policy-loss signal and parameter change, not useful learning."""
     if is_d8(model.state_version):
-        for name,_,_,_ in model._d8_head_specs:
+        for name,bins,_,_ in model._d8_head_specs:
+            if len(bins)<=1:continue
             for key in (f'{name}_head',f'skip_{name}'):
                 if not (stats['module_diagnostics'][key]['policy_loss_grad_norm_mean']>0 and
                         stats['module_diagnostics'][key]['parameter_max_change']>0):return False

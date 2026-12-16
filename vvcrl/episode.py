@@ -5,7 +5,7 @@ import numpy as np
 from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
                      UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,is_d8,is_pergop,
-                     D7_PBG_BINS,D7_PROI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,d8_action_bins,
+                     D7_PBG_BINS,D7_PROI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,d8_action_bins,d8_uses_partition,d8_uses_filter,
                      BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
@@ -69,7 +69,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     fb_enabled=uses_feedback(state_version) and (model is not None or grid==action_grid_size(state_version))
     state_ver_env=state_version if (model is not None or grid==action_grid_size(state_version)) else LEGACY_STATE
     pergop=is_pergop(state_version)
-    filter_enabled=is_d8(state_version) and model is not None
+    filter_enabled=is_d8(state_version) and d8_uses_filter(state_version) and model is not None
     state=StateBuilder(source,boxes,profile.frames,rate,price,state_ver_env,reward_config,importance_model=importance_model)
     try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=fb_enabled,action_grid=grid,**({'enable_filter':True} if filter_enabled else {}))
     except BaseException:state.close();raise
@@ -103,6 +103,8 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                     delta=np.zeros(n_cells,np.int64)
                 else:
                     delta,part_modes,filter_action=d8_frame_controls(actions,x[0],obs['temporal_layer'],obs['reference'],state_version=state_version)
+                    if not d8_uses_partition(state_version):part_modes=None
+                    if not d8_uses_filter(state_version):filter_action=None
             elif fixed is not None:
                 requested=np.asarray(fixed(obs))
                 if requested.size!=n_cells or requested.dtype.kind not in 'iu' or (requested<min_d).any() or (requested>max_d).any():
@@ -235,7 +237,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
           anchor_native_encode_ms_total=anchor.get('native_encode_ms_total') if anchor is not None else result.get('native_encode_ms_total'))
         if is_d8(state_version) and model is not None:
             gop_fa=np.asarray([r['factor_actions'] for r in records[::profile.gop]],np.int64)
-            pm_all=np.concatenate([np.asarray(r['requested_part_modes'],np.int64) for r in records])
+            pm_all=np.concatenate([np.asarray(r.get('requested_part_modes',np.zeros(QG_N,np.int64)),np.int64) for r in records])
             p_roi_vals=np.asarray(D8_PROI_LO_BINS,np.int64)[gop_fa[:,3]]
             p_bg_vals=np.asarray(D8_PBG_HI_BINS,np.int64)[gop_fa[:,4]]
             f_lo_vals=np.asarray(D8_FILT_BINS,np.int64)[gop_fa[:,5]]
@@ -258,7 +260,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
             }
         elif is_d7(state_version) and model is not None:
             fa=np.asarray([r['factor_actions'] for r in records],np.int64)
-            pm_all=np.concatenate([np.asarray(r['requested_part_modes'],np.int64) for r in records])
+            pm_all=np.concatenate([np.asarray(r.get('requested_part_modes',np.zeros(QG_N,np.int64)),np.int64) for r in records])
             pbg_vals=np.asarray(D7_PBG_BINS,np.int64)[fa[:,3]]
             proi_vals=np.asarray(D7_PROI_BINS,np.int64)[fa[:,4]]
             result['partition_action_diagnostics']={

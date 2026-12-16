@@ -20,6 +20,8 @@ from vvcrl.config import (
     D8_STATE,
     D8_WM2_STATE,
     D8_WM_CS_PRIOR_MIN,
+    D8_WM_CS_QP_STATE,
+    D8_WM_CS_QPPART_STATE,
     D8_WM_CS_STATE,
     D8_WM_STATE,
     Profile,
@@ -27,6 +29,8 @@ from vvcrl.config import (
     QG_NY,
     RATES,
     d8_action_bins,
+    d8_uses_filter,
+    d8_uses_partition,
     is_d8,
     is_d8_cs,
     is_d8_sac,
@@ -446,6 +450,84 @@ class TestD8ColdStart(unittest.TestCase):
         self.assertTrue((sal_d[1:, :] == 4).all())
         self.assertGreaterEqual(int(sal_d.min()), -4)
         self.assertLessEqual(int(sal_d.max()), 6)
+
+    def test_wm_cs_ablation_qp_and_qppart_contracts(self):
+        import scripts.eval_heldout_test30 as ev
+
+        expected = (
+            (D8_WM_CS_QP_STATE, 60, False, False, 3),
+            (D8_WM_CS_QPPART_STATE, 240, True, False, 5),
+        )
+        zero_actions = np.array([4, 0, 0, 0, 0, 0, 0], dtype=np.int64)
+        rng = np.random.default_rng(2026)
+
+        for sv, exp_joint, exp_part, exp_filt, lock_start in expected:
+            self.assertTrue(is_d8(sv))
+            self.assertTrue(is_d8_cs(sv))
+            self.assertTrue(is_d8_wm(sv))
+            self.assertTrue(is_d8_wm_cs(sv))
+            self.assertEqual(d8_uses_partition(sv), exp_part)
+            self.assertEqual(d8_uses_filter(sv), exp_filt)
+
+            torch.manual_seed(20261120)
+            m = ActorCritic(sv)
+            cfg = resolve_ppo_config(sv)
+            learner = make_learner(m, cfg)
+
+            x0 = np.zeros((9, QG_NY, QG_NX), np.float32); x0[0] = 0.4; x0[6] = 1.0
+            g0 = np.zeros((23,), np.float32); g0[5] = 0.5; g0[14] = 0.1
+            det0 = m.act(x0, g0, deterministic=True)
+            np.testing.assert_array_equal(det0['actions'], zero_actions)
+
+            with torch.no_grad():
+                xt = torch.from_numpy(x0).unsqueeze(0).repeat(8, 1, 1, 1)
+                gt = torch.from_numpy(g0).unsqueeze(0).repeat(8, 1)
+                ev_out = m.evaluate(xt, gt, deterministic=False)
+                self.assertEqual(ev_out['joint_logits'].shape[-1], exp_joint)
+                self.assertTrue((ev_out['actions'][:, lock_start:] == 0).all())
+
+            # 16-GOP preflight update + checkpoint roundtrip + Test30 loader
+            xs, gs, acts, lps, vals, rews, dones, at, aw = [], [], [], [], [], [], [], [], []
+            for clip in range(4):
+                used = 0.0
+                for k in range(8):
+                    xk = rng.uniform(0.0, 1.0, (9, QG_NY, QG_NX)).astype(np.float32); xk[6] = 1.0
+                    gk = rng.uniform(-0.2, 0.2, (23,)).astype(np.float32)
+                    gk[1] = k / 8.0; gk[3] = used; gk[5] = 0.5; gk[14] = 0.1; gk[18] = max(0.0, used - 1.02 * (k / 8.0))
+                    o = m.act(xk, gk, deterministic=False)
+                    self.assertTrue((o['actions'][lock_start:] == 0).all())
+                    xs.append(xk); gs.append(gk); acts.append(o['actions'])
+                    lps.append(float(o['log_prob'])); vals.append(float(o['value']))
+                    rews.append(float(rng.normal(0.0, 0.4)))
+                    dones.append(k == 7)
+                    at.append(rng.uniform(0.0, 1.0, (QG_NY, QG_NX)).astype(np.float32))
+                    aw.append(np.ones((QG_NY, QG_NX), np.float32))
+                    used += 0.125
+            stats = learner.update({
+                'x': np.asarray(xs, np.float32), 'g': np.asarray(gs, np.float32),
+                'actions': np.asarray(acts, np.int64), 'log_prob': np.asarray(lps, np.float32),
+                'value': np.asarray(vals, np.float32), 'reward': np.asarray(rews, np.float32),
+                'done': np.asarray(dones, bool), 'aux_target': np.asarray(at, np.float32),
+                'aux_weight': np.asarray(aw, np.float32),
+            })
+            self.assertLessEqual(stats['replay_logprob_error'], 2e-5)
+            self.assertLessEqual(stats['replay_value_error'], 2e-5)
+            self.assertGreater(stats['actor_head_change'], 0.0)
+            self.assertGreater(stats['policy_head_gradient_norm'], 0.0)
+            self.assertTrue(residual_mechanics_ok(m, stats))
+            self.assertGreater(stats['critic_head_change'], 0.0)
+
+            with tempfile.TemporaryDirectory() as td:
+                ckpt = Path(td) / f'{sv}.pt'
+                bind = {'source': 'test_ablation', 'state_version': sv, 'ppo': asdict(cfg)}
+                save_checkpoint(ckpt, m, learner, RatePrices(), 1, 32, bind, None, 20261120)
+                restored = ActorCritic(sv)
+                rlearner = make_learner(restored, cfg)
+                load_checkpoint(ckpt, restored, rlearner, bind)
+                self.assertEqual(model_hash(m), model_hash(restored))
+                loaded, lsv, _, _ = ev.load_frozen_policy(ckpt)
+                self.assertEqual(lsv, sv)
+                self.assertEqual(model_hash(loaded), model_hash(m))
 
 
 if __name__ == '__main__':

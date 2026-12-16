@@ -199,7 +199,7 @@ class ActorCritic(nn.Module):
     def _d8_specs_for(state_version):
         roi_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,filt_bins=d8_action_bins(state_version)
         if is_d8_cs(state_version):
-            return (
+            specs = (
                 ('roi_lo',roi_bins,0,0.25),
                 ('bg_lo',bg_lo_bins,0,0.30),
                 ('bg_hi',bg_hi_bins,0,0.38),
@@ -208,6 +208,7 @@ class ActorCritic(nn.Module):
                 ('filt_lo',filt_bins,0,0.38),
                 ('filt_hi',filt_bins,0,0.38),
             )
+            return tuple((n,b,v,1.0 if len(b)<=1 else p) for n,b,v,p in specs)
         return (
             ('roi_lo',roi_bins,-3,0.55),
             ('bg_lo',bg_lo_bins,5,0.45),
@@ -281,7 +282,8 @@ class ActorCritic(nn.Module):
         extra_pair_params=[]
         is_v2_arch=is_d8_wm2(self.state_version) or is_d8_wm_cs(self.state_version)
         for m in self.wm_ensemble:
-            for name,_,_,_ in self._d8_head_specs:
+            for name,bins,_,_ in self._d8_head_specs:
+                if len(bins)<=1:continue
                 skip_mods.extend([getattr(m,f'u_skip_{name}'),getattr(m,f'r_skip_{name}')])
                 mlp_mods.extend([getattr(m,f'u_head_{name}'),getattr(m,f'r_head_{name}')])
                 if is_v2_arch:
@@ -525,10 +527,11 @@ class ActorCritic(nn.Module):
         cz,cpool=self._features(x,g,self.critic_spatial,self.critic_global)
         aux=self.auxiliary(torch.cat([cz,(deltas_lo/6.0).unsqueeze(1),(deltas_hi/6.0).unsqueeze(1)],dim=1)).squeeze(1)
         value_residual=self.critic(cpool).squeeze(-1);value_offset=self.value_budget_offset(g)
+        n_active=max(sum(1 for _,bins,_,_ in self._d8_head_specs if len(bins)>1),1)
         out={
             'actions':actions,'log_prob':logp,'value':value_residual+value_offset,
             'value_residual':value_residual,'value_budget_offset':value_offset,
-            'entropy_joint':ent_joint,'entropy_mean':ent_joint/7.0,
+            'entropy_joint':ent_joint,'entropy_mean':ent_joint/float(n_active),
             'factor_actions':actions,'aux_logits':aux,
         }
         for name,lg in logits_map.items():
@@ -575,10 +578,11 @@ class ActorCritic(nn.Module):
         cz,cpool=self._features(x,g,self.critic_spatial,self.critic_global)
         aux=self.auxiliary(torch.cat([cz,(deltas_lo/6.0).unsqueeze(1),(deltas_hi/6.0).unsqueeze(1)],dim=1)).squeeze(1)
         value_residual=self.critic(cpool).squeeze(-1);value_offset=self.value_budget_offset(g)
+        n_active=max(sum(1 for _,bins,_,_ in self._d8_head_specs if len(bins)>1),1)
         out={
             'actions':actions,'log_prob':logp,'value':value_residual+value_offset,
             'value_residual':value_residual,'value_budget_offset':value_offset,
-            'entropy_joint':ent_joint,'entropy_mean':ent_joint/7.0,
+            'entropy_joint':ent_joint,'entropy_mean':ent_joint/float(n_active),
             'factor_actions':actions,'aux_logits':aux,
             'joint_logits':joint_logits,'wm_q_mean':q_mean,'wm_q_std':q_std,
             'wm_budget_coupling_flip_rate':torch.full((batch,),budget_flip,device=x.device,dtype=torch.float32),
