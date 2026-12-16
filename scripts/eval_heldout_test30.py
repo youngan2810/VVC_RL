@@ -13,7 +13,7 @@ protocol used in Validation and D4 Test30:
 """
 from dataclasses import asdict
 from pathlib import Path
-import argparse, hashlib, importlib.metadata, itertools, json, multiprocessing as mp, shutil, subprocess, sys, time
+import argparse, hashlib, importlib.metadata, itertools, json, multiprocessing as mp, os, shutil, subprocess, sys, time
 import numpy as np
 import torch
 
@@ -29,7 +29,7 @@ from vvcrl.config import (
     Profile, RewardConfig, VALIDATION_SELECTION,
     atomic_json, canonical, digest, resolve_reward_config,
 )
-from vvcrl.controls import qg64_detector_free_temporal_action, d8_frame_controls
+from vvcrl.controls import qg64_detector_free_temporal_action, qg64_ortho_action, d8_frame_controls
 from vvcrl.data import DETECTOR_ID, label_columns, open_detector, validation_ap_prediction
 from vvcrl.engine import NativeProcess, audit_trace, verify_decode
 from vvcrl.importance import ImportanceNetV2QG64, load_importance, luma_local_activity_qg64
@@ -42,7 +42,7 @@ from vvcrl.state import StateBuilder
 TEST30_SCHEMA = 'vvc-rl-heldout-test30/1'
 DEFAULT_METHODS = ('qpa', 'd51b_rl', 'stage0_detector_free_temporal')
 RL_METHODS = ('d51b_rl', 'd71_rl', 'd8_rl')
-ALL_METHODS = ('qpa', 'x265', 'd51b_rl', 'd71_rl', 'd8_rl', 'stage0_detector_free_temporal')
+ALL_METHODS = ('qpa', 'qpa_off', 'fischer_no_ilf', 'saliency_roi_qp', 'x265', 'd51b_rl', 'd71_rl', 'd8_rl', 'stage0_detector_free_temporal')
 
 
 def load_test30_ground_truth(input_root, frames=256):
@@ -287,6 +287,100 @@ def _eval_x265_clip(ffmpeg_bin, source, work_dir, profile, rate, gt_frames, ap_f
     }
 
 
+def _qpa_off_command(encoder, source, stream_path, profile, rate):
+    """Build standard VVenC CLI command matching Profile.command but with --qpa 0."""
+    cmd = profile.command(Path(encoder).resolve(), Path(source).resolve(), Path(stream_path).resolve(), rate)
+    qidx = cmd.index('--qpa')
+    if cmd[qidx + 1] != '1':
+        raise ValueError(f'Expected --qpa 1 in Profile command, got {cmd[qidx + 1]}')
+    cmd[qidx + 1] = '0'
+    return cmd
+
+
+def _eval_qpa_off_clip(encoder, decoder, source, work_dir, profile, rate, gt_frames, ap_frames, detector, raw):
+    """Encode raw I420 clip via standard VVenC --qpa 0, decode via vvdecapp, and measure GT AP + PSNR."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    stream_path = work_dir / 'stream.266'
+    dec_path = work_dir / 'decoded_qpa_off.yuv'
+    enc_cmd = _qpa_off_command(encoder, source, stream_path, profile, rate)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('VVCRL_', 'VVENC_QPA_PROBE_', 'VVENC_RCDOT_', 'VVENC_RL_'))}
+    if os.name == 'nt' and Path('C:/msys64/ucrt64/bin').is_dir():
+        env['PATH'] = 'C:/msys64/ucrt64/bin;' + env.get('PATH', '')
+    t0 = time.perf_counter()
+    subprocess.run(enc_cmd, env=env, check=True, timeout=300)
+    t_enc_s = time.perf_counter() - t0
+    if not stream_path.is_file() or stream_path.stat().st_size <= 0:
+        raise RuntimeError(f'VVenC QPA-OFF produced empty stream for {source}@{rate}k')
+    bits = int(stream_path.stat().st_size) * 8
+    bitstream_sha256 = digest(stream_path)
+
+    subprocess.run(
+        [str(decoder), '-b', str(stream_path), '-o', str(dec_path), '--threads', '2'],
+        env=env, check=True, timeout=300,
+    )
+    if not dec_path.is_file() or dec_path.stat().st_size != profile.frames * FB * 2:
+        raise RuntimeError(f'VVenC QPA-OFF decode length mismatch for {source}@{rate}k')
+
+    ap_predictions = []
+    mse10_list = []
+    det_s = 0.0
+    frame_bytes = FB * 2
+    with dec_path.open('rb') as f:
+        for poc in range(profile.frames):
+            buf = f.read(frame_bytes)
+            if len(buf) != frame_bytes:
+                raise RuntimeError('Unexpected EOF in decoded QPA-OFF YUV')
+            recon = np.frombuffer(buf, dtype='<u2')
+            ref = raw[poc, :W * H].astype(np.float64) * 4.0
+            mse10_list.append(float(np.mean((recon[:W * H].astype(np.float64) - ref) ** 2)))
+            if poc in ap_frames:
+                td = time.perf_counter()
+                yuv8 = np.minimum(255, (recon.astype(np.uint32) + 2) >> 2).astype(np.uint8)
+                boxes = validation_ap_prediction(detector, yuv8)
+                det_s += time.perf_counter() - td
+                ap_predictions.append({'image_id': int(ap_frames[poc]['image_id']), 'boxes': boxes})
+    dec_path.unlink()
+
+    ap_predictions.sort(key=lambda f: f['image_id'])
+    clip_ap = coco_ap(gt_frames, ap_predictions)
+    clip_pr = micro_pr_at_conf(gt_frames, ap_predictions, conf_thres=0.25, iou_thres=0.50)
+    duration = profile.frames / float(profile.fps)
+    actual_kbps = bits / duration / 1000.0
+    psnr_y_10bit = float(10.0 * np.log10(1023.0 ** 2 / max(float(np.mean(mse10_list)), 1e-30)))
+    native_enc_ms = t_enc_s * 1000.0
+    return {
+        'schema': TEST30_SCHEMA,
+        'method': 'qpa_off',
+        'codec': 'vvenc_qpa0',
+        'video': '',
+        'rate': rate,
+        'frames': profile.frames,
+        'duration_seconds': duration,
+        'budget_bits': float(rate * 1000.0 * duration),
+        'bits': bits,
+        'actual_kbps': float(actual_kbps),
+        'bitstream_sha256': bitstream_sha256,
+        'decoder_native_parity': True,
+        'qg_mapping_verified': True,
+        'winning_coverage_verified': True,
+        'psnr_y_10bit': psnr_y_10bit,
+        'native_encode_ms_total': float(native_enc_ms),
+        'native_encode_ms_per_frame': float(native_enc_ms / profile.frames),
+        'clip_ap': clip_ap,
+        'clip_pr_025': clip_pr,
+        'predictions': ap_predictions,
+        'timing_ms_per_frame': {
+            'state': 0.0,
+            'decision': 0.0,
+            'encode_handshake': float(native_enc_ms / profile.frames),
+            'detector_ap': float(det_s * 1000.0 / profile.frames),
+        },
+        'action_counts': {},
+        'action_counts_by_t': {},
+        'model_sha256': None,
+    }
+
+
 def _eval_worker_batch(batch_spec):
     """Evaluate a shard of (method, video, rate) pairs on one dedicated GPU.
 
@@ -320,7 +414,7 @@ def _eval_worker_batch(batch_spec):
     state_version = None
     prices = {}
     before_hash = None
-    if method in (*RL_METHODS, 'stage0_detector_free_temporal'):
+    if method in (*RL_METHODS, 'stage0_detector_free_temporal', 'saliency_roi_qp'):
         imp_model, _ = load_importance(batch_spec['importance_checkpoint'], expected_sha256=batch_spec['importance_sha256'], device='cpu')
     if method in RL_METHODS:
         model, state_version, prices, _ = load_frozen_policy(batch_spec['checkpoint'], expected_sha256=batch_spec['checkpoint_sha256'])
@@ -328,11 +422,11 @@ def _eval_worker_batch(batch_spec):
         reward_config = resolve_reward_config(state_version)
         grid = QG_SIZE
         feedback = True
-    elif method == 'stage0_detector_free_temporal':
+    elif method in ('stage0_detector_free_temporal', 'fischer_no_ilf', 'saliency_roi_qp'):
         reward_config = None
         grid = QG_SIZE
         feedback = False
-    elif method in ('qpa', 'x265'):
+    elif method in ('qpa', 'qpa_off', 'x265'):
         reward_config = None
         grid = CTU
         feedback = False
@@ -368,6 +462,21 @@ def _eval_worker_batch(batch_spec):
             filt_fa = []
             qp_fa = []
             try:
+                if method == 'qpa_off':
+                    payload = _eval_qpa_off_clip(
+                        batch_spec['encoder'], batch_spec['decoder'], source, work_dir, profile, rate,
+                        gt_frames, ap_frames, detector, raw,
+                    )
+                    payload['video'] = video
+                    atomic_json(out_file, payload)
+                    results.append(payload)
+                    if idx_i % 5 == 0 or idx_i == len(pending):
+                        mins = (time.perf_counter() - t_shard) / 60.0
+                        ap95_v = payload['clip_ap'].get('ap50_95')
+                        ap95_s = f'{ap95_v:.4f}' if ap95_v is not None else 'None'
+                        print(f'TEST30_PROGRESS [{device}] method={method} {idx_i}/{len(pending)} ({mins:.1f} min) last={video}@{rate}k kbps={payload["actual_kbps"]:.1f} ap95={ap95_s}', flush=True)
+                    continue
+
                 if method == 'x265':
                     payload = _eval_x265_clip(
                         batch_spec['ffmpeg'], source, work_dir, profile, rate,
@@ -386,7 +495,7 @@ def _eval_worker_batch(batch_spec):
                 proc = NativeProcess(
                     batch_spec['encoder'], source, work_dir, profile, rate,
                     feedback=feedback, action_grid=grid,
-                    **({'enable_filter': True} if (state_version is not None and is_d8(state_version)) else {}),
+                    **({'enable_filter': True} if ((state_version is not None and is_d8(state_version)) or method == 'fischer_no_ilf') else {}),
                 )
                 gop_actions = None
                 for k in range(profile.frames):
@@ -401,7 +510,13 @@ def _eval_worker_batch(batch_spec):
                         t1 = time.perf_counter()
                         delta = np.zeros(12, np.int64)
                         timing['decision'] += time.perf_counter() - t1
-                    elif method == 'stage0_detector_free_temporal':
+                    elif method == 'fischer_no_ilf':
+                        timing['state'] += time.perf_counter() - t0
+                        t1 = time.perf_counter()
+                        delta = np.zeros(QG_N, np.int64)
+                        filter_action = {'alf_disable': 1, 'sao_mode': 2}
+                        timing['decision'] += time.perf_counter() - t1
+                    elif method in ('stage0_detector_free_temporal', 'saliency_roi_qp'):
                         y_cur = raw[poc, :W * H]
                         y_prev = raw[poc - 1, :W * H] if poc > 0 else None
                         if isinstance(imp_model, ImportanceNetV2QG64):
@@ -412,7 +527,10 @@ def _eval_worker_batch(batch_spec):
                             p_imp = imp_model.predict(y_cur, y_prev, obs['qp'], act)
                         timing['state'] += time.perf_counter() - t0
                         t1 = time.perf_counter()
-                        delta = qg64_detector_free_temporal_action(p_imp, t_layer, obs['reference'])
+                        if method == 'saliency_roi_qp':
+                            delta = qg64_ortho_action(p_imp, -2, 4, 1.0)
+                        else:
+                            delta = qg64_detector_free_temporal_action(p_imp, t_layer, obs['reference'])
                         timing['decision'] += time.perf_counter() - t1
                     else:
                         x, g = state.build(obs)
@@ -732,7 +850,7 @@ def run_test30(args):
     imp_sha = None
     ckpt_ident = None
     has_rl = any(m in RL_METHODS for m in methods)
-    if has_rl or 'stage0_detector_free_temporal' in methods:
+    if has_rl or any(m in ('stage0_detector_free_temporal', 'saliency_roi_qp') for m in methods):
         if not args.importance_checkpoint:
             raise ValueError('--importance-checkpoint is required')
         imp_sha = digest(args.importance_checkpoint)

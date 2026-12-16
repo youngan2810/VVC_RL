@@ -419,6 +419,34 @@ class TestD8ColdStart(unittest.TestCase):
                 self.assertEqual(loaded_sv, sv)
                 self.assertEqual(model_hash(loaded), model_hash(m))
 
+    def test_paper_baselines_in_eval_heldout_test30(self):
+        import scripts.eval_heldout_test30 as ev
+        from vvcrl.controls import qg64_ortho_action
+
+        for m in ('qpa', 'qpa_off', 'fischer_no_ilf', 'saliency_roi_qp'):
+            self.assertIn(m, ev.ALL_METHODS)
+
+        prof = Profile(frames=256)
+        ep = str(Path('vvencapp').resolve())
+        sp = str(Path('in.yuv').resolve())
+        op = str(Path('out.266').resolve())
+        base_cmd = prof.command(ep, sp, op, 120)
+        qoff_cmd = ev._qpa_off_command('vvencapp', 'in.yuv', 'out.266', prof, 120)
+        self.assertEqual(len(base_cmd), len(qoff_cmd))
+        diffs = [(i, a, b) for i, (a, b) in enumerate(zip(base_cmd, qoff_cmd)) if a != b]
+        self.assertEqual(len(diffs), 1)
+        idx, old_v, new_v = diffs[0]
+        self.assertEqual(base_cmd[idx - 1], '--qpa')
+        self.assertEqual((old_v, new_v), ('1', '0'))
+
+        p_imp = np.zeros((QG_NY, QG_NX), np.float32)
+        p_imp[0, :4] = 1.0
+        sal_d = qg64_ortho_action(p_imp, -2, 4, 1.0).reshape(QG_NY, QG_NX)
+        self.assertTrue((sal_d[0, :4] == -2).all())
+        self.assertTrue((sal_d[1:, :] == 4).all())
+        self.assertGreaterEqual(int(sal_d.min()), -4)
+        self.assertLessEqual(int(sal_d.max()), 6)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
