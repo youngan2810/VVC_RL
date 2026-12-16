@@ -25,7 +25,7 @@ from vvcrl.config import (
     W, H, FB, CTU, QG_SIZE, QG_NY, QG_NX, QG_N, RATES,
     D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS, D7_PBG_BINS, D7_PROI_BINS,
     D8_ROI_LO_BINS, D8_BG_LO_BINS, D8_BG_HI_BINS, D8_PROI_LO_BINS, D8_PBG_HI_BINS, D8_FILT_BINS, D8_FILT_NAMES,
-    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_pergop,
+    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_pergop, d8_action_bins,
     Profile, RewardConfig, VALIDATION_SELECTION,
     atomic_json, canonical, digest, resolve_reward_config,
 )
@@ -420,21 +420,22 @@ def _eval_worker_batch(batch_spec):
                         t1 = time.perf_counter()
                         if is_pergop(state_version):
                             if k % profile.gop == 0:
+                                roi_bins, bg_lo_bins, bg_hi_bins, proi_bins, pbg_bins, filt_bins = d8_action_bins(state_version)
                                 out = model.act(x, g, deterministic=True)
                                 gop_actions = out['actions']
                                 fa = tuple(int(v) for v in gop_actions.tolist())
-                                part_fa.append((D8_PBG_HI_BINS[fa[4]], D8_PROI_LO_BINS[fa[3]]))
-                                filt_fa.append((D8_FILT_BINS[fa[5]], D8_FILT_BINS[fa[6]]))
-                                qp_fa.append((D8_ROI_LO_BINS[fa[0]], D8_BG_LO_BINS[fa[1]], D8_BG_HI_BINS[fa[2]]))
+                                part_fa.append((pbg_bins[fa[4]], proi_bins[fa[3]]))
+                                filt_fa.append((filt_bins[fa[5]], filt_bins[fa[6]]))
+                                qp_fa.append((roi_bins[fa[0]], bg_lo_bins[fa[1]], bg_hi_bins[fa[2]]))
                                 key_a = (
-                                    f'r={D8_ROI_LO_BINS[fa[0]]},bl={D8_BG_LO_BINS[fa[1]]},bh={D8_BG_HI_BINS[fa[2]]},'
-                                    f'pr={D8_PROI_LO_BINS[fa[3]]},pb={D8_PBG_HI_BINS[fa[4]]},'
-                                    f'fl={D8_FILT_NAMES[D8_FILT_BINS[fa[5]]]},fh={D8_FILT_NAMES[D8_FILT_BINS[fa[6]]]}'
+                                    f'r={roi_bins[fa[0]]},bl={bg_lo_bins[fa[1]]},bh={bg_hi_bins[fa[2]]},'
+                                    f'pr={proi_bins[fa[3]]},pb={pbg_bins[fa[4]]},'
+                                    f'fl={D8_FILT_NAMES[filt_bins[fa[5]]]},fh={D8_FILT_NAMES[filt_bins[fa[6]]]}'
                                 )
                                 action_counts[key_a] = action_counts.get(key_a, 0) + 1
                                 t_action_counts.setdefault('GOP', {})
                                 t_action_counts['GOP'][key_a] = t_action_counts['GOP'].get(key_a, 0) + 1
-                            delta, part_modes, filter_action = d8_frame_controls(gop_actions, x[0], t_layer, obs['reference'])
+                            delta, part_modes, filter_action = d8_frame_controls(gop_actions, x[0], t_layer, obs['reference'], state_version=state_version)
                             timing['decision'] += time.perf_counter() - t1
                         else:
                             out = model.act(x, g, deterministic=True)
@@ -835,6 +836,7 @@ def run_test30(args):
             'rates': list(RATES),
             'frames': profile.frames,
             'detector': DETECTOR_ID,
+            'state_version': sv if has_rl else None,
             'checkpoint_sha256': ckpt_sha,
             'checkpoint_iteration': ckpt_ident.get('iteration') if ckpt_ident else None,
             'importance_sha256': imp_sha,

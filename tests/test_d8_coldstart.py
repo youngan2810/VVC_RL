@@ -393,6 +393,32 @@ class TestD8ColdStart(unittest.TestCase):
         self.assertGreater(wm_bd, ppo_bd + 0.50)
         self.assertGreater(wm_bd, sac_bd + 0.25)
 
+    def test_eval_heldout_test30_uses_coldstart_bins_and_loads_all_3(self):
+        import scripts.eval_heldout_test30 as ev
+        src_text = Path(ev.__file__).read_text(encoding='utf-8')
+        self.assertIn('d8_action_bins(state_version)', src_text)
+        self.assertIn('state_version=state_version', src_text)
+        self.assertIn("'state_version': sv if has_rl else None", src_text)
+
+        p_imp = np.full((QG_NY, QG_NX), 0.35, dtype=np.float32)
+        d0, pm0, fa0 = d8_frame_controls([4, 0, 0, 0, 0, 0, 0], p_imp, 0, True, state_version=D8_PPO_CS_STATE)
+        np.testing.assert_array_equal(d0, 0)
+        np.testing.assert_array_equal(pm0, 0)
+        self.assertEqual(fa0, {'alf_disable': 0, 'sao_mode': 0})
+
+        with tempfile.TemporaryDirectory() as td:
+            for sv in (D8_PPO_CS_STATE, D8_SAC_CS_STATE, D8_WM_CS_STATE):
+                torch.manual_seed(99)
+                m = ActorCritic(sv)
+                cfg = resolve_ppo_config(sv)
+                learner = make_learner(m, cfg)
+                ckpt = Path(td) / f'{sv}.pt'
+                bind = {'source': 'test_cs_eval', 'state_version': sv, 'ppo': asdict(cfg)}
+                save_checkpoint(ckpt, m, learner, RatePrices(), 5, 40, bind, None, 20261120)
+                loaded, loaded_sv, _, _ = ev.load_frozen_policy(ckpt)
+                self.assertEqual(loaded_sv, sv)
+                self.assertEqual(model_hash(loaded), model_hash(m))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
