@@ -120,9 +120,9 @@ VVC_RL/
 ├── vvcrl/                  # Core Python package (World Model MPC, PPO, SAC, VVenC IPC, COCO metrics)
 ├── native/                 # C++ integration patches & SHA-256 manifests for VVenC & VVdeC
 ├── vendor/vvenc/           # Pinned VVenC upstream tree (1a4f83bd) + native hooks
-├── scripts/                # Build, Kaggle setup, verification, Test-30, and KITTI zero-shot scripts
-├── tests/                  # 20 unit & integration test suites (197 CPU contract & mechanics tests)
-├── notebooks/              # 12 pinned Kaggle notebooks (5 Train20, 6 Test-30, 1 KITTI Zero-Shot)
+├── scripts/                # Build, Kaggle setup, verification, Test-30, KITTI zero-shot, and qualitative visuals
+├── tests/                  # 21 unit & integration test suites (201 CPU contract & mechanics tests)
+├── notebooks/              # 13 pinned Kaggle notebooks (5 Train20, 6 Test-30, 1 KITTI Zero-Shot, 1 Qualitative)
 ├── docs/RESULTS_REPORT.md  # Full Vietnamese report covering BDD100K Test-30 & KITTI Zero-Shot
 ├── requirements.txt        # Pinned Python dependencies
 └── upstream_tree.json      # Cryptographic verification tree for vendored VVenC blobs
@@ -143,6 +143,7 @@ BDD100K Held-out Test-30 experiments are pinned to functional source fingerprint
 | **PPO-CS (3-Act)** | [PPO-CS Train20](notebooks/VVC_RL_D8_PPO_ColdStart_Train20_Kaggle.ipynb) | [PPO-CS Test-30](notebooks/VVC_RL_D8_PPO_ColdStart_Heldout_Test30_Kaggle.ipynb) | `4053a37c` *(Upd 20)* |
 | **SAC-CS (3-Act)** | [SAC-CS Train20](notebooks/VVC_RL_D8_SAC_ColdStart_Train20_Kaggle.ipynb) | [SAC-CS Test-30](notebooks/VVC_RL_D8_SAC_ColdStart_Heldout_Test30_Kaggle.ipynb) | `cf007462` *(Upd 15)* |
 | **KITTI Tracking Zero-Shot (7 Methods)** | `—` *(Zero-Shot)* | [KITTI Zero-Shot 7-Methods](notebooks/VVC_RL_D8_KITTI_ZeroShot_7Methods_Kaggle.ipynb) | Paired `wm/ppo/sac` pins |
+| **Qualitative PNG & MP4 Showcase** | `—` *(Visuals)* | [Qualitative Visuals](notebooks/VVC_RL_D8_Qualitative_Visuals_Kaggle.ipynb) | `d9144977` (`0cbded7`) |
 
 ### Local Verification
 
@@ -153,4 +154,4 @@ python scripts/verify_notebook.py --scope runtime
 python -m unittest discover -s tests -v
 ```
 
-> **Branch Policy:** `main` is the single consolidated thesis release branch on GitHub, containing the verified core codebase, all 12 Cold-Start / Zero-Shot Kaggle notebooks, and the complete commit history preserved in Git.
+> **Branch Policy:** `main` is the single consolidated thesis release branch on GitHub, containing the verified core codebase, all 13 Cold-Start / Zero-Shot / Qualitative Kaggle notebooks, and the complete commit history preserved in Git.
