@@ -131,4 +131,4 @@ python scripts/verify_notebook.py --scope runtime
 python -m unittest discover -s tests -v
 ```
 
-> **Branch Policy:** `main` contains the distilled thesis release and final Cold-Start notebooks. Full earlier development and ablation branches (`research/d4-stable-best30` through `research/d8-coldstart-benchmark`) remain preserved intact in Git history.
+> **Branch Policy:** `main` is the single consolidated thesis release branch on GitHub, containing the verified core codebase, all 11 Cold-Start Kaggle notebooks, and the complete commit history preserved in Git.
