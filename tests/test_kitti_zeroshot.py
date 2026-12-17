@@ -93,6 +93,41 @@ class TestKittiZeroShot(unittest.TestCase):
             self.assertIn('label_02', found['0001']['label_path'].as_posix())
             self.assertEqual(len(found['0001']['img_files']), 8)
 
+    def test_discover_kitti_tracking_never_picks_testing_over_training_and_supports_label_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            img_root = base / 'images'
+            lbl_root = base / 'labels'
+            for sub, count in [
+                ('data_tracking_image_2/testing/image_02/0000', 10),
+                ('data_tracking_image_2/training/image_02/0000', 10),
+                ('data_tracking_image_2/testing/image_02/0005', 10),
+            ]:
+                d = img_root / sub
+                d.mkdir(parents=True)
+                for idx in range(count):
+                    (d / f'{idx:06d}.png').write_bytes(b'png')
+            calib_dir = img_root / 'kitti_tracking/testing/calib'
+            calib_dir.mkdir(parents=True)
+            (calib_dir / '0000.txt').write_text('P0: 7.215377e+02 0.0 6.095593e+02 0.0\n', encoding='utf-8')
+
+            lbl_dir = lbl_root / 'training/label_02'
+            lbl_dir.mkdir(parents=True)
+            (lbl_dir / '0000.txt').write_text(
+                '0 1 Car 0 0 -1.5 500 150 700 300 1.5 1.6 4.0 1 1 10 0\n',
+                encoding='utf-8',
+            )
+            (lbl_dir / '0005.txt').write_text(
+                '0 1 Car 0 0 -1.5 500 150 700 300 1.5 1.6 4.0 1 1 10 0\n',
+                encoding='utf-8',
+            )
+
+            found = discover_kitti_tracking(img_root, frames=8, label_root=lbl_root)
+            self.assertEqual(list(found.keys()), ['0000'])
+            self.assertIn('training', found['0000']['img_dir'].as_posix())
+            self.assertNotIn('testing', found['0000']['img_dir'].as_posix())
+            self.assertEqual(found['0000']['label_path'], lbl_root / 'training/label_02/0000.txt')
+
     def test_summarize_test30_handles_all_kitti_method_keys(self):
         gt_map = {
             '0000': {

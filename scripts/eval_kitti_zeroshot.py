@@ -66,17 +66,28 @@ def _is_valid_kitti_label_file(path):
         return False
 
 
+def _path_split_rank(p):
+    parts = {pt.lower() for pt in Path(p).parts}
+    if 'training' in parts or 'train' in parts:
+        return 0
+    if 'testing' in parts or 'test' in parts:
+        return 2
+    return 1
+
+
 def _rank_image_dir(p):
     s = p.as_posix().lower()
-    return (0 if 'image_02' in s or 'image_2' in s else (2 if 'image_03' in s or 'image_3' in s else 1), len(s), s)
+    cam_rank = 0 if 'image_02' in s or 'image_2' in s else (2 if 'image_03' in s or 'image_3' in s else 1)
+    return (_path_split_rank(p), cam_rank, len(s), s)
 
 
 def _rank_label_file(p):
     s = p.as_posix().lower()
-    return (0 if 'label_02' in s or 'label_2' in s else 1, len(s), s)
+    lbl_rank = 0 if 'label_02' in s or 'label_2' in s else 1
+    return (_path_split_rank(p), lbl_rank, len(s), s)
 
 
-def discover_kitti_tracking(input_root, frames=256):
+def discover_kitti_tracking(input_root, frames=256, label_root=None):
     """Discover KITTI Tracking sequences (>= frames images) paired with matching .txt labels."""
     root = Path(input_root)
     if not root.exists():
@@ -94,9 +105,21 @@ def discover_kitti_tracking(input_root, frames=256):
             if m and _is_valid_kitti_label_file(p):
                 label_files.setdefault(m.group(1), []).append(p)
 
+    if label_root is not None:
+        lroot = Path(label_root)
+        if lroot.exists():
+            for p in lroot.rglob('*'):
+                if p.is_file():
+                    m = LABEL_FILE_RE.match(p.name)
+                    if m and _is_valid_kitti_label_file(p):
+                        label_files.setdefault(m.group(1), []).append(p)
+
     discovered = {}
     for seq_id in sorted(set(seq_dirs) & set(label_files)):
-        best_dir, best_imgs = min(seq_dirs[seq_id], key=lambda item: _rank_image_dir(item[0]))
+        non_test = [item for item in seq_dirs[seq_id] if _path_split_rank(item[0]) != 2]
+        if not non_test:
+            continue
+        best_dir, best_imgs = min(non_test, key=lambda item: _rank_image_dir(item[0]))
         best_lbl = min(label_files[seq_id], key=_rank_label_file)
         discovered[seq_id] = {
             'img_dir': best_dir,
@@ -291,9 +314,12 @@ def run_kitti_zeroshot(args):
         load_importance(sal_imp_path, expected_sha256=sal_imp_sha, device='cpu')
         print(f'KITTI_SALIENCY_IMP_OK: {sal_imp_sha[:12]}', flush=True)
 
-    discovered = discover_kitti_tracking(args.input, frames=profile.frames)
+    discovered = discover_kitti_tracking(args.input, frames=profile.frames, label_root=args.label_root)
     if not discovered:
         raise FileNotFoundError(f'No valid KITTI Tracking sequences (>= {profile.frames} frames) found under {args.input}')
+    first_id = sorted(discovered.keys())[0]
+    first_info = discovered[first_id]
+    print(f'KITTI_SAMPLE_PAIR [{first_id}]: img={first_info["img_dir"]} | lbl={first_info["label_path"]}', flush=True)
 
     kitti_gt = {}
     yuv_dir = out / 'yuv_cache'
@@ -422,6 +448,7 @@ def main():
     ap.add_argument('--output', required=True)
     ap.add_argument('--toolchain', required=True)
     ap.add_argument('--input', default='/kaggle/input')
+    ap.add_argument('--label-root', default=None)
     ap.add_argument('--tools', default='/kaggle/working/vvc_rl_tools')
     ap.add_argument('--methods', default=','.join(ALL_KITTI_METHODS))
     ap.add_argument('--wm-checkpoint', default=None)
