@@ -4,8 +4,11 @@
 
 **Detector-free, standard-compliant VVC (`VVenC`) control for object detection (`YOLOv5n`) under extreme low-bitrate streaming (`50–200 kbps`) using Cold-Start Model-Based Reinforcement Learning (`WM-MPC-CS`).**
 
-> **Headline Result (Held-out Test-30, 150 clip-rate pairs, Anchor = `VVenC QPA-ON`):**  
+> **Headline Result (BDD100K Held-out Test-30, 150 clip-rate pairs, Anchor = `VVenC QPA-ON`):**  
 > Trained strictly **from scratch (`0.00%` Cold-Start, no Warm-Start `F12`)** in just **`5` updates (`320` GOPs — `4×` fewer samples than PPO-CS)**, **`WM-MPC-CS`** achieves **`-25.42%` BD-Rate (`AP50:95`)**, **`+0.834 pp` BD-AP₅₀:₉₅**, **`-22.64%` BD-Rate (`AP50`)**, and **`-24.18%` BD-Rate (`F1@0.25`)**, while encoding **`-5.3%` faster** than standard `VVenC (QPA-ON)` with **`0.95 ms/frame`** MPC planning overhead and **`100%` bit-exact `vvdecapp` decoding parity**.
+>
+> **Zero-Shot Cross-Dataset Result (BDD100K → KITTI Tracking, 13 sequences, 0% KITTI training):**  
+> Without any retraining or fine-tuning, the exact same frozen `WM-MPC-CS` checkpoint generalizes across regions and cameras to achieve **`-32.18%` BD-Rate (`AP50:95`)**, **`+3.985 pp` BD-AP₅₀:₉₅**, **`65/65` Strict Cap**, and **`-10.5%` faster encoding** — outperforming **all 6/6 competitors with statistical significance** (`p = 0.00024` vs `QPA-ON` with `13/13` sequence wins, `p = 0.00122` vs `PPO-CS`, `p = 0.00171` vs `SAC-CS`, and **`p = 0.01343`** vs `Saliency ROI-QP` with `-12.55%` direct BD-Rate savings).
 
 ---
 
@@ -88,7 +91,25 @@ All results below are evaluated strictly on the **locked BDD100K Held-out Test-3
 - **`4×` Sample Efficiency & Significant Generalization Gains:** `WM-MPC-CS` beats `PPO-CS` by **`-7.31%` direct BD-Rate** (`23/30` wins, Wilcoxon `p = 0.0050`) and beats `SAC-CS` by **`-12.50%` direct BD-Rate** (`24/30` wins, `p = 0.0076`), using `4×` fewer training GOPs than `PPO-CS`.
 - **Why `SAC-CS` degrades on Test-30 (`-25.19%` Val-4 → `-14.57%` Test-30):** Off-policy entropy maximization overexploited the proxy `rate_save_coef = 0.08` shaping bonus (`bg_qp = +5.99/+5.90`, `ΔPSNR = -0.550 dB`), whereas `WM-MPC-CS` learns genuine ROI protection (`roi_qp = -3.13`) via decoupled RD-Lagrangian targets.
 
-For complete per-rate breakdowns (`50–200 kbps`), `Val-4` learning trajectories, 3-axis control telemetry, and per-frame latency decomposition, see [docs/RESULTS_REPORT.md](docs/RESULTS_REPORT.md).
+---
+
+### Table 4: Zero-Shot Cross-Dataset Generalization (`BDD100K → KITTI Tracking`, 0% Fine-Tuning)
+
+*(Evaluated strictly zero-shot across **`13` KITTI Tracking sequences** `>= 256` frames, `2,815` Car GT boxes, `65` pairs/method using aspect-preserving `16:9` crop → `480×320` BT.709 TV `yuv420p`)*
+
+| Method | BD-R₅₀:₉₅ ↓ | BD-AP₅₀:₉₅ ↑ | BD-R₅₀ ↓ | BD-RF1@0.25 ↓ | Strict Cap /65 ↑ | ΔT_enc ↓ | Wilcoxon *p* (`WM` vs opp) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **VVenC (QPA-ON)** *(Anchor)* | `0.00%` | `+0.000 pp` | `0.00%` | `0.00%` | `64/65` | `0.0%` | `0.00024` (`13/13` wins) |
+| **VVenC (QPA-OFF)** *(Kim'23)* | `-0.93%` | `+0.135 pp` | `+0.64%` | `+2.31%` | `63/65` | `-3.5%` | `0.00049` (`12/13` wins) |
+| **VVenC + No-ILF** *(Fischer'20)* | `-6.77%` | `+0.794 pp` | `-8.68%` | `-4.23%` | **`65/65`** | `-9.0%` | `0.00342` (`10/13` wins) |
+| **VVenC + PPO-CS** *(Zero-Shot)* | `-17.26%` | `+1.974 pp` | `-21.35%` | `-19.02%` | **`65/65`** | `+0.1%` | `0.00122` (`12/13` wins) |
+| **VVenC + SAC-CS** *(Zero-Shot)* | `-18.89%` | `+2.394 pp` | `-19.72%` | `-18.19%` | **`65/65`** | `+4.6%` | `0.00171` (`12/13` wins) |
+| **VVenC + Saliency ROI-QP** | `-22.85%` | `+2.651 pp` | `-25.67%` | `-22.61%` | `64/65` | `+2.2%` | `0.01343` (`10/13` wins) |
+| **VVenC + WM-MPC-CS (Ours)** | **`-32.18%`** | **`+3.985 pp`** | **`-35.68%`** | **`-31.76%`** | **`65/65`** | **`-10.5%`** | **Reference** |
+
+- **Why Model-Based Planning Outperforms Under Domain Shift:** Under KITTI's bit-starved daytime scenes (`27.23 dB` mean `QPA-ON` PSNR vs `35.63 dB` on BDD100K), model-free `PPO-CS` and `SAC-CS` remain locked into their BDD100K policies and fall behind static `Saliency ROI-QP`, whereas online `WM-MPC-CS` automatically tightens `bg_hi` (`+4.75 → +5.54`), cuts redundant ROI/BG partitioning (`62.8% → 39.0%`, `12.8% → 0.8%`), and increases high-rate `ALF+SAO` bypass (`46.6% → 71.0%`), saving **`-12.55%` direct BD-Rate over `Saliency ROI-QP` (`p = 0.0134`)** while running fastest overall (`-10.5%`).
+
+For complete per-rate breakdowns (`50–200 kbps`), `Val-4` learning trajectories, 3-axis control telemetry, KITTI head-to-head statistics, and per-frame latency decomposition, see [docs/RESULTS_REPORT.md](docs/RESULTS_REPORT.md).
 
 ---
 
@@ -99,10 +120,10 @@ VVC_RL/
 ├── vvcrl/                  # Core Python package (World Model MPC, PPO, SAC, VVenC IPC, COCO metrics)
 ├── native/                 # C++ integration patches & SHA-256 manifests for VVenC & VVdeC
 ├── vendor/vvenc/           # Pinned VVenC upstream tree (1a4f83bd) + native hooks
-├── scripts/                # Build, Kaggle setup, verification, and Held-out Test-30 evaluation scripts
-├── tests/                  # 19 unit & integration test suites (192 CPU contract & mechanics tests)
-├── notebooks/              # 11 pinned Kaggle notebooks (5 Train20 + 6 Held-out Test-30)
-├── docs/RESULTS_REPORT.md  # Full Vietnamese experimental report covering all 9 Test-30 methods
+├── scripts/                # Build, Kaggle setup, verification, Test-30, and KITTI zero-shot scripts
+├── tests/                  # 20 unit & integration test suites (197 CPU contract & mechanics tests)
+├── notebooks/              # 12 pinned Kaggle notebooks (5 Train20, 6 Test-30, 1 KITTI Zero-Shot)
+├── docs/RESULTS_REPORT.md  # Full Vietnamese report covering BDD100K Test-30 & KITTI Zero-Shot
 ├── requirements.txt        # Pinned Python dependencies
 └── upstream_tree.json      # Cryptographic verification tree for vendored VVenC blobs
 ```
@@ -111,9 +132,9 @@ VVC_RL/
 
 ## 4. Reproducibility & Kaggle Notebooks
 
-All training and evaluation experiments are reproducibly pinned to functional source fingerprint `a21980084cd4a6c2449b806d1128702a33108af42bdc4aa2d1cc10a204db39c2` (from commit `9d39ad1` / `4f6cbf4`) and shared `ImportanceNetV2QG64` (`sha256: cc20a8c886483dff4892ba378c77fc5a326b364ce19a1b44211c675865679f53`).
+BDD100K Held-out Test-30 experiments are pinned to functional source fingerprint `a21980084cd4a6c2449b806d1128702a33108af42bdc4aa2d1cc10a204db39c2` (from commit `9d39ad1` / `4f6cbf4`), and the Zero-Shot KITTI Tracking evaluation is pinned to commit `a2ead5a` (`654ee1d540f209638055e7df0080f96cfa683dc2c67fade2093317695e82a19a`).
 
-| Track | Train20 Notebook | Held-out Test-30 Notebook | Best `best_validation.pt` SHA-256 (short) |
+| Track | Train20 Notebook | Held-out Test-30 / Zero-Shot Notebook | Best `best_validation.pt` SHA-256 (short) |
 |---|---|---|---|
 | **Paper VCM Baselines** *(Eval-Only)* | `—` | [PaperBaselines Test-30](notebooks/VVC_RL_D8_PaperBaselines_Heldout_Test30_Kaggle.ipynb) | `—` |
 | **WM-MPC-CS (Full 3-Act)** | [WM-MPC-CS Train20](notebooks/VVC_RL_D8_WM_MPC_ColdStart_Train20_Kaggle.ipynb) | [WM-MPC-CS Test-30](notebooks/VVC_RL_D8_WM_MPC_ColdStart_Heldout_Test30_Kaggle.ipynb) | `d9144977` *(Upd 5)* |
@@ -121,6 +142,7 @@ All training and evaluation experiments are reproducibly pinned to functional so
 | **WM-MPC-CS (`QP + Partition`)** | [WM-QPPart Train20](notebooks/VVC_RL_D8_WM_MPC_CS_QPPart_Train20_Kaggle.ipynb) | [WM-QPPart Test-30](notebooks/VVC_RL_D8_WM_MPC_CS_QPPart_Heldout_Test30_Kaggle.ipynb) | `5157f2f4` *(Upd 5)* |
 | **PPO-CS (3-Act)** | [PPO-CS Train20](notebooks/VVC_RL_D8_PPO_ColdStart_Train20_Kaggle.ipynb) | [PPO-CS Test-30](notebooks/VVC_RL_D8_PPO_ColdStart_Heldout_Test30_Kaggle.ipynb) | `4053a37c` *(Upd 20)* |
 | **SAC-CS (3-Act)** | [SAC-CS Train20](notebooks/VVC_RL_D8_SAC_ColdStart_Train20_Kaggle.ipynb) | [SAC-CS Test-30](notebooks/VVC_RL_D8_SAC_ColdStart_Heldout_Test30_Kaggle.ipynb) | `cf007462` *(Upd 15)* |
+| **KITTI Tracking Zero-Shot (7 Methods)** | `—` *(Zero-Shot)* | [KITTI Zero-Shot 7-Methods](notebooks/VVC_RL_D8_KITTI_ZeroShot_7Methods_Kaggle.ipynb) | Paired `wm/ppo/sac` pins |
 
 ### Local Verification
 
@@ -131,4 +153,4 @@ python scripts/verify_notebook.py --scope runtime
 python -m unittest discover -s tests -v
 ```
 
-> **Branch Policy:** `main` is the single consolidated thesis release branch on GitHub, containing the verified core codebase, all 11 Cold-Start Kaggle notebooks, and the complete commit history preserved in Git.
+> **Branch Policy:** `main` is the single consolidated thesis release branch on GitHub, containing the verified core codebase, all 12 Cold-Start / Zero-Shot Kaggle notebooks, and the complete commit history preserved in Git.

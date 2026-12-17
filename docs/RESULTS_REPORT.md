@@ -1,6 +1,6 @@
 # BÁO CÁO KẾT QUẢ THỰC NGHIỆM: TỐI ƯU HÓA MÃ HÓA VIDEO CHUẨN VVC CHO THỊ GIÁC MÁY BẰNG WORLD MODEL MPC (COLD-START)
 
-> **Trạng thái báo cáo:** **Hoàn tất 100% (9/9 phương pháp trên Held-out Test-30 và 5/5 mô hình trên Mini-16 / Val-4).** Báo cáo tổ chức theo **3 bảng đối chứng chuẩn hóa** với điểm chung dùng **`VVenC (QPA-ON)` (`0.00%`) làm Anchor** trên tập **Held-out Test-30** (`30` video × `5` mức bitrate = `150` cặp độc lập).
+> **Trạng thái báo cáo:** **Hoàn tất 100%: `9/9` phương pháp trên BDD100K Held-out Test-30 (`150` cặp/phương pháp), `5/5` mô hình trên Mini-16 / Val-4, và `7/7` phương pháp Zero-Shot Cross-Dataset trên KITTI Object Tracking (`13` chuỗi, `65` cặp/phương pháp, `0%` train lại).** Báo cáo tổ chức theo **3 bảng đối chứng chuẩn hóa trên BDD100K Test-30** cộng **Bảng 4 tổng quát hóa Zero-Shot sang KITTI**, tất cả cùng dùng **`VVenC (QPA-ON)` (`0.00%`) làm Anchor chung**.
 
 ---
 
@@ -22,7 +22,9 @@
 - **Suy luận Detector-Free:** Tại thời điểm nén thực tế, hệ thống **không chạy YOLOv5**, chỉ dùng mạng nhẹ `ImportanceNetV2QG64` (`sha256 = cc20a8c886483dff4892ba378c77fc5a326b364ce19a1b44211c675865679f53`) để ước lượng bản đồ quan trọng ở cấp lưới QG64 (`5×8 = 40` khối/khung).
 
 ### 1.3. Khả năng tái lập (Mã nguồn & Checkpoint SHA-256)
-- **Kho mã nguồn:** Nhánh `research/d8-coldstart-benchmark` (commit `4f6cbf4`, source fingerprint `a21980084cd4a6c2449b806d1128702a33108af42bdc4aa2d1cc10a204db39c2`).
+- **Kho mã nguồn hợp nhất (`main`):**
+  - Benchmark BDD100K Held-out Test-30 (`9/9` phương pháp): commit `4f6cbf4`, source fingerprint `a21980084cd4a6c2449b806d1128702a33108af42bdc4aa2d1cc10a204db39c2`.
+  - Benchmark Zero-Shot KITTI Tracking (`7/7` phương pháp): commit `a2ead5a`, source fingerprint `654ee1d540f209638055e7df0080f96cfa683dc2c67fade2093317695e82a19a`.
 
 | Mô hình RL | `state_version` | Best Val-4 Iter | SHA-256 (`best_validation.pt`) | Trạng thái Test-30 |
 |---|---|---:|---|---|
@@ -98,9 +100,50 @@
 
 ---
 
-## 3. Phân tích chuyên sâu & Kiểm định bổ trợ
+### 2.4. Bảng 4: Đánh giá Tổng quát hóa Zero-Shot Liên miền (`BDD100K → KITTI Tracking`, `0%` train lại)
 
-### Bảng 4: So sánh trực tiếp `WM-MPC-CS (Full 3-Act)` vs từng đối thủ & Kiểm định Wilcoxon (30 video Test-30)
+Để kiểm chứng khả năng thích nghi với **tập dữ liệu, khu vực địa lý (Châu Âu vs Mỹ) và hệ thống camera hoàn toàn chưa từng thấy**, toàn bộ checkpoint đóng băng (`PPO-CS`, `SAC-CS`, `WM-MPC-CS` cùng cặp `ImportanceNetV2QG64` tương ứng của từng mô hình) được đánh giá **Zero-Shot tuyệt đối (0% huấn luyện hay tinh chỉnh lại)** trên **`13` chuỗi video chuẩn của KITTI 2D Object Tracking** (`0001, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0015, 0018, 0019, 0020`; đủ `>= 256` khung hình, loại `0013` chỉ có `7` xe; tổng **`2,815` nhãn Car GT**; `65` cặp/phương pháp) quy đổi theo crop giữ tỷ lệ `16:9` (`1242×375 → 664×374 → 480×320`).
+
+#### Bảng 4A: So sánh 7 phương pháp Zero-Shot trên KITTI Tracking (Anchor = `VVenC QPA-ON`)
+
+| Phương pháp | BD-R₅₀:₉₅ ↓ | BD-AP₅₀:₉₅ ↑ | BD-R₅₀ ↓ | BD-AP₅₀ ↑ | BD-RF1@0.25 ↓ | Strict Cap /65 ↑ | ΔPSNR (dB) | ΔT_enc ↓ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **VVenC (QPA-ON)** *(Anchor)* | `0.00%` | `+0.000 pp` | `0.00%` | `+0.000 pp` | `0.00%` | `64/65` | `+0.000` | `0.0%` |
+| **VVenC (QPA-OFF)** *(Kim JVET-AC0079'23)* | `-0.93%` | `+0.135 pp` | `+0.64%` | `-0.036 pp` | `+2.31%` | `63/65` | `+0.316` | `-3.5%` |
+| **VVenC + No-ILF** *(Fischer ICIP'20)* | `-6.77%` | `+0.794 pp` | `-8.68%` | `+1.530 pp` | `-4.23%` | **`65/65`** | `-0.037` | `-9.0%` |
+| **VVenC + PPO-CS** *(Zero-Shot, Upd 20)* | `-17.26%` | `+1.974 pp` | `-21.35%` | `+3.532 pp` | `-19.02%` | **`65/65`** | `-0.144` | `+0.1%` |
+| **VVenC + SAC-CS** *(Zero-Shot, Upd 15)* | `-18.89%` | `+2.394 pp` | `-19.72%` | `+3.808 pp` | `-18.19%` | **`65/65`** | `-0.696` | `+4.6%` |
+| **VVenC + Saliency ROI-QP** *(ICASSP'21)* | `-22.85%` | `+2.651 pp` | `-25.67%` | `+4.347 pp` | `-22.61%` | `64/65` | `-0.250` | `+2.2%` |
+| **VVenC + WM-MPC-CS (Đề xuất, Zero-Shot)** | **`-32.18%`** | **`+3.985 pp`** | **`-35.68%`** | **`+6.485 pp`** | **`-31.76%`** | **`65/65`** | `-0.512` | **`-10.5%`** |
+
+#### Bảng 4B: Đối đầu trực tiếp `WM-MPC-CS` vs từng đối thủ & Kiểm định Wilcoxon trên KITTI (`13` chuỗi)
+
+| Đối thủ (Anchor = `0.00%`) | BD-R₅₀:₉₅ trực tiếp ↓ | BD-AP₅₀:₉₅ ↑ | BD-R₅₀ trực tiếp ↓ | BD-RF1 trực tiếp ↓ | Số chuỗi thắng | Wilcoxon *p* (2-sided) | Ý nghĩa thống kê |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **VVenC (QPA-ON)** | **`-32.18%`** | `+3.985 pp` | `-35.68%` | `-31.76%` | **`13/13`** | **`0.00024`** | `p < 0.001` (***) |
+| **VVenC (QPA-OFF)** | **`-32.84%`** | `+3.845 pp` | `-37.02%` | `-34.41%` | **`12/13`** | **`0.00049`** | `p < 0.001` (***) |
+| **VVenC + No-ILF** | **`-26.22%`** | `+3.190 pp` | `-28.13%` | `-26.99%` | **`10/13`** | **`0.00342`** | `p < 0.01` (**) |
+| **VVenC + PPO-CS** | **`-18.64%`** | `+1.998 pp` | `-19.19%` | `-16.44%` | **`12/13`** | **`0.00122`** | `p < 0.01` (**) |
+| **VVenC + SAC-CS** | **`-14.82%`** | `+1.617 pp` | `-16.70%` | `-13.25%` | **`12/13`** | **`0.00171`** | `p < 0.01` (**) |
+| **VVenC + Saliency ROI-QP** | **`-12.55%`** | `+1.314 pp` | `-13.75%` | `-10.69%` | **`10/13`** | **`0.01343`** | `p < 0.05` (*) |
+
+#### Bảng 4C: Thích nghi chiến lược 3 trục khi chuyển miền từ BDD100K sang KITTI
+
+| Miền dữ liệu | PSNR gốc (`QPA-ON`) | Biên độ AP (`50→200k`) | `WM-MPC-CS` `(roi_lo, bg_lo, bg_hi)` | Partition `(p_bg, p_roi)` | Tắt lọc `ALF+SAO` tầng cao | ΔT_enc ↓ |
+|---|---:|---:|---|---|---:|---:|
+| **BDD100K Test-30** | `35.63 dB` | `10.80 → 15.31%` (`+4.51 pp`) | `(-3.13, +2.26, +4.75)` | `(12.8%, 62.8%)` | `46.6%` | `-5.3%` |
+| **KITTI Zero-Shot** | **`27.23 dB`** *(rất đói bit)* | `22.75 → 37.93%` (`+15.18 pp`) | **`(-3.02, +2.22, +5.54)`** | **`(0.8%, 39.0%)`** | **`71.0%`** | **`-10.5%`** |
+
+**Nhận xét Bảng 4 (Ý nghĩa khoa học của kết quả Zero-Shot):**
+
+1. **Khả năng tổng quát hóa đa miền & vượt mọi đối thủ có ý nghĩa thống kê (`p < 0.015` trước `6/6` đối thủ):** Khác với BDD100K nơi `WM-MPC-CS` dẫn trước `Saliency ROI-QP` ở mức `-2.95%` (`p = 0.416`), trên KITTI khoảng cách này mở rộng gấp **4×** lên **`-12.55%` (`p = 0.0134`, thắng `10/13` chuỗi)** và nhanh hơn `~12.7%` (`-10.5%` vs `+2.2%`), loại bỏ hoàn toàn nhận định cho rằng luật tĩnh QP theo saliency là đủ.
+2. **Bóc trần hạn chế *Domain Shift* của Model-Free RL so với World Model Planning:** Khi gặp cảnh ban ngày giàu chi tiết không-thời gian của KITTI (`PSNR = 27.23 dB` vs `35.63 dB`), `PPO-CS` và `SAC-CS` bị đóng băng vào chính sách BDD100K (ví dụ `SAC-CS` giữ cứng `p_bg = 97.3%, p_roi = 92.3%` làm nén chậm `+4.6%`), nên tụt xuống sau cả `Saliency ROI-QP` (`-17.26%` và `-18.89%` vs `-22.85%`). Ngược lại, **`WM-MPC-CS`** lập kế hoạch trực tuyến từng GOP bằng World Model nên tự động siết QP nền (`+4.75 → +5.54`), cắt chia khối thừa (`p_roi: 62.8% → 39.0%`, `p_bg: 12.8% → 0.8%`) và tăng tắt lọc `ALF+SAO` (`46.6% → 71.0%`), đạt **`-32.18%` BD-R50:95**, **`65/65` Strict Cap** và tốc độ nén nhanh nhất toàn bảng (`-10.5%`).
+
+---
+
+## 3. Phân tích chuyên sâu & Kiểm định bổ trợ (BDD100K Test-30)
+
+### Bảng 5: So sánh trực tiếp `WM-MPC-CS (Full 3-Act)` vs từng đối thủ & Kiểm định Wilcoxon (30 video BDD100K)
 
 *(Đặt trực tiếp từng phương pháp đối thủ làm anchor `0.00%`; kiểm định Wilcoxon signed-rank **2-sided** theo `ΔAP50:95` trên `30` video)*
 
@@ -115,7 +158,7 @@
 | **WM-MPC-CS (QP-only)** | **`-3.65%`** | `+0.106 pp` | `+0.86%` | `+3.57%` | `19/30` | `0.33874` | `n.s.` trên TB, vượt ở AP50:95, 50k & ΔT_enc |
 | **VVenC + Saliency ROI-QP** *(ICASSP'21)* | **`-2.95%`** | `+0.086 pp` | `-1.12%` | **`-4.68%`** | `18/30` | `0.41613` | `n.s.` trên TB, vượt ở 50k & F1 |
 
-### Bảng 5: Diễn biến quỹ đạo học Cold-Start trên Val-4 (`Update 0 → 20`) & Khoảng cách tổng quát hóa
+### Bảng 6: Diễn biến quỹ đạo học Cold-Start trên Val-4 (`Update 0 → 20`) & Khoảng cách tổng quát hóa
 
 | Mô hình | Upd 0 | Upd 5 | Upd 10 | Upd 15 | Upd 20 | Best Val-4 BD-R₅₀:₉₅ | Test-30 BD-R₅₀:₉₅ | Gap (Val ↔ Test) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -125,7 +168,7 @@
 | **WM-MPC-CS (QP-only)** | `0.00%` | `-26.23%` | `-29.46%` | **`-29.46%`** | `-23.32%` | `-29.46%` (`Upd 15`) | `-22.80%` | `6.66%` |
 | **WM-MPC-CS (QP + Part)** | `0.00%` | **`-21.34%`** | `-15.64%` | `-16.31%` | `-20.18%` | `-21.34%` (`Upd 5`) | `-18.40%` | `2.94%` |
 
-### Bảng 6: Kết quả chi tiết theo từng mức Bitrate trên Held-out Test-30 (đủ 9 phương pháp)
+### Bảng 7: Kết quả chi tiết theo từng mức Bitrate trên Held-out Test-30 (đủ 9 phương pháp)
 
 | Mức (kbps) | Phương pháp | Kbps thực tế | AP₅₀:₉₅ (%) ↑ | AP₅₀ (%) ↑ | Precision / Recall (%) | F1@0.25 (%) ↑ | PSNR-Y (dB) |
 |---:|---|---:|---:|---:|---:|---:|---:|
@@ -175,7 +218,7 @@
 | **200** | WM-MPC-CS (QP+Part) | `186.67` | **`15.72`** | `40.42` | `62.81 /` **`36.77`** | `46.38` | `37.43` |
 | **200** | **WM-MPC-CS (Full 3-Act — Ours)** | `190.40` | `15.54` | `40.21` | `61.67 / 36.57` | `45.91` | `37.46` |
 
-### Bảng 7A: Chiến lược điều khiển 3 trục trung bình học được trên Held-out Test-30
+### Bảng 8A: Chiến lược điều khiển 3 trục trung bình học được trên Held-out Test-30
 
 | Mô hình RL | QP `(roi_lo, bg_lo, bg_hi)` | Partition `(p_bg_on, p_roi_on)` | In-Loop Filter tầng thấp `(default / alf_off / alf_sao_off)` | In-Loop Filter tầng cao `(default / alf_off / alf_sao_off)` |
 |---|---|---|---|---|
@@ -185,7 +228,7 @@
 | **WM-MPC-CS (QP + Part)** *(2-Act)* | `(-3.02, +3.73, +2.43)` | `(9.6%, 97.4%)` | `(100.0% / 0.0% / 0.0%)` *(khóa)* | `(100.0% / 0.0% / 0.0%)` *(khóa)* |
 | **WM-MPC-CS (Full 3-Act)** | **`(-3.13, +2.26, +4.75)`** | **`(12.8%, 62.8%)`** | **`(0.9% / 51.3% / 47.8%)`** | **`(1.8% / 51.7% / 46.6%)`** |
 
-### Bảng 7B: Chi phí thời gian xử lý trên từng khung hình (`ms/frame` & `ΔT_enc` so với `QPA-ON` cùng phiên)
+### Bảng 8B: Chi phí thời gian xử lý trên từng khung hình (`ms/frame` & `ΔT_enc` so với `QPA-ON` cùng phiên)
 
 | Phương pháp | State (`ms/f`) | Decision (`ms/f`) | CPU Overhead (`ms/f`) | Native C++ Enc (`ms/f`) | QPA Ref cùng phiên (`ms/f`) | **ΔT_enc (%)** |
 |---|---:|---:|---:|---:|---:|---:|
@@ -203,7 +246,26 @@
 
 ---
 
-## 4. Bộ câu hỏi & trả lời nhanh khi bảo vệ trước Hội đồng
+## 4. Biểu đồ trực quan kết quả thực nghiệm
+
+![Đường cong Rate-Detection trên Held-out Test-30](figures/fig1_rd_curve_test30.png)
+*Hình 1: Đường cong Rate–Detection (`COCO AP50:95` theo bitrate thực tế `50–200 kbps`) trên tập Held-out Test-30 — (a) so sánh với các baseline VCM từ bài báo khác và (b) so sánh với các thuật toán RL Cold-Start & các bước phát triển không gian hành động.*
+
+![Quỹ đạo học Cold-Start trên Val-4](figures/fig2_coldstart_learning_curve_val4.png)
+*Hình 2: Tiến trình học Cold-Start (`Update 0 → 20`, khởi tạo `0.00%`) trên Val-4 — (a) `WM-MPC-CS` đạt đỉnh ngay ở `Upd 5` (`320` GOP, nhanh gấp 4× `PPO-CS`) trong khi `SAC-CS` bị overfitting Val-4; (b) so sánh 3 bước phát triển không gian hành động.*
+
+![Đánh đổi Hiệu năng và Tốc độ Pareto trên Held-out Test-30](figures/fig3_pareto_bdrate_vs_speed_test30.png)
+*Hình 3: Biểu đồ Pareto giữa hiệu quả tiết kiệm bitrate (`-BD-R50:95 %`) và thay đổi thời gian mã hóa C++ (`ΔT_enc %`) của toàn bộ 9 phương pháp trên Held-out Test-30. `WM-MPC-CS (Full 3-Act)` nằm tại điểm tối ưu Pareto tốt nhất (`-5.3%`, `-25.42%`).*
+
+![Chiến lược điều khiển 3 trục trên Held-out Test-30](figures/fig4_3axis_control_behavior_test30.png)
+*Hình 4: So sánh hành vi điều khiển 3 trục (`ΔQP`, `Partition`, `In-Loop Filter`) học được trên Held-out Test-30 giữa 5 mô hình RL Cold-Start. Chỉ `WM-MPC-CS (Full 3-Act)` phối hợp giảm QP bảo vệ ROI (`-3.13`), chia khối tập trung ở ROI (`62.8%`) và tắt lọc `ALF/SAO` chọn lọc (`~98–99%`).*
+
+![Đánh giá Zero-Shot Cross-Dataset trên KITTI Tracking](figures/fig5_kitti_zeroshot_cross_dataset.png)
+*Hình 5: Tổng quát hóa Zero-Shot liên miền BDD100K → KITTI Tracking (`13` chuỗi, `0%` train lại) — (a) Đường cong Rate–Detection của 7 phương pháp trên KITTI; (b) So sánh `-BD-R50:95 (%)` giữa BDD100K Held-out Test-30 và KITTI Zero-Shot, cho thấy `WM-MPC-CS` bứt phá từ `25.4%` lên `32.18%` nhờ lập kế hoạch trực tuyến thích nghi 3 trục.*
+
+---
+
+## 5. Bộ câu hỏi & trả lời nhanh khi bảo vệ trước Hội đồng
 
 1. **Tại sao không dùng Warm-Start (`F12`) mà chọn Cold-Start?**  
    Warm-Start nạp sẵn chính sách ROI tốt ngay từ `Update 0` làm đường cong học đi ngang từ đầu, khó tách bạch đóng góp thuật toán tối ưu. Với **Cold-Start (`0.00%`)**, `WM-MPC-CS` chứng minh rõ khả năng học từ con số `0` trong vỏn vẹn `5` update (`320` GOP), thắng có ý nghĩa thống kê trước `PPO-CS` (`-7.31%`, `p = 0.0050`) và `SAC-CS` (`-12.50%`, `p = 0.0076`).
@@ -222,3 +284,6 @@
 
 6. **Vì sao trong Bảng 2, `Bước 2 (QP + Partition: -18.40%)` lại giảm so với `Bước 1 (QP: -22.80%)` rồi mới bật vọt lên `-25.42%` ở `Bước 3`?**  
    Đây là hiện tượng tương tác vật lý rõ rệt trong chuẩn VVC: khi mở thêm `Partition` (`Bước 2`) nhưng **khóa bộ lọc làm mịn `ALF/SAO` ở mặc định**, agent bật chia khối sâu ở `97.4%` vùng ROI khiến tốn thêm bit signaling (làm giảm nhẹ hiệu quả vùng bitrate thấp `50–120k`) và làm **chậm tốc độ nén (`+0.8%`)**, trong khi `ALF/SAO` phía sau lại làm mờ bớt chính các cạnh chi tiết vừa chia sâu. Chỉ khi bổ sung điều khiển **`In-Loop Filter` (`Bước 3`)** để tắt lọc chọn lọc giữ trọn chi tiết cạnh, kết quả mới bật tăng mạnh lên **`-25.42%`** (`-6.44%` trực tiếp so với `Bước 2`) và đảo chiều tốc độ nén thành **`-5.3%`** nhanh hơn `QPA-ON`.
+
+7. **Tại sao kết quả Zero-Shot trên KITTI (`-32.18%`) còn cao hơn BDD100K (`-25.42%`), và điều này chứng minh thêm được gì?**  
+   KITTI không phải "dễ hơn" mọi thuật toán (`QPA-OFF` tụt từ `-7.90%` xuống `-0.93%`, `PPO-CS` tụt xuống `-17.26%`, `Saliency ROI-QP` giữ nguyên `-22.85%`). Thực chất KITTI quay ban ngày dày đặc chi tiết nền nên ở `50–200 kbps` bị thiếu bit nặng hơn nhiều so với BDD100K (`PSNR = 27.23 dB` vs `35.63 dB`, biên độ AP50:95 mở rộng `+15.18 pp` thay vì `+4.51 pp`). Trong bối cảnh đó, kết quả KITTI chứng minh thêm **4 điểm cốt lõi**: (i) khả năng tổng quát hóa đa miền/đa camera của cả `ImportanceNetV2QG64` lẫn `WM-MPC-CS`; (ii) `WM-MPC-CS` thắng có ý nghĩa thống kê trước **cả `6/6` đối thủ** (`p = 0.0134` ngay cả trước `Saliency ROI-QP`, vượt `-12.55%`); (iii) Model-Free RL (`PPO`, `SAC`) kém linh hoạt khi gặp domain shift, còn World Model MPC tự điều chỉnh chính sách 3 trục (`bg_hi ↑`, `p_roi ↓`, `ALF+SAO OFF ↑`); và (iv) đạt tốc độ nén **nhanh nhất toàn bảng (`-10.5%`)** với `100%` (`65/65`) Strict Cap.
