@@ -263,6 +263,9 @@
 ![Đánh giá Zero-Shot Cross-Dataset trên KITTI Tracking](figures/fig5_kitti_zeroshot_cross_dataset.png)
 *Hình 5: Tổng quát hóa Zero-Shot liên miền BDD100K → KITTI Tracking (`13` chuỗi, `0%` train lại) — (a) Đường cong Rate–Detection của 7 phương pháp trên KITTI; (b) So sánh `-BD-R50:95 (%)` giữa BDD100K Held-out Test-30 và KITTI Zero-Shot, cho thấy `WM-MPC-CS` bứt phá từ `25.4%` lên `32.18%` nhờ lập kế hoạch trực tuyến thích nghi 3 trục.*
 
+![Cơ chế Tự thích nghi 3 Trục và Độ ổn định theo Chuỗi](figures/fig6_adaptation_and_per_seq.png)
+*Hình 6: (a) Tự thích nghi chiến lược 3 trục khi chuyển từ BDD100K sang KITTI — `WM-MPC-CS` tự giảm chia khối dư thừa (`p_roi 63% → 39%`, `p_bg 13% → 1%`), tăng tắt `ALF+SAO` tầng cao (`47% → 71%`) và siết `bg_hi` (`+4.75 → +5.54`), trái ngược với sự cứng nhắc của `PPO-CS`/`SAC-CS`; (b1–b2) Phân bố `ΔAP50:95` trên từng chuỗi độc lập cho thấy `WM-MPC-CS` thắng `13/13` chuỗi KITTI và `24/30` video BDD100K.*
+
 ---
 
 ## 5. Bộ câu hỏi & trả lời nhanh khi bảo vệ trước Hội đồng
