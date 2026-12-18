@@ -9,6 +9,9 @@
 >
 > **Zero-Shot Cross-Dataset Result (BDD100K → KITTI Tracking, 13 sequences, 0% KITTI training):**  
 > Without any retraining or fine-tuning, the exact same frozen `WM-MPC-CS` checkpoint generalizes across regions and cameras to achieve **`-32.18%` BD-Rate (`AP50:95`)**, **`+3.985 pp` BD-AP₅₀:₉₅**, **`65/65` Strict Cap**, and **`-10.5%` faster encoding** — outperforming **all 6/6 competitors with statistical significance** (`p = 0.00024` vs `QPA-ON` with `13/13` sequence wins, `p = 0.00122` vs `PPO-CS`, `p = 0.00171` vs `SAC-CS`, and **`p = 0.01343`** vs `Saliency ROI-QP` with `-12.55%` direct BD-Rate savings).
+>
+> **Static-Camera Boundary Stress Test (BDD100K → UA-DETRAC, 15 sequences, 0% fine-tuning):**  
+> On overhead stationary traffic surveillance (where VVC Skip/Merge naturally zeros static background bits), `WM-MPC-CS` exhibits **zero negative transfer** (unlike `QPA-OFF +3.23%` and `SAC-CS +1.07%`), leads in **`BD-R50` (`-8.84%`)**, **`BD-AP50:95` (`+0.316 pp`)**, **`75/75` Strict Cap**, and runs fastest (`-5.6%` vs `PPO-CS +3.4%`), yielding a **3-Domain Mean of `-20.57%` BD-R₅₀:₉₅ (`-22.39%` BD-R₅₀) at `-7.1%` faster encoding**.
 
 ---
 
@@ -109,7 +112,20 @@ All results below are evaluated strictly on the **locked BDD100K Held-out Test-3
 
 - **Why Model-Based Planning Outperforms Under Domain Shift:** Under KITTI's bit-starved daytime scenes (`27.23 dB` mean `QPA-ON` PSNR vs `35.63 dB` on BDD100K), model-free `PPO-CS` and `SAC-CS` remain locked into their BDD100K policies and fall behind static `Saliency ROI-QP`, whereas online `WM-MPC-CS` automatically tightens `bg_hi` (`+4.75 → +5.54`), cuts redundant ROI/BG partitioning (`62.8% → 39.0%`, `12.8% → 0.8%`), and increases high-rate `ALF+SAO` bypass (`46.6% → 71.0%`), saving **`-12.55%` direct BD-Rate over `Saliency ROI-QP` (`p = 0.0134`)** while running fastest overall (`-10.5%`).
 
-For complete per-rate breakdowns (`50–200 kbps`), `Val-4` learning trajectories, 3-axis control telemetry, KITTI head-to-head statistics, and per-frame latency decomposition, see [docs/RESULTS_REPORT.md](docs/RESULTS_REPORT.md).
+---
+
+### Table 5: Static-Camera Boundary Stress Test (`BDD100K → UA-DETRAC`) & 3-Domain Summary
+
+*(15 `DETRAC-Test` overhead sequences across 4 weather conditions, `8,484` Car GT boxes, `75` pairs/method, `960×540 → 480×320` BT.709 TV, `0%` fine-tuning)*
+
+| Dataset / Camera Domain | `QPA-OFF` | `No-ILF` | `Saliency ROI-QP` | `SAC-CS` | `PPO-CS` | **`WM-MPC-CS` (Ours)** | `WM` Cap | `WM` `ΔT_enc` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **BDD100K Test-30** *(US Dashcam — In-Domain)* | `-7.90%` | `-7.08%` | `-22.87%` | `-14.57%` | `-19.21%` | **`-25.42%`** *(BD-R₅₀ `-22.64%`)* | `143/150` | **`-5.3%`** |
+| **KITTI Tracking** *(EU Autonomous — Zero-Shot)* | `-0.93%` | `-6.77%` | `-22.85%` | `-18.89%` | `-17.26%` | **`-32.18%`** *(BD-R₅₀ `-35.68%`)* | **`65/65`** | **`-10.5%`** |
+| **UA-DETRAC** *(Asia Static Overhead — Stress Test)* | `+3.23%` | `-4.04%` | `-3.47%` | `+1.07%` | **`-4.15%`** | `-4.11%` *(BD-R₅₀ **`-8.84%`**)* | **`75/75`** | **`-5.6%`** |
+| **3-Domain Mean (`BD-R₅₀:₉₅` / `BD-R₅₀`)** | `-1.87%` | `-5.96%` | `-16.40%` | `-10.80%` | `-13.54%` | **`-20.57%` / `-22.39%`** | `283/290` | **`-7.1%`** |
+
+For complete per-rate breakdowns (`50–200 kbps`), `Val-4` learning trajectories, 3-axis control telemetry, KITTI & UA-DETRAC cross-domain statistics, and per-frame latency decomposition, see [docs/RESULTS_REPORT.md](docs/RESULTS_REPORT.md).
 
 ---
 
@@ -123,7 +139,7 @@ VVC_RL/
 ├── scripts/                # Build, Kaggle setup, verification, Test-30, KITTI & UA-DETRAC zero-shot, qualitative visuals
 ├── tests/                  # 22 unit & integration test suites (205 CPU contract & mechanics tests)
 ├── notebooks/              # 14 pinned Kaggle notebooks (5 Train20, 6 Test-30, 2 Zero-Shot, 1 Qualitative)
-├── docs/RESULTS_REPORT.md  # Full Vietnamese report covering BDD100K Test-30 & KITTI Zero-Shot
+├── docs/RESULTS_REPORT.md  # Full Vietnamese report covering BDD100K, KITTI & UA-DETRAC
 ├── requirements.txt        # Pinned Python dependencies
 └── upstream_tree.json      # Cryptographic verification tree for vendored VVenC blobs
 ```

@@ -1,6 +1,6 @@
 # BÁO CÁO KẾT QUẢ THỰC NGHIỆM: TỐI ƯU HÓA MÃ HÓA VIDEO CHUẨN VVC CHO THỊ GIÁC MÁY BẰNG WORLD MODEL MPC (COLD-START)
 
-> **Trạng thái báo cáo:** **Hoàn tất 100%: `9/9` phương pháp trên BDD100K Held-out Test-30 (`150` cặp/phương pháp), `5/5` mô hình trên Mini-16 / Val-4, và `7/7` phương pháp Zero-Shot Cross-Dataset trên KITTI Object Tracking (`13` chuỗi, `65` cặp/phương pháp, `0%` train lại).** Báo cáo tổ chức theo **3 bảng đối chứng chuẩn hóa trên BDD100K Test-30** cộng **Bảng 4 tổng quát hóa Zero-Shot sang KITTI**, tất cả cùng dùng **`VVenC (QPA-ON)` (`0.00%`) làm Anchor chung**.
+> **Trạng thái báo cáo:** **Hoàn tất 100%: `9/9` phương pháp trên BDD100K Held-out Test-30 (`150` cặp/phương pháp), `5/5` mô hình trên Mini-16 / Val-4, `7/7` phương pháp Zero-Shot trên KITTI Object Tracking (`13` chuỗi, `65` cặp/phương pháp), và `7/7` phương pháp Stress Test Zero-Shot trên UA-DETRAC (`15` chuỗi camera tĩnh, `75` cặp/phương pháp, `0%` train lại).** Tất cả dùng **`VVenC (QPA-ON)` (`0.00%`) làm Anchor chung**.
 
 ---
 
@@ -25,6 +25,7 @@
 - **Kho mã nguồn hợp nhất (`main`):**
   - Benchmark BDD100K Held-out Test-30 (`9/9` phương pháp): commit `4f6cbf4`, source fingerprint `a21980084cd4a6c2449b806d1128702a33108af42bdc4aa2d1cc10a204db39c2`.
   - Benchmark Zero-Shot KITTI Tracking (`7/7` phương pháp): commit `a2ead5a`, source fingerprint `654ee1d540f209638055e7df0080f96cfa683dc2c67fade2093317695e82a19a`.
+  - Kiểm định Stress Test UA-DETRAC (`7/7` phương pháp): commit `2d444b1`, source fingerprint `5a28ce722f754981e452ae61bf6a2c35564891cb12bccf44806495a597bd16e2`.
 
 | Mô hình RL | `state_version` | Best Val-4 Iter | SHA-256 (`best_validation.pt`) | Trạng thái Test-30 |
 |---|---|---:|---|---|
@@ -141,9 +142,41 @@
 
 ---
 
+### 2.5. Bảng 5: Kiểm định Ranh giới trên Camera Giám sát Tĩnh (`BDD100K → UA-DETRAC`, Stress Test `0%` train lại)
+
+Để kiểm tra **ranh giới vật lý khi đổi hoàn toàn kiểu camera** (từ *dashcam di động ngang tầm mắt* sang *camera giám sát cố định gắn trên cao*), cùng các checkpoint đóng băng được đánh giá Zero-Shot trên **`15` chuỗi chuẩn `DETRAC-Test`** phủ đủ 4 điều kiện thời tiết (`3 sunny, 3 cloudy, 5 night, 4 rainy`; `8,484 Car GT boxes`; `75` cặp/phương pháp; `960×540 → 480×320` BT.709 TV).
+
+#### Bảng 5A: Kết quả 7 phương pháp Zero-Shot trên UA-DETRAC (Anchor = `VVenC QPA-ON`)
+
+| Phương pháp | BD-R₅₀:₉₅ ↓ | BD-AP₅₀:₉₅ ↑ | BD-R₅₀ ↓ | BD-AP₅₀ ↑ | Strict Cap /75 ↑ | ΔPSNR (dB) | ΔT_enc ↓ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **VVenC (QPA-ON)** *(Anchor)* | `0.00%` | `+0.000 pp` | `0.00%` | `+0.000 pp` | `73/75` | `+0.000` | `0.0%` |
+| **VVenC (QPA-OFF)** *(Kim'23)* | `+3.23%` | `-0.172 pp` | `+7.15%` | `-0.443 pp` | `72/75` | `+0.293` | `+3.8%` |
+| **VVenC + SAC-CS** *(Zero-Shot)* | `+1.07%` | `-0.080 pp` | `+1.34%` | `-0.096 pp` | `74/75` | `-0.722` | `+2.5%` |
+| **VVenC + Saliency ROI-QP** | `-3.47%` | `+0.249 pp` | `-4.84%` | `+0.353 pp` | `70/75` | `-0.357` | `+0.1%` |
+| **VVenC + No-ILF** *(Fischer'20)* | `-4.04%` | `+0.295 pp` | `-6.40%` | `+0.468 pp` | `72/75` | `-0.040` | `-5.3%` |
+| **VVenC + PPO-CS** *(Zero-Shot)* | **`-4.15%`** | `+0.289 pp` | `-6.27%` | `+0.456 pp` | `73/75` | `-0.297` | `+3.4%` |
+| **VVenC + WM-MPC-CS (Đề xuất, Zero-Shot)** | `-4.11%` | **`+0.316 pp`** | **`-8.84%`** | **`+0.618 pp`** | **`75/75`** | `-0.366` | **`-5.6%`** |
+
+#### Bảng 5B: Tổng hợp 3 Miền / 3 Châu lục (`BDD100K × KITTI × UA-DETRAC`)
+
+| Tập dữ liệu (Kiểu Camera) | `QPA-OFF` | `No-ILF` | `Saliency ROI-QP` | `SAC-CS` | `PPO-CS` | `WM-MPC-CS (Đề xuất)` | `ΔT_enc` (`WM`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **BDD100K Test-30** *(Dashcam Mỹ — In-Domain)* | `-7.90%` | `-7.08%` | `-22.87%` | `-14.57%` | `-19.21%` | **`-25.42%`** *(BD-R50 -22.64%)* | **`-5.3%`** |
+| **KITTI Tracking** *(Châu Âu — Zero-Shot)* | `-0.93%` | `-6.77%` | `-22.85%` | `-18.89%` | `-17.26%` | **`-32.18%`** *(BD-R50 -35.68%)* | **`-10.5%`** |
+| **UA-DETRAC** *(Camera tĩnh Châu Á — Stress Test)* | `+3.23%` | `-4.04%` | `-3.47%` | `+1.07%` | `-4.15%` | `-4.11%` *(BD-R50 **-8.84%**)* | **`-5.6%`** |
+| **Trung bình 3 miền (`BD-R50:95` / `BD-R50`)** | `-1.87%` | `-5.96%` | `-16.40%` | `-10.80%` | `-13.54%` | **`-20.57%` / `-22.39%`** | **`-7.1%`** |
+
+**Phân tích ranh giới vật lý (Camera tĩnh vs Camera di động):**
+
+1. **Tại sao biên độ tiết kiệm trên UA-DETRAC thu hẹp mạnh cho mọi phương pháp ROI?** Trên camera cố định gắn trên cao, nền đường đứng yên hoàn toàn nên cơ chế *Skip/Merge* liên khung của `VVenC` tự nén vùng nền gần như miễn phí (`PSNR = 33.76 dB`) và vốn đã tập trung bit vào các xe di chuyển — bằng chứng là ngay cả `Saliency ROI-QP` cũng giảm từ `-22.85%` xuống `-3.47%`. Bên cạnh đó, `ImportanceNetV2QG64` chỉ học góc nhìn *dashcam ngang tầm mắt* nên chưa được huấn luyện cho góc nhìn trên cao.
+2. **Độ bền khi chuyển miền (*Zero Negative Transfer*):** Trong bối cảnh bất lợi nhất đó, `QPA-OFF` (`+3.23%`) và `SAC-CS` (`+1.07%`, `ΔPSNR = -0.722 dB`) đều suy thoái nặng hơn `VVenC` gốc. Trái lại, **`WM-MPC-CS`** hòa `PPO-CS` về `BD-R50:95` (`-4.11%` vs `-4.15%`, `p = 0.85`), **dẫn đầu `BD-AP50:95` (`+0.316 pp`), `BD-R50` (`-8.84%`, vượt `PPO` `-2.89%` trực tiếp), đạt tuyệt đối `75/75` Strict Cap, và nhanh hơn `PPO-CS` tới `9.0%` (`-5.6%` vs `+3.4%`)**.
+
+---
+
 ## 3. Phân tích chuyên sâu & Kiểm định bổ trợ (BDD100K Test-30)
 
-### Bảng 5: So sánh trực tiếp `WM-MPC-CS (Full 3-Act)` vs từng đối thủ & Kiểm định Wilcoxon (30 video BDD100K)
+### Bảng 6: So sánh trực tiếp `WM-MPC-CS (Full 3-Act)` vs từng đối thủ & Kiểm định Wilcoxon (30 video BDD100K)
 
 *(Đặt trực tiếp từng phương pháp đối thủ làm anchor `0.00%`; kiểm định Wilcoxon signed-rank **2-sided** theo `ΔAP50:95` trên `30` video)*
 
@@ -158,7 +191,7 @@
 | **WM-MPC-CS (QP-only)** | **`-3.65%`** | `+0.106 pp` | `+0.86%` | `+3.57%` | `19/30` | `0.33874` | `n.s.` trên TB, vượt ở AP50:95, 50k & ΔT_enc |
 | **VVenC + Saliency ROI-QP** *(ICASSP'21)* | **`-2.95%`** | `+0.086 pp` | `-1.12%` | **`-4.68%`** | `18/30` | `0.41613` | `n.s.` trên TB, vượt ở 50k & F1 |
 
-### Bảng 6: Diễn biến quỹ đạo học Cold-Start trên Val-4 (`Update 0 → 20`) & Khoảng cách tổng quát hóa
+### Bảng 7: Diễn biến quỹ đạo học Cold-Start trên Val-4 (`Update 0 → 20`) & Khoảng cách tổng quát hóa
 
 | Mô hình | Upd 0 | Upd 5 | Upd 10 | Upd 15 | Upd 20 | Best Val-4 BD-R₅₀:₉₅ | Test-30 BD-R₅₀:₉₅ | Gap (Val ↔ Test) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -168,7 +201,7 @@
 | **WM-MPC-CS (QP-only)** | `0.00%` | `-26.23%` | `-29.46%` | **`-29.46%`** | `-23.32%` | `-29.46%` (`Upd 15`) | `-22.80%` | `6.66%` |
 | **WM-MPC-CS (QP + Part)** | `0.00%` | **`-21.34%`** | `-15.64%` | `-16.31%` | `-20.18%` | `-21.34%` (`Upd 5`) | `-18.40%` | `2.94%` |
 
-### Bảng 7: Kết quả chi tiết theo từng mức Bitrate trên Held-out Test-30 (đủ 9 phương pháp)
+### Bảng 8: Kết quả chi tiết theo từng mức Bitrate trên Held-out Test-30 (đủ 9 phương pháp)
 
 | Mức (kbps) | Phương pháp | Kbps thực tế | AP₅₀:₉₅ (%) ↑ | AP₅₀ (%) ↑ | Precision / Recall (%) | F1@0.25 (%) ↑ | PSNR-Y (dB) |
 |---:|---|---:|---:|---:|---:|---:|---:|
@@ -218,7 +251,7 @@
 | **200** | WM-MPC-CS (QP+Part) | `186.67` | **`15.72`** | `40.42` | `62.81 /` **`36.77`** | `46.38` | `37.43` |
 | **200** | **WM-MPC-CS (Full 3-Act — Ours)** | `190.40` | `15.54` | `40.21` | `61.67 / 36.57` | `45.91` | `37.46` |
 
-### Bảng 8A: Chiến lược điều khiển 3 trục trung bình học được trên Held-out Test-30
+### Bảng 9A: Chiến lược điều khiển 3 trục trung bình học được trên Held-out Test-30
 
 | Mô hình RL | QP `(roi_lo, bg_lo, bg_hi)` | Partition `(p_bg_on, p_roi_on)` | In-Loop Filter tầng thấp `(default / alf_off / alf_sao_off)` | In-Loop Filter tầng cao `(default / alf_off / alf_sao_off)` |
 |---|---|---|---|---|
@@ -228,7 +261,7 @@
 | **WM-MPC-CS (QP + Part)** *(2-Act)* | `(-3.02, +3.73, +2.43)` | `(9.6%, 97.4%)` | `(100.0% / 0.0% / 0.0%)` *(khóa)* | `(100.0% / 0.0% / 0.0%)` *(khóa)* |
 | **WM-MPC-CS (Full 3-Act)** | **`(-3.13, +2.26, +4.75)`** | **`(12.8%, 62.8%)`** | **`(0.9% / 51.3% / 47.8%)`** | **`(1.8% / 51.7% / 46.6%)`** |
 
-### Bảng 8B: Chi phí thời gian xử lý trên từng khung hình (`ms/frame` & `ΔT_enc` so với `QPA-ON` cùng phiên)
+### Bảng 9B: Chi phí thời gian xử lý trên từng khung hình (`ms/frame` & `ΔT_enc` so với `QPA-ON` cùng phiên)
 
 | Phương pháp | State (`ms/f`) | Decision (`ms/f`) | CPU Overhead (`ms/f`) | Native C++ Enc (`ms/f`) | QPA Ref cùng phiên (`ms/f`) | **ΔT_enc (%)** |
 |---|---:|---:|---:|---:|---:|---:|
@@ -290,3 +323,6 @@
 
 7. **Tại sao kết quả Zero-Shot trên KITTI (`-32.18%`) còn cao hơn BDD100K (`-25.42%`), và điều này chứng minh thêm được gì?**  
    KITTI không phải "dễ hơn" mọi thuật toán (`QPA-OFF` tụt từ `-7.90%` xuống `-0.93%`, `PPO-CS` tụt xuống `-17.26%`, `Saliency ROI-QP` giữ nguyên `-22.85%`). Thực chất KITTI quay ban ngày dày đặc chi tiết nền nên ở `50–200 kbps` bị thiếu bit nặng hơn nhiều so với BDD100K (`PSNR = 27.23 dB` vs `35.63 dB`, biên độ AP50:95 mở rộng `+15.18 pp` thay vì `+4.51 pp`). Trong bối cảnh đó, kết quả KITTI chứng minh thêm **4 điểm cốt lõi**: (i) khả năng tổng quát hóa đa miền/đa camera của cả `ImportanceNetV2QG64` lẫn `WM-MPC-CS`; (ii) `WM-MPC-CS` thắng có ý nghĩa thống kê trước **cả `6/6` đối thủ** (`p = 0.0134` ngay cả trước `Saliency ROI-QP`, vượt `-12.55%`); (iii) Model-Free RL (`PPO`, `SAC`) kém linh hoạt khi gặp domain shift, còn World Model MPC tự điều chỉnh chính sách 3 trục (`bg_hi ↑`, `p_roi ↓`, `ALF+SAO OFF ↑`); và (iv) đạt tốc độ nén **nhanh nhất toàn bảng (`-10.5%`)** với `100%` (`65/65`) Strict Cap.
+
+8. **Tại sao trên UA-DETRAC hiệu quả chỉ còn `-4.11%` (BD-R50 `-8.84%`) và tương đương `PPO-CS` (`-4.15%`)?**  
+   UA-DETRAC là **Stress Test đổi hẳn loại camera** (*dashcam di động* → *camera giám sát cố định trên cao*). Khi nền đường đứng yên, `VVenC` tự bỏ qua nền bằng chế độ *Skip/Merge* nên hầu như không còn bit nền thừa để thu hoạch (cả `Saliency ROI-QP` cũng giảm còn `-3.47%`), trong khi `ImportanceNetV2QG64` chưa từng học góc nhìn trên cao. Ngay tại ranh giới bất lợi này, `WM-MPC-CS` vẫn **không bị thoái hóa** (khác `QPA-OFF +3.23%`, `SAC-CS +1.07%`), **dẫn đầu `BD-R50` (`-8.84%`), `BD-AP50:95` (`+0.316 pp`), `Strict Cap` (`75/75`) và nhanh hơn `PPO-CS` tới `9.0%` (`-5.6%` vs `+3.4%`)**.
