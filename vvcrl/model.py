@@ -4,7 +4,7 @@ from torch import nn
 from torch.distributions import Categorical
 from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
                      D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,D8_STATE,
-                     d8_action_bins,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_cs,is_d8_wm,is_d8_wm2,is_d8_wm_cs,BUDGET_VALUE_SCALE,
+                     d8_action_bins,d8_filter_bins_pair,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_cs,is_d8_wm,is_d8_wm2,is_d8_wm_cs,is_d8_wm_v2opt,BUDGET_VALUE_SCALE,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
                      D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,
                      D8_MLP_RESIDUAL_SCALE,D8_WM_ENSEMBLE_SIZE,D8_WM2_UNCERTAINTY_BETA,D8_WM2_MPC_TEMP,
@@ -197,7 +197,8 @@ class ActorCritic(nn.Module):
 
     @staticmethod
     def _d8_specs_for(state_version):
-        roi_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,filt_bins=d8_action_bins(state_version)
+        roi_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,_=d8_action_bins(state_version)
+        f_lo_bins,f_hi_bins=d8_filter_bins_pair(state_version)
         if is_d8_cs(state_version):
             specs = (
                 ('roi_lo',roi_bins,0,0.25),
@@ -205,8 +206,8 @@ class ActorCritic(nn.Module):
                 ('bg_hi',bg_hi_bins,0,0.38),
                 ('proi_lo',proi_bins,0,0.55),
                 ('pbg_hi',pbg_bins,0,0.55),
-                ('filt_lo',filt_bins,0,0.38),
-                ('filt_hi',filt_bins,0,0.38),
+                ('filt_lo',f_lo_bins,0,0.38),
+                ('filt_hi',f_hi_bins,0,0.38),
             )
             return tuple((n,b,v,1.0 if len(b)<=1 else p) for n,b,v,p in specs)
         return (
@@ -215,8 +216,8 @@ class ActorCritic(nn.Module):
             ('bg_hi',bg_hi_bins,6,0.55),
             ('proi_lo',proi_bins,1,0.65),
             ('pbg_hi',pbg_bins,2,0.65),
-            ('filt_lo',filt_bins,0,0.45),
-            ('filt_hi',filt_bins,1,0.55),
+            ('filt_lo',f_lo_bins,0,0.45),
+            ('filt_hi',f_hi_bins,1,0.55),
         )
 
     @staticmethod
@@ -548,6 +549,7 @@ class ActorCritic(nn.Module):
                 self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp,
                 wm_prior_weight=self.wm_prior_weight,video_calibrated_lookahead=True,
                 anchor_relative_lcb=False,rd_lagrangian=True,
+                generalized_horizon=is_d8_wm_v2opt(self.state_version),
                 beta=D8_WM_CS_UNCERTAINTY_BETA,temp=D8_WM_CS_MPC_TEMP)
         elif is_d8_wm2(self.state_version):
             joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(

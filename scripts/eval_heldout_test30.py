@@ -25,7 +25,7 @@ from vvcrl.config import (
     W, H, FB, CTU, QG_SIZE, QG_NY, QG_NX, QG_N, RATES,
     D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS, D7_PBG_BINS, D7_PROI_BINS,
     D8_ROI_LO_BINS, D8_BG_LO_BINS, D8_BG_HI_BINS, D8_PROI_LO_BINS, D8_PBG_HI_BINS, D8_FILT_BINS, D8_FILT_NAMES,
-    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_pergop, d8_action_bins, d8_uses_partition, d8_uses_filter,
+    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_pergop, d8_action_bins, d8_filter_bins_pair, d8_uses_partition, d8_uses_filter,
     Profile, RewardConfig, VALIDATION_SELECTION,
     atomic_json, canonical, digest, resolve_reward_config,
 )
@@ -415,7 +415,8 @@ def _eval_worker_batch(batch_spec):
     prices = {}
     before_hash = None
     if method in (*RL_METHODS, 'stage0_detector_free_temporal', 'saliency_roi_qp'):
-        imp_model, _ = load_importance(batch_spec['importance_checkpoint'], expected_sha256=batch_spec['importance_sha256'], device='cpu')
+        imp_dev = device if (str(device).startswith('cuda') and torch.cuda.is_available()) else 'cpu'
+        imp_model, _ = load_importance(batch_spec['importance_checkpoint'], expected_sha256=batch_spec['importance_sha256'], device=imp_dev)
     if method in RL_METHODS:
         model, state_version, prices, _ = load_frozen_policy(batch_spec['checkpoint'], expected_sha256=batch_spec['checkpoint_sha256'])
         before_hash = model_hash(model)
@@ -538,17 +539,18 @@ def _eval_worker_batch(batch_spec):
                         t1 = time.perf_counter()
                         if is_pergop(state_version):
                             if k % profile.gop == 0:
-                                roi_bins, bg_lo_bins, bg_hi_bins, proi_bins, pbg_bins, filt_bins = d8_action_bins(state_version)
+                                roi_bins, bg_lo_bins, bg_hi_bins, proi_bins, pbg_bins, _ = d8_action_bins(state_version)
+                                f_lo_bins, f_hi_bins = d8_filter_bins_pair(state_version)
                                 out = model.act(x, g, deterministic=True)
                                 gop_actions = out['actions']
                                 fa = tuple(int(v) for v in gop_actions.tolist())
                                 part_fa.append((pbg_bins[fa[4]], proi_bins[fa[3]]))
-                                filt_fa.append((filt_bins[fa[5]], filt_bins[fa[6]]))
+                                filt_fa.append((f_lo_bins[fa[5]], f_hi_bins[fa[6]]))
                                 qp_fa.append((roi_bins[fa[0]], bg_lo_bins[fa[1]], bg_hi_bins[fa[2]]))
                                 key_a = (
                                     f'r={roi_bins[fa[0]]},bl={bg_lo_bins[fa[1]]},bh={bg_hi_bins[fa[2]]},'
                                     f'pr={proi_bins[fa[3]]},pb={pbg_bins[fa[4]]},'
-                                    f'fl={D8_FILT_NAMES[filt_bins[fa[5]]]},fh={D8_FILT_NAMES[filt_bins[fa[6]]]}'
+                                    f'fl={D8_FILT_NAMES[f_lo_bins[fa[5]]]},fh={D8_FILT_NAMES[f_hi_bins[fa[6]]]}'
                                 )
                                 action_counts[key_a] = action_counts.get(key_a, 0) + 1
                                 t_action_counts.setdefault('GOP', {})

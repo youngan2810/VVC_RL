@@ -165,6 +165,30 @@ class ImportanceNetV2QG64(nn.Module):
         device=next(self.parameters()).device
         logits=self.forward(yp.to(device),aq.to(device))
         return torch.sigmoid(logits)[0].detach().cpu().numpy().astype(np.float32)
+    @torch.inference_mode()
+    def predict_yuv_batch(self,raw_yuv_batch,prev_y_batch=None,act_qg64_batch=None):
+        """Batched QG64 inference matching predict_yuv numerically (<1e-5) for GOP-level GPU execution."""
+        frames=list(raw_yuv_batch)
+        if not frames:
+            return np.empty((0,QG_NY,QG_NX),np.float32)
+        b=len(frames)
+        if prev_y_batch is None:
+            prevs=[None]*b
+        else:
+            prevs=list(prev_y_batch)
+            if len(prevs)!=b:raise ValueError('prev_y_batch length mismatch')
+        yp_np=np.stack([downsample_yuv_pair(frames[i],prevs[i]) for i in range(b)],axis=0)
+        if act_qg64_batch is None:
+            aq_np=np.stack([luma_local_activity_qg64(np.asarray(frames[i],np.uint8).ravel()[:W*H]) for i in range(b)],axis=0)[:,None,:,:]
+        else:
+            aq_arr=np.asarray(act_qg64_batch,np.float32)
+            if aq_arr.shape!=(b,QG_NY,QG_NX):raise ValueError('act_qg64_batch shape mismatch')
+            aq_np=aq_arr[:,None,:,:]
+        device=next(self.parameters()).device
+        yp=torch.from_numpy(yp_np).to(device=device,dtype=torch.float32)
+        aq=torch.from_numpy(aq_np).to(device=device,dtype=torch.float32)
+        logits=self.forward(yp,aq)
+        return torch.sigmoid(logits).detach().cpu().numpy().astype(np.float32)
 
 def importance_hash(model):
     h=hashlib.sha256()

@@ -5,7 +5,7 @@ import numpy as np
 from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
                      UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,is_d8,is_pergop,
-                     D7_PBG_BINS,D7_PROI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,d8_action_bins,d8_uses_partition,d8_uses_filter,
+                     D7_PBG_BINS,D7_PROI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,d8_action_bins,d8_filter_bins_pair,d8_uses_partition,d8_uses_filter,
                      BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
@@ -240,8 +240,9 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
             pm_all=np.concatenate([np.asarray(r.get('requested_part_modes',np.zeros(QG_N,np.int64)),np.int64) for r in records])
             p_roi_vals=np.asarray(D8_PROI_LO_BINS,np.int64)[gop_fa[:,3]]
             p_bg_vals=np.asarray(D8_PBG_HI_BINS,np.int64)[gop_fa[:,4]]
-            f_lo_vals=np.asarray(D8_FILT_BINS,np.int64)[gop_fa[:,5]]
-            f_hi_vals=np.asarray(D8_FILT_BINS,np.int64)[gop_fa[:,6]]
+            f_lo_bins,f_hi_bins=d8_filter_bins_pair(state_version)
+            f_lo_vals=np.asarray(f_lo_bins,np.int64)[gop_fa[:,5]]
+            f_hi_vals=np.asarray(f_hi_bins,np.int64)[gop_fa[:,6]]
             result['partition_action_diagnostics']={
                 'fraction_p_bg_on':float(np.mean(p_bg_vals>0)),
                 'fraction_p_roi_on':float(np.mean(p_roi_vals>0)),

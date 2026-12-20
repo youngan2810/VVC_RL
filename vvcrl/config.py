@@ -61,11 +61,12 @@ D8_WM2_STATE='d8-wm-mpc-v2-pergop-3act-v1'
 D8_PPO_CS_STATE='d8-ppo-cs-pergop-3act-v1'
 D8_SAC_CS_STATE='d8-sac-cs-pergop-3act-v1'
 D8_WM_CS_STATE='d8-wm-mpc-cs-pergop-3act-v1'
+D8_WM_V2OPT_STATE='d8-wm-mpc-v2opt-pergop-3act-v1'
 D8_WM_CS_QP_STATE='d8-wm-mpc-cs-qp-v1'
 D8_WM_CS_QPPART_STATE='d8-wm-mpc-cs-qppart-v1'
 D8_SAC_FAMILY=(D8_SAC_STATE,D8_SAC_CS_STATE)
-D8_WM_FAMILY=(D8_WM_STATE,D8_WM2_STATE,D8_WM_CS_STATE,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
-D8_CS_FAMILY=(D8_PPO_CS_STATE,D8_SAC_CS_STATE,D8_WM_CS_STATE,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+D8_WM_FAMILY=(D8_WM_STATE,D8_WM2_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+D8_CS_FAMILY=(D8_PPO_CS_STATE,D8_SAC_CS_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
 D8_FAMILY=(D8_STATE,D8_PPO_CS_STATE,*D8_SAC_FAMILY,*D8_WM_FAMILY)
 D5_FAMILY=(D5_STATE,D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
 D51_FAMILY=(D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
@@ -77,7 +78,7 @@ STATE_SHAPES={LEGACY_STATE:(8,15),FEEDBACK_STATE:(11,18),
               **{v:(11,18) for v in D_STATES},**{v:(11,20) for v in ONLINE_STATES},
               D5_STATE:(9,23),D51_STATE:(9,23),D51B_STATE:(9,23),D7_STATE:(9,23),D8_STATE:(9,23),
               D8_SAC_STATE:(9,23),D8_WM_STATE:(9,23),D8_WM2_STATE:(9,23),
-              D8_PPO_CS_STATE:(9,23),D8_SAC_CS_STATE:(9,23),D8_WM_CS_STATE:(9,23),
+              D8_PPO_CS_STATE:(9,23),D8_SAC_CS_STATE:(9,23),D8_WM_CS_STATE:(9,23),D8_WM_V2OPT_STATE:(9,23),
               D8_WM_CS_QP_STATE:(9,23),D8_WM_CS_QPPART_STATE:(9,23)}
 BUDGET_VALUE_SCALE=100.
 D5_RATE_SAVE_COEF=0.08
@@ -129,6 +130,8 @@ D8_WM_CS_ANNEAL_GOPS=256
 D8_WM_CS_UNCERTAINTY_BETA=0.50
 D8_WM_CS_MPC_TEMP=0.15
 D8_WM_CS_R_SKIP_SCALE=0.50
+D8_WM_V2OPT_LR_MIN_MULT=0.20
+D8_WM_V2OPT_COSINE_UPDATES=20
 D8_SAC_BUFFER_CAPACITY=2048
 D8_SAC_BATCH_SIZE=64
 D8_SAC_CRITIC_STEPS=8
@@ -157,7 +160,8 @@ def is_d8(version):return version in D8_FAMILY
 def is_d8_sac(version):return version in D8_SAC_FAMILY
 def is_d8_wm(version):return version in D8_WM_FAMILY
 def is_d8_wm2(version):return version==D8_WM2_STATE
-def is_d8_wm_cs(version):return version in (D8_WM_CS_STATE,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+def is_d8_wm_cs(version):return version in (D8_WM_CS_STATE,D8_WM_V2OPT_STATE,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+def is_d8_wm_v2opt(version):return version==D8_WM_V2OPT_STATE
 def is_d8_cs(version):return version in D8_CS_FAMILY
 def is_pergop(version):return version in D8_FAMILY
 def d8_uses_partition(version):return is_d8(version) and version!=D8_WM_CS_QP_STATE
@@ -170,6 +174,12 @@ def d8_action_bins(version=D8_STATE):
     if is_d8_cs(version):
         return (D8_CS_ROI_LO_BINS,D8_CS_BG_LO_BINS,D8_CS_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS)
     return (D8_ROI_LO_BINS,D8_BG_LO_BINS,D8_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS)
+def d8_filter_bins_pair(version=D8_STATE):
+    """Return (filt_lo_bins, filt_hi_bins) allowing asymmetric reference-frame filter protection."""
+    if version==D8_WM_V2OPT_STATE:
+        return ((0,),D8_FILT_BINS)
+    filt_bins=d8_action_bins(version)[5]
+    return (filt_bins,filt_bins)
 def transitions_per_episode(version,profile):
     frames=profile['frames'] if isinstance(profile,dict) else profile.frames
     if not is_pergop(version):return frames

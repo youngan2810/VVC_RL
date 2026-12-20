@@ -37,6 +37,8 @@ class StateBuilder:
         # D5/D5.1 is strictly detector-free at inference: never retain source detector boxes.
         self.boxes=None if is_d5(state_version) else boxes
         self.importance_model=importance_model
+        self._imp_gop_cache={}
+        self._imp_gop_size=32
         self.raw=np.memmap(source,dtype=np.uint8,mode='r',shape=(frames,FB))
         self.budget=rate*1000*frames/30
         self.last_action=np.zeros((self.ny,self.nx),np.float32);self.last_bits=0;self.last_poc=0;self.used=0;self.k=0
@@ -53,7 +55,16 @@ class StateBuilder:
         prev_y_u8=self.raw[p-1,:W*H] if p else None
         if self.importance_model is not None:
             if isinstance(self.importance_model,ImportanceNetV2QG64):
-                p_imp=self.importance_model.predict_yuv(self.raw[p],prev_y_u8,luma_local_activity_qg64(y_u8))
+                p_imp=self._imp_gop_cache.get(p)
+                if p_imp is None:
+                    g_start=(p//self._imp_gop_size)*self._imp_gop_size
+                    g_end=min(self.frames,g_start+self._imp_gop_size)
+                    raw_chunk=[self.raw[i] for i in range(g_start,g_end)]
+                    prev_chunk=[self.raw[i-1,:W*H] if i>0 else None for i in range(g_start,g_end)]
+                    maps=self.importance_model.predict_yuv_batch(raw_chunk,prev_chunk)
+                    for idx,i in enumerate(range(g_start,g_end)):
+                        self._imp_gop_cache[i]=maps[idx]
+                    p_imp=self._imp_gop_cache[p]
             else:
                 p_imp=self.importance_model.predict(y_u8,prev_y_u8,qp_ctu,act_norm)
         else:

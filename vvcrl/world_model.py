@@ -1,6 +1,7 @@
 """Physics-Informed Probabilistic Ensemble World Model + Exact Joint MPC (PETS/MOPO) for D8 VVC-RL."""
 from itertools import product
 from pathlib import Path
+import math
 import numpy as np
 import torch
 from torch import nn
@@ -37,6 +38,8 @@ from .config import (
     D8_WM_SKIP_WEIGHT_DECAY,
     D8_WM_STATE,
     D8_WM_UNCERTAINTY_BETA,
+    D8_WM_V2OPT_COSINE_UPDATES,
+    D8_WM_V2OPT_LR_MIN_MULT,
     D8_WM_WARMUP_GOPS,
     QG_N,
     QG_NX,
@@ -45,6 +48,7 @@ from .config import (
     is_d8_wm,
     is_d8_wm2,
     is_d8_wm_cs,
+    is_d8_wm_v2opt,
     resolve_ppo_config,
     state_shape,
 )
@@ -410,6 +414,16 @@ class ProbabilisticDynamicsNet(nn.Module):
         return u0, du_flat, dr_flat
 
 
+def wm_v2opt_lr_mult(update_count):
+    """Deterministic cosine LR multiplier (1.0 -> D8_WM_V2OPT_LR_MIN_MULT) keyed solely by update_count."""
+    u = int(update_count)
+    if u <= 1:
+        return 1.0
+    denom = float(max(D8_WM_V2OPT_COSINE_UPDATES - 1, 1))
+    p = min(1.0, float(u - 1) / denom)
+    return float(D8_WM_V2OPT_LR_MIN_MULT + (1.0 - D8_WM_V2OPT_LR_MIN_MULT) * 0.5 * (1.0 + math.cos(math.pi * p)))
+
+
 def joint_mpc_evaluate(
     ensemble,
     x,
@@ -421,29 +435,53 @@ def joint_mpc_evaluate(
     video_calibrated_lookahead=False,
     anchor_relative_lcb=False,
     rd_lagrangian=False,
+    generalized_horizon=False,
+    gop_frac=0.125,
     rate_tolerance=0.02,
     beta=D8_WM_UNCERTAINTY_BETA,
     temp=D8_WM_MPC_TEMP,
 ):
-    """Evaluate all 2,160 joint D8 actions with Physics-Informed Budget Lookahead and MOPO penalty."""
+    """Evaluate all joint D8 actions with Physics-Informed Budget Lookahead and MOPO penalty."""
     batch = len(x)
     head_specs = ensemble[0].head_specs
     dims = ensemble[0].dims
 
-    t_gop = torch.round(g[:, 1] * 8.0).clamp(0.0, 7.0).unsqueeze(1)
-    rem_gops = (7.0 - t_gop).clamp_min(0.0)
+    if generalized_horizon:
+        n_gops = max(1.0, float(round(1.0 / float(gop_frac))))
+        scale_n = 8.0 / n_gops
+        t_gop = torch.round(g[:, 1] * n_gops).clamp(0.0, n_gops - 1.0).unsqueeze(1)
+        rem_gops = (n_gops - 1.0 - t_gop).clamp_min(0.0)
+        nom_first = 16.5 * scale_n
+        nom_steady = 11.6 * scale_n
+        u0_lo, u0_hi = 4.0 * scale_n, 25.0 * scale_n
+        st_lo, st_hi = 8.0 * scale_n, 14.5 * scale_n
+        cb_lo, cb_hi = 8.5 * scale_n, 16.0 * scale_n
+        vb_lo, vb_hi = -3.0 * scale_n, 3.5 * scale_n
+        min_du = 0.5 * scale_n
+    else:
+        scale_n = 1.0
+        t_gop = torch.round(g[:, 1] * 8.0).clamp(0.0, 7.0).unsqueeze(1)
+        rem_gops = (7.0 - t_gop).clamp_min(0.0)
+        nom_first = 16.5
+        nom_steady = 11.6
+        u0_lo, u0_hi = 4.0, 25.0
+        st_lo, st_hi = 8.0, 14.5
+        cb_lo, cb_hi = 8.5, 16.0
+        vb_lo, vb_hi = -3.0, 3.5
+        min_du = 0.5
+
     u_t = (100.0 * g[:, 3]).unsqueeze(1)
     price = (10.0 * g[:, 14]).clamp_min(0.0).unsqueeze(1)
     c_end = 100.0 * (1.0 + float(rate_tolerance))
 
     if video_calibrated_lookahead:
-        nom_cum = 16.5 + (t_gop - 1.0).clamp_min(0.0) * 11.6
+        nom_cum = nom_first + (t_gop - 1.0).clamp_min(0.0) * nom_steady
         video_bias = torch.where(
             t_gop > 0.5,
-            ((u_t - nom_cum) / t_gop.clamp_min(1.0)).clamp(-3.0, 3.5),
+            ((u_t - nom_cum) / t_gop.clamp_min(1.0)).clamp(vb_lo, vb_hi),
             torch.zeros_like(u_t),
         )
-        cal_steady = (11.6 + 0.6 * video_bias).clamp(8.5, 16.0)
+        cal_steady = (nom_steady + 0.6 * video_bias).clamp(cb_lo, cb_hi)
 
     if rd_lagrangian:
         lam_bd = (0.022 * torch.exp(-0.75 * g[:, 0])).clamp(0.012, 0.042).unsqueeze(1)
@@ -454,16 +492,16 @@ def joint_mpc_evaluate(
     dr_members = []
     for member in ensemble:
         u0_k, du_joint_k, dr_joint_k = member.predict_all_joint(x, g)
-        u0_c = u0_k.unsqueeze(1).clamp(4.0, 25.0)
-        steady_u0 = u0_c.clamp(8.0, 14.5)
+        u0_c = u0_k.unsqueeze(1).clamp(u0_lo, u0_hi)
+        steady_u0 = u0_c.clamp(st_lo, st_hi)
         if video_calibrated_lookahead:
             u_rem_mid = 0.5 * cal_steady + 0.5 * steady_u0
             if rd_lagrangian:
                 u_rem_mid = torch.maximum(u_rem_mid, cal_steady)
-            u_rem = torch.where(t_gop < 0.5, torch.full_like(u0_c, 11.6), u_rem_mid)
+            u_rem = torch.where(t_gop < 0.5, torch.full_like(u0_c, nom_steady), u_rem_mid)
         else:
-            u_rem = torch.where(t_gop < 0.5, torch.full_like(u0_c, 11.6), 0.5 * 11.6 + 0.5 * steady_u0)
-        delta_u_k = (u0_c + du_joint_k).clamp_min(0.5)
+            u_rem = torch.where(t_gop < 0.5, torch.full_like(u0_c, nom_steady), 0.5 * nom_steady + 0.5 * steady_u0)
+        delta_u_k = (u0_c + du_joint_k).clamp_min(min_du)
         u_end_k = u_t + delta_u_k + cur_hot_bias + rem_gops * u_rem
         u_end_base_k = u_t + u0_c + cur_hot_bias + rem_gops * u_rem
         cap_pen_k = -price * (torch.relu(u_end_k - c_end_eff) - torch.relu(u_end_base_k - c_end_eff))
@@ -532,6 +570,7 @@ class WorldModelLearner:
 
         self.is_v2 = is_d8_wm2(model.state_version)
         self.is_cs = is_d8_wm_cs(model.state_version)
+        self.is_v2opt = is_d8_wm_v2opt(model.state_version)
         self.is_v2_family = self.is_v2 or self.is_cs
         skip_wd = D8_WM2_SKIP_WEIGHT_DECAY if self.is_v2_family else D8_WM_SKIP_WEIGHT_DECAY
         self.optimizer = torch.optim.AdamW(
@@ -542,8 +581,17 @@ class WorldModelLearner:
             ],
             lr=config.learning_rate,
         )
+        self._base_lrs = [float(pg['lr']) for pg in self.optimizer.param_groups]
         self.buffer = WMReplayBuffer(D8_WM2_BUFFER_CAPACITY if self.is_v2_family else D8_WM_BUFFER_CAPACITY, len(model.wm_ensemble))
         self.update_count = 0
+
+    def _strip_rate_save(self, g, target_u, target_r):
+        if self.is_v2opt:
+            nom_u = torch.where(g[:, 1] < 0.05, torch.full_like(target_u, 16.5), torch.full_like(target_u, 11.6))
+            return target_r + D5_RATE_SAVE_COEF * (target_u - nom_u)
+        if self.is_cs:
+            return target_r + D5_RATE_SAVE_COEF * (target_u - 12.5)
+        return target_r
 
     def extra_state_dict(self):
         return {
@@ -580,8 +628,7 @@ class WorldModelLearner:
             next_g = data['next_g']
             done = data['done']
             valid, target_u, target_r, _ = extract_physics_targets(g, reward, next_g, done)
-            if self.is_cs:
-                target_r = target_r + D5_RATE_SAVE_COEF * (target_u - 12.5)
+            target_r = self._strip_rate_save(g, target_u, target_r)
             if not valid.any():
                 return {'wm_u_mae': 0.0, 'wm_u_r2': 0.0, 'wm_r_mae': 0.0, 'wm_r_r2': 0.0}
             u_preds = []
@@ -643,6 +690,10 @@ class WorldModelLearner:
 
         self.buffer.add_rollout(batch)
         self.update_count += 1
+        lr_mult = wm_v2opt_lr_mult(self.update_count) if self.is_v2opt else 1.0
+        if self.is_v2opt:
+            for pg, base_lr in zip(self.optimizer.param_groups, self._base_lrs):
+                pg['lr'] = base_lr * lr_mult
         n_steps = D8_WM_INIT_TRAIN_STEPS if self.update_count == 1 else int(c.epochs)
         ap = m.actor_parameters()
         cp = m.critic_parameters()
@@ -677,7 +728,7 @@ class WorldModelLearner:
             wm_r_loss = x.new_tensor(0.0)
             if bvalid.any():
                 vf = bvalid.to(torch.float32)
-                bt_r_raw = (bt_r + D5_RATE_SAVE_COEF * (bt_u - 12.5)) if self.is_cs else bt_r
+                bt_r_raw = self._strip_rate_save(bg, bt_u, bt_r)
                 bt_r_fit = bt_r_raw.clamp(-D8_WM2_R_TARGET_CLIP, D8_WM2_R_TARGET_CLIP) if self.is_v2_family else bt_r_raw
                 for k_idx, member in enumerate(m.wm_ensemble):
                     up, rp, lvu, lvr = member.predict_for_actions(bx, bg, bact)
@@ -847,6 +898,8 @@ class WorldModelLearner:
             'wm_rollout_u_mae': cur_fit['wm_u_mae'],
             'wm_rollout_u_r2': cur_fit['wm_u_r2'],
         }
+        if self.is_v2opt:
+            stats['wm_lr_mult'] = float(lr_mult)
         return stats
 
 

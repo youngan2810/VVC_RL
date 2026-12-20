@@ -148,8 +148,10 @@ def d8_frame_controls(actions_7,p_imp,temporal_layer,reference=True,state_versio
     - QP + Partition tier split: lo = (T0..T2 and reference), hi = (T3..T5 or non-ref)
     - In-Loop Filter tier split: lo = T0 CRA anchor, hi = T1..T5
     """
-    from .config import d8_action_bins,D8_STATE
-    roi_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,filt_bins=d8_action_bins(state_version if state_version is not None else D8_STATE)
+    from .config import d8_action_bins,d8_filter_bins_pair,is_d8_wm_v2opt,D8_STATE
+    sv=state_version if state_version is not None else D8_STATE
+    roi_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,_=d8_action_bins(sv)
+    f_lo_bins,f_hi_bins=d8_filter_bins_pair(sv)
     a=np.asarray(actions_7,np.int64).ravel()
     if a.size!=7:raise ValueError(f'Expected 7 D8 factor indices, got {a.size}')
     d_roi_lo=roi_bins[int(a[0])]
@@ -157,14 +159,16 @@ def d8_frame_controls(actions_7,p_imp,temporal_layer,reference=True,state_versio
     d_bg_hi=bg_hi_bins[int(a[2])]
     p_roi_lo=proi_bins[int(a[3])]
     p_bg_hi=pbg_bins[int(a[4])]
-    f_lo=filt_bins[int(a[5])]
-    f_hi=filt_bins[int(a[6])]
+    f_lo=f_lo_bins[int(a[5])]
+    f_hi=f_hi_bins[int(a[6])]
     t=int(temporal_layer)
-    if t<=2 and bool(reference):
+    is_lo_tier=(t<=2 and bool(reference))
+    if is_lo_tier:
         deltas=qg64_ortho_action(p_imp,d_roi_lo,d_bg_lo,1.0)
         part_modes=qg64_partition_modes(p_imp,p_bg=0,p_roi=p_roi_lo,gamma=1.0)
     else:
         deltas=qg64_ortho_action(p_imp,0,d_bg_hi,1.0)
         part_modes=qg64_partition_modes(p_imp,p_bg=p_bg_hi,p_roi=0,gamma=1.0)
-    filter_action=d8_filter_dict(f_lo if t==0 else f_hi)
+    filt_code=(f_lo if is_lo_tier else f_hi) if is_d8_wm_v2opt(sv) else (f_lo if t==0 else f_hi)
+    filter_action=d8_filter_dict(filt_code)
     return deltas,part_modes,filter_action
