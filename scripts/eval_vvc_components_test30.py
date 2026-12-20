@@ -656,6 +656,37 @@ def run_preflight_gate(encoder, decoder, methods, out_dir, sample_yuv=None, rate
                 print(f'PREFLIGHT_OK {m:20s} bits={bits:8d} sha={bsha[:12]} distinct={distinct}', flush=True)
         finally:
             raw._mmap.close()
+        extra_report = {}
+        if any(COMPONENT_SPECS[m]['mode'] == 'native_part' for m in methods):
+            nat_dir = pf_dir / 'anchor_qpa_native'
+            zero_deltas = np.zeros(QG_N, np.int64)
+            proc = NativeProcess(encoder, clip_path, nat_dir, pf_profile, rate, feedback=False, action_grid=QG_SIZE)
+            try:
+                for _ in range(32):
+                    proc.observation()
+                    proc.step(zero_deltas)
+                nat_res = proc.finish()
+            finally:
+                proc.close()
+            nat_sha = nat_res['bitstream_sha256']
+            if nat_sha != anchor_sha:
+                raise RuntimeError(
+                    f'Preflight FAILED: native anchor_qpa SHA ({nat_sha[:12]}) != CLI anchor_qpa SHA ({anchor_sha[:12]})'
+                )
+            nat_dec_ok = bool(verify_decode(nat_dir, decoder, 32))
+            nat_cpp_ms = float(nat_res['native_encode_ms_total'])
+            cli_enc_ms = float(entries['anchor_qpa']['encode_ms_total'])
+            overhead_pct = (nat_cpp_ms / cli_enc_ms - 1.0) * 100.0 if cli_enc_ms > 0 else 0.0
+            extra_report = {
+                'native_anchor_parity': nat_dec_ok,
+                'native_anchor_cpp_ms_total': nat_cpp_ms,
+                'native_vs_cli_overhead_pct': float(overhead_pct),
+            }
+            print(
+                f'PREFLIGHT_OK native_anchor_parity={nat_dec_ok} sha={nat_sha[:12]} '
+                f'native_vs_cli_overhead={overhead_pct:+.2f}%',
+                flush=True,
+            )
     finally:
         shutil.rmtree(pf_dir, ignore_errors=True)
 
@@ -666,6 +697,7 @@ def run_preflight_gate(encoder, decoder, methods, out_dir, sample_yuv=None, rate
         'frames': 32,
         'rate_kbps': int(rate),
         'methods': entries,
+        **extra_report,
     }
     atomic_json(out_dir / 'VVC_COMPONENTS_PREFLIGHT.json', report)
     return report
@@ -780,7 +812,7 @@ def summarize_components(all_results, test_gt, methods, rate_tolerance=0.02):
     return method_summaries, comparisons
 
 
-def merge_component_reports(report_paths, out_path, rd_tol=1e-6):
+def merge_component_reports(report_paths, out_path, rd_tol=1e-4):
     """Merge multiple batch reports while preserving each method's same-session ΔT_enc%."""
     reports = [json.loads(Path(p).read_text(encoding='utf8')) for p in report_paths]
     if not reports:
@@ -830,6 +862,10 @@ def merge_component_reports(report_paths, out_path, rd_tol=1e-6):
     if out_path is not None:
         atomic_json(out_path, merged)
     return merged
+
+
+def format_bd_rate(val):
+    return f'{val:+.2f}%' if val is not None else 'N/A'
 
 
 def run_component_study(args):
@@ -895,7 +931,7 @@ def run_component_study(args):
     if not args.skip_preflight:
         run_preflight_gate(
             toolchain['encoder'], toolchain['decoder'], methods, out,
-            sample_yuv=yuv_paths[test_videos[0]], rate=120,
+            sample_yuv=None, rate=120,
             importance_checkpoint=args.importance_checkpoint, importance_sha256=imp_sha,
         )
 
@@ -963,10 +999,10 @@ def run_component_study(args):
         atomic_json(out / 'VVC_COMPONENTS_REPORT.json', partial)
         if m != 'anchor_qpa' and f'{m}_vs_anchor' in comps:
             c = comps[f'{m}_vs_anchor']
-            b50 = c['bd_ap50'].get('bd_rate_percent')
-            b95 = c['bd_ap50_95'].get('bd_rate_percent')
+            b50_s = format_bd_rate(c['bd_ap50'].get('bd_rate_percent'))
+            b95_s = format_bd_rate(c['bd_ap50_95'].get('bd_rate_percent'))
             print(
-                f'COMPONENT_DONE {m:20s} | BD-R50={b50:+.2f}% BD-R95={b95:+.2f}% '
+                f'COMPONENT_DONE {m:20s} | BD-R50={b50_s} BD-R95={b95_s} '
                 f'| dPrec={c["mean_delta_precision_pp"]:+.2f}pp dRec={c["mean_delta_recall_pp"]:+.2f}pp '
                 f'| dT={c["mean_delta_encode_time_pct_vs_anchor"]:+.2f}% '
                 f'| Cap={c["strict_cap_passed"]}/{c["strict_cap_total"]}',

@@ -11,6 +11,7 @@ from scripts.eval_vvc_components_test30 import (
     _clean_env,
     _make_synthetic_textured_yuv,
     build_component_command,
+    format_bd_rate,
     merge_component_reports,
     summarize_components,
 )
@@ -179,6 +180,45 @@ class TestVvcComponents(unittest.TestCase):
             self.assertAlmostEqual(merged['comparisons']['mctf_off_vs_anchor']['mean_delta_encode_time_pct_vs_anchor'], -10.0, places=4)
             self.assertEqual(merged['comparisons']['qpa_off_vs_anchor']['source_batch'], 'batch1')
             self.assertEqual(merged['comparisons']['mctf_off_vs_anchor']['source_batch'], 'batch2')
+
+    def test_merge_tolerance_and_none_bd_rate_formatting(self):
+        self.assertEqual(format_bd_rate(None), 'N/A')
+        self.assertEqual(format_bd_rate(-12.345), '-12.35%')
+        self.assertEqual(format_bd_rate(4.2), '+4.20%')
+
+        def _rep(batch, method, ap50_anchor):
+            rd_a = [{'target_kbps': r, 'actual_kbps': float(r), 'ap50': ap50_anchor, 'ap50_95': 0.3,
+                     'precision_025': 0.5, 'recall_025': 0.5, 'f1_025': 0.5, 'psnr_y_10bit': 35.0} for r in RATES]
+            rd_m = [{'target_kbps': r, 'actual_kbps': float(r), 'ap50': 0.5, 'ap50_95': 0.3,
+                     'precision_025': 0.5, 'recall_025': 0.5, 'f1_025': 0.5, 'psnr_y_10bit': 35.0} for r in RATES]
+            return {
+                'batch': batch, 'videos': 1, 'frames': 256, 'rates': list(RATES),
+                'methods': {
+                    'anchor_qpa': {'group': 'anchor', 'rd_curves': rd_a},
+                    method: {'group': 'bit_alloc', 'rd_curves': rd_m},
+                },
+                'comparisons': {
+                    f'{method}_vs_anchor': {
+                        'group': 'bit_alloc',
+                        'bd_ap50': {'bd_rate_percent': None},
+                        'bd_ap50_95': {'bd_rate_percent': -5.0},
+                        'mean_delta_encode_time_pct_vs_anchor': -2.0,
+                    }
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            p1 = tdir / 'r1.json'
+            p_ok = tdir / 'r_ok.json'
+            p_bad = tdir / 'r_bad.json'
+            p1.write_text(json.dumps(_rep('batch1', 'qpa_off', 0.50000)), encoding='utf8')
+            p_ok.write_text(json.dumps(_rep('batch2', 'mctf_off', 0.50005)), encoding='utf8')
+            p_bad.write_text(json.dumps(_rep('batch2', 'mctf_off', 0.50100)), encoding='utf8')
+            merged = merge_component_reports([p1, p_ok], tdir / 'm.json')
+            self.assertEqual(set(merged['methods'].keys()), {'anchor_qpa', 'qpa_off', 'mctf_off'})
+            with self.assertRaises(ValueError):
+                merge_component_reports([p1, p_bad], tdir / 'm2.json')
 
 
 if __name__ == '__main__':
