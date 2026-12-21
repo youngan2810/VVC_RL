@@ -10,12 +10,14 @@ from scripts.eval_vvc_components_test30 import (
     COMPONENT_SPECS,
     _clean_env,
     _make_synthetic_textured_yuv,
+    _sanitize_pred_boxes,
     build_component_command,
     format_bd_rate,
     merge_component_reports,
     summarize_components,
 )
 from vvcrl.config import RATES, Profile, digest
+from vvcrl.metrics import coco_ap
 
 LOCAL_VVENC = ROOT / 'vendor' / 'vvenc' / 'bin' / 'release-static' / 'vvencapp.exe'
 
@@ -219,6 +221,27 @@ class TestVvcComponents(unittest.TestCase):
             self.assertEqual(set(merged['methods'].keys()), {'anchor_qpa', 'qpa_off', 'mctf_off'})
             with self.assertRaises(ValueError):
                 merge_component_reports([p1, p_bad], tdir / 'm2.json')
+
+    def test_sanitize_pred_boxes_drops_degenerate_boxes(self):
+        raw = [
+            [10.0, 20.0, 50.0, 60.0, 0.85],          # valid
+            [0.0, 15.0, 0.0, 45.0, 0.002],           # zero-width border box
+            [10.0, 320.0, 40.0, 320.0, 0.003],       # zero-height border box
+            [50.0, 20.0, 40.0, 60.0, 0.50],          # inverted x
+            [10.0, 70.0, 50.0, 60.0, 0.50],          # inverted y
+            [10.0, float('nan'), 50.0, 60.0, 0.40],  # non-finite
+            [10.0, 20.0, 50.0, 60.0, 1.05],          # score > 1
+            [10.0, 20.0, 50.0, 60.0, -0.01],         # score < 0
+            [12.5, 22.5, 48.0, 58.0, 0.001],         # valid low-conf
+        ]
+        cleaned = _sanitize_pred_boxes(raw)
+        self.assertEqual(cleaned, [
+            [10.0, 20.0, 50.0, 60.0, 0.85],
+            [12.5, 22.5, 48.0, 58.0, 0.001],
+        ])
+        gt = [{'image_id': 1, 'video_id': 'v1', 'poc': 0, 'boxes': [[10.0, 20.0, 50.0, 60.0]]}]
+        ap = coco_ap(gt, [{'image_id': 1, 'boxes': cleaned}])
+        self.assertAlmostEqual(ap['ap50'], 1.0, places=4)
 
 
 if __name__ == '__main__':

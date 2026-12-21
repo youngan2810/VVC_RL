@@ -297,6 +297,16 @@ def _make_synthetic_textured_yuv(path, frames=32):
     return path
 
 
+def _sanitize_pred_boxes(boxes):
+    """Drop degenerate zero-area boxes (x2<=x1 or y2<=y1) occasionally emitted by YOLOv5n at conf=0.001 after border clipping."""
+    clean = []
+    for b in boxes:
+        x1, y1, x2, y2, sc = map(float, b)
+        if np.isfinite([x1, y1, x2, y2, sc]).all() and x2 > x1 and y2 > y1 and 0.0 <= sc <= 1.0:
+            clean.append([x1, y1, x2, y2, sc])
+    return clean
+
+
 def _eval_cli_component_clip(method, spec, encoder, decoder, source, work_dir, profile, rate, gt_frames, ap_frames, detector, raw):
     work_dir.mkdir(parents=True, exist_ok=True)
     stream_path = work_dir / 'stream.266'
@@ -336,7 +346,7 @@ def _eval_cli_component_clip(method, spec, encoder, decoder, source, work_dir, p
             if poc in ap_frames:
                 td = time.perf_counter()
                 yuv8 = np.minimum(255, (recon.astype(np.uint32) + 2) >> 2).astype(np.uint8)
-                boxes = validation_ap_prediction(detector, yuv8)
+                boxes = _sanitize_pred_boxes(validation_ap_prediction(detector, yuv8))
                 det_s += time.perf_counter() - td
                 ap_predictions.append({'image_id': int(ap_frames[poc]['image_id']), 'boxes': boxes})
     dec_path.unlink(missing_ok=True)
@@ -430,7 +440,7 @@ def _eval_native_part_clip(method, spec, encoder, decoder, source, work_dir, pro
             if poc in ap_frames:
                 td = time.perf_counter()
                 yuv8 = np.minimum(255, (recon.astype(np.uint32) + 2) >> 2).astype(np.uint8)
-                boxes = validation_ap_prediction(detector, yuv8)
+                boxes = _sanitize_pred_boxes(validation_ap_prediction(detector, yuv8))
                 timing['detector_ap'] += time.perf_counter() - td
                 ap_predictions.append({'image_id': int(ap_frames[poc]['image_id']), 'boxes': boxes})
 
