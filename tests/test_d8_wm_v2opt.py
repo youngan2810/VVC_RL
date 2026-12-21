@@ -1,13 +1,14 @@
 """Unit tests for Phase-A WM-v2 optimizations (D8_WM_V2OPT_STATE).
 
 Verifies:
-1. Asymmetric reference-frame In-Loop Filter protection (T0-T2 locked to default,
-   T3-T5 / non-ref selectable) reducing joint actions 3x (2,160 -> 720) with
+1. Asymmetric CRA-anchor In-Loop Filter protection (T0 locked to default,
+   T1-T5 selectable) reducing joint actions 3x (2,160 -> 720) with
    zero change to legacy D8_WM_CS_STATE.
 2. Exact numerical parity (<1e-5) of ImportanceNetV2QG64.predict_yuv_batch and
    StateBuilder 32-frame GOP caching.
 3. Deterministic Cosine LR Decay keyed by update_count + save/resume parity.
-4. Generalized horizon lookahead in joint_mpc_evaluate across 8 / 16 / 32 GOPs.
+4. Generalized horizon lookahead and relaxed budget margin in joint_mpc_evaluate
+   across 8 / 16 / 32 GOPs.
 5. End-to-end synthetic WorldModelLearner training updates cleanly with GOP-0-aware
    rate-save stripping and strict filt_lo lock.
 """
@@ -135,14 +136,19 @@ class TestD8WMV2Opt(unittest.TestCase):
     def test_asymmetric_reference_filter_protection_vs_legacy(self):
         p_imp = np.full((QG_NY, QG_NX), 0.5, np.float32)
         actions_v2 = np.array([1, 2, 1, 1, 1, 0, 2], dtype=np.int64)  # f_lo=0, f_hi=2 (alf_sao_off)
-        # Reference pillars T0, T1(ref), T2(ref) MUST keep default ILF
-        for t_layer, is_ref in ((0, True), (1, True), (2, True)):
-            _, _, filt = d8_frame_controls(actions_v2, p_imp, t_layer, is_ref, state_version=D8_WM_V2OPT_STATE)
-            self.assertEqual(filt, {'alf_disable': 0, 'sao_mode': 0}, f'Failed on T{t_layer} ref={is_ref}')
-        # Non-reference T2 and high-layer T3..T5 MUST receive f_hi=2 (alf_sao_off)
-        for t_layer, is_ref in ((2, False), (3, True), (4, False), (5, False)):
+        # T0 CRA anchor MUST keep default ILF
+        _, _, filt_t0 = d8_frame_controls(actions_v2, p_imp, 0, True, state_version=D8_WM_V2OPT_STATE)
+        self.assertEqual(filt_t0, {'alf_disable': 0, 'sao_mode': 0})
+        # T1..T5 (including ref T1/T2) receive selectable f_hi=2 (alf_sao_off)
+        for t_layer, is_ref in ((1, True), (2, True), (2, False), (3, True), (4, False), (5, False)):
             _, _, filt = d8_frame_controls(actions_v2, p_imp, t_layer, is_ref, state_version=D8_WM_V2OPT_STATE)
             self.assertEqual(filt, {'alf_disable': 1, 'sao_mode': 2}, f'Failed on T{t_layer} ref={is_ref}')
+
+        # QP/Partition tier split MUST still separate T0..T2 (ref) vs T3..T5 / non-ref
+        d_lo, pm_lo, _ = d8_frame_controls(actions_v2, p_imp, 2, True, state_version=D8_WM_V2OPT_STATE)
+        d_hi, pm_hi, _ = d8_frame_controls(actions_v2, p_imp, 2, False, state_version=D8_WM_V2OPT_STATE)
+        self.assertFalse(np.array_equal(d_lo, d_hi))
+        self.assertFalse(np.array_equal(pm_lo, pm_hi))
 
         # Legacy D8_WM_CS_STATE MUST remain unchanged (split at T0 vs T1..T5)
         actions_leg = np.array([1, 2, 1, 1, 1, 0, 2], dtype=np.int64)
@@ -305,15 +311,55 @@ class TestD8WMV2Opt(unittest.TestCase):
         jl_leg, _, qm_leg, _, _ = joint_mpc_evaluate(
             model.wm_ensemble, xt8, gt8, model.wm_confidence, model._wm_prior_logp,
             wm_prior_weight=model.wm_prior_weight, video_calibrated_lookahead=True, rd_lagrangian=True,
-            generalized_horizon=False,
+            relaxed_budget_margin=False, generalized_horizon=False,
         )
         jl_gen, _, qm_gen, _, _ = joint_mpc_evaluate(
             model.wm_ensemble, xt8, gt8, model.wm_confidence, model._wm_prior_logp,
             wm_prior_weight=model.wm_prior_weight, video_calibrated_lookahead=True, rd_lagrangian=True,
-            generalized_horizon=True, gop_frac=0.125,
+            relaxed_budget_margin=False, generalized_horizon=True, gop_frac=0.125,
         )
         self.assertTrue(torch.allclose(jl_leg, jl_gen, atol=1e-6))
         self.assertTrue(torch.allclose(qm_leg, qm_gen, atol=1e-6))
+
+    def test_relaxed_budget_margin_reduces_underspend_penalty(self):
+        class _StubMember:
+            def __init__(self, du_val, u0_val=11.6, dr_val=0.10):
+                self.head_specs = [('h', (0, 1))]
+                self.dims = (2,)
+                self._du = torch.tensor([[0.0, du_val]], dtype=torch.float32)
+                self._u0 = torch.tensor([u0_val], dtype=torch.float32)
+                self._dr = torch.tensor([[0.0, dr_val]], dtype=torch.float32)
+            def predict_all_joint(self, x, g):
+                return self._u0, self._du, self._dr
+
+        prior = torch.zeros(2, dtype=torch.float32)
+        x_dummy = torch.zeros((1, 9, QG_NY, QG_NX), dtype=torch.float32)
+        # Last GOP (7/8): cumulative usage u_t = 87.4% -> u0=11.6% lands at 99.0%
+        # Action 1 adds du = +1.5% -> lands at 100.5% (below 101.5% relaxed cap, above 100.0% strict cap)
+        g_last = torch.zeros((1, 23), dtype=torch.float32)
+        g_last[0, 1] = 7.0 / 8.0
+        g_last[0, 3] = 0.874
+        g_last[0, 14] = 0.10  # price = 1.0
+        ens = [_StubMember(du_val=1.5, u0_val=11.6, dr_val=0.10)]
+        _, _, q_strict, _, _ = joint_mpc_evaluate(
+            ens, x_dummy, g_last, 1.0, prior,
+            video_calibrated_lookahead=True, rd_lagrangian=True,
+            relaxed_budget_margin=False, generalized_horizon=True, gop_frac=0.125,
+        )
+        _, _, q_relax, _, _ = joint_mpc_evaluate(
+            ens, x_dummy, g_last, 1.0, prior,
+            video_calibrated_lookahead=True, rd_lagrangian=True,
+            relaxed_budget_margin=True, generalized_horizon=True, gop_frac=0.125,
+        )
+        self.assertGreater(float(q_relax[0, 1]), float(q_strict[0, 1]))
+        # Overshoot past 102.0% must still be penalized sharply under relaxed margin
+        ens_over = [_StubMember(du_val=4.0, u0_val=11.6, dr_val=0.10)]  # lands at 103.0%
+        _, _, q_over, _, _ = joint_mpc_evaluate(
+            ens_over, x_dummy, g_last, 1.0, prior,
+            video_calibrated_lookahead=True, rd_lagrangian=True,
+            relaxed_budget_margin=True, generalized_horizon=True, gop_frac=0.125,
+        )
+        self.assertLess(float(q_over[0, 1]), 0.0)
 
     def test_gop0_aware_rate_save_stripping(self):
         torch.manual_seed(53)

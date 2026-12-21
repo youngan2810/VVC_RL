@@ -549,6 +549,7 @@ class ActorCritic(nn.Module):
                 self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp,
                 wm_prior_weight=self.wm_prior_weight,video_calibrated_lookahead=True,
                 anchor_relative_lcb=False,rd_lagrangian=True,
+                relaxed_budget_margin=is_d8_wm_v2opt(self.state_version),
                 generalized_horizon=is_d8_wm_v2opt(self.state_version),
                 beta=D8_WM_CS_UNCERTAINTY_BETA,temp=D8_WM_CS_MPC_TEMP)
         elif is_d8_wm2(self.state_version):

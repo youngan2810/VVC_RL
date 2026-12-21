@@ -435,6 +435,7 @@ def joint_mpc_evaluate(
     video_calibrated_lookahead=False,
     anchor_relative_lcb=False,
     rd_lagrangian=False,
+    relaxed_budget_margin=False,
     generalized_horizon=False,
     gop_frac=0.125,
     rate_tolerance=0.02,
@@ -484,8 +485,14 @@ def joint_mpc_evaluate(
         cal_steady = (nom_steady + 0.6 * video_bias).clamp(cb_lo, cb_hi)
 
     if rd_lagrangian:
-        lam_bd = (0.022 * torch.exp(-0.75 * g[:, 0])).clamp(0.012, 0.042).unsqueeze(1)
-    c_end_eff = (c_end - 2.0) if rd_lagrangian else c_end
+        if relaxed_budget_margin:
+            lam_bd = (0.010 * torch.exp(-0.75 * g[:, 0])).clamp(0.005, 0.020).unsqueeze(1)
+            c_end_eff = c_end - 0.5
+        else:
+            lam_bd = (0.022 * torch.exp(-0.75 * g[:, 0])).clamp(0.012, 0.042).unsqueeze(1)
+            c_end_eff = c_end - 2.0
+    else:
+        c_end_eff = c_end
     cur_hot_bias = (0.5 * video_bias.clamp_min(0.0)) if (rd_lagrangian and video_calibrated_lookahead) else 0.0
 
     dq_members = []
