@@ -197,6 +197,16 @@ def micro_pr_at_conf(gt_frames, pred_frames, conf_thres=0.25, iou_thres=0.50):
     return {'precision': float(prec), 'recall': float(rec), 'f1': float(f1), 'tp': int(tp), 'fp': int(fp), 'fn': int(fn)}
 
 
+def _sanitize_pred_boxes(boxes):
+    """Drop degenerate zero-area boxes (x2<=x1 or y2<=y1) occasionally emitted by YOLOv5n at conf=0.001 after border clipping."""
+    clean = []
+    for b in boxes:
+        x1, y1, x2, y2, sc = map(float, b)
+        if np.isfinite([x1, y1, x2, y2, sc]).all() and x2 > x1 and y2 > y1 and 0.0 <= sc <= 1.0:
+            clean.append([x1, y1, x2, y2, sc])
+    return clean
+
+
 def _eval_x265_clip(ffmpeg_bin, source, work_dir, profile, rate, gt_frames, ap_frames, detector, raw):
     """Encode raw I420 clip via libx265 --preset medium GOP32, independently decode, and measure GT AP + PSNR."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -241,7 +251,7 @@ def _eval_x265_clip(ffmpeg_bin, source, work_dir, profile, rate, gt_frames, ap_f
         mse10_list.append(float(np.mean((rec_y * 4.0 - ref_y * 4.0) ** 2)))
         if poc in ap_frames:
             td = time.perf_counter()
-            boxes = validation_ap_prediction(detector, rec)
+            boxes = _sanitize_pred_boxes(validation_ap_prediction(detector, rec))
             det_s += time.perf_counter() - td
             ap_predictions.append({'image_id': int(ap_frames[poc]['image_id']), 'boxes': boxes})
 
@@ -336,7 +346,7 @@ def _eval_qpa_off_clip(encoder, decoder, source, work_dir, profile, rate, gt_fra
             if poc in ap_frames:
                 td = time.perf_counter()
                 yuv8 = np.minimum(255, (recon.astype(np.uint32) + 2) >> 2).astype(np.uint8)
-                boxes = validation_ap_prediction(detector, yuv8)
+                boxes = _sanitize_pred_boxes(validation_ap_prediction(detector, yuv8))
                 det_s += time.perf_counter() - td
                 ap_predictions.append({'image_id': int(ap_frames[poc]['image_id']), 'boxes': boxes})
     dec_path.unlink()
@@ -592,7 +602,7 @@ def _eval_worker_batch(batch_spec):
                     if poc in ap_frames:
                         t3 = time.perf_counter()
                         yuv8 = np.minimum(255, (recon.astype(np.uint32) + 2) >> 2).astype(np.uint8)
-                        boxes = validation_ap_prediction(detector, yuv8)
+                        boxes = _sanitize_pred_boxes(validation_ap_prediction(detector, yuv8))
                         timing['detector_ap'] += time.perf_counter() - t3
                         ap_predictions.append({'image_id': int(ap_frames[poc]['image_id']), 'boxes': boxes})
 

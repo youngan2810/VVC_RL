@@ -380,6 +380,32 @@ class TestD8WMV2Opt(unittest.TestCase):
         expected_cs = D5_RATE_SAVE_COEF * (tu - 12.5)
         self.assertTrue(torch.allclose(stripped_cs, expected_cs, atol=1e-6))
 
+    def test_sanitize_pred_boxes_filters_degenerate_and_passes_coco_ap(self):
+        from scripts.eval_heldout_test30 import _sanitize_pred_boxes
+        from vvcrl.metrics import coco_ap
+
+        raw_boxes = [
+            [10.0, 20.0, 50.0, 60.0, 0.85],          # valid
+            [100.0, 50.0, 100.0, 80.0, 0.01],        # zero width
+            [100.0, 50.0, 120.0, 50.0, 0.01],        # zero height
+            [120.0, 50.0, 100.0, 80.0, 0.02],        # inverted x
+            [100.0, 80.0, 120.0, 50.0, 0.02],        # inverted y
+            [10.0, float('nan'), 40.0, 50.0, 0.5],   # NaN coord
+            [10.0, 20.0, 40.0, 50.0, float('inf')],  # Inf score
+            [10.0, 20.0, 40.0, 50.0, -0.01],         # score < 0
+            [10.0, 20.0, 40.0, 50.0, 1.01],          # score > 1
+            [200.0, 100.0, 200.5, 100.5, 0.001],     # valid tiny box
+        ]
+        cleaned = _sanitize_pred_boxes(raw_boxes)
+        self.assertEqual(cleaned, [
+            [10.0, 20.0, 50.0, 60.0, 0.85],
+            [200.0, 100.0, 200.5, 100.5, 0.001],
+        ])
+        gt_frames = [{'image_id': 1, 'boxes': [[10.0, 20.0, 50.0, 60.0]]}]
+        preds = [{'image_id': 1, 'boxes': cleaned}]
+        res = coco_ap(gt_frames, preds)
+        self.assertAlmostEqual(res['ap50_95'], 1.0, places=5)
+
 
 if __name__ == '__main__':
     unittest.main()
