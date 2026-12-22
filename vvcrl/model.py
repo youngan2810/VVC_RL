@@ -4,11 +4,11 @@ from torch import nn
 from torch.distributions import Categorical
 from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
                      D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,D8_STATE,
-                     d8_action_bins,d8_filter_bins_pair,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_cs,is_d8_wm,is_d8_wm2,is_d8_wm_cs,is_d8_wm_v2opt,BUDGET_VALUE_SCALE,
+                     d8_action_bins,d8_filter_bins_pair,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_cs,is_d8_wm,is_d8_wm2,is_d8_wm_cs,is_d8_wm_v2opt,is_d8_wm_v3,is_d8_wm_v2opt_or_v3,BUDGET_VALUE_SCALE,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
                      D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,
                      D8_MLP_RESIDUAL_SCALE,D8_WM_ENSEMBLE_SIZE,D8_WM2_UNCERTAINTY_BETA,D8_WM2_MPC_TEMP,
-                     D8_WM_CS_UNCERTAINTY_BETA,D8_WM_CS_MPC_TEMP,
+                     D8_WM_CS_UNCERTAINTY_BETA,D8_WM_CS_MPC_TEMP,D8_WM_V3_UNCERTAINTY_BETA,
                      uses_budget_offset,uses_disjoint_critic)
 from .world_model import ProbabilisticDynamicsNet,build_d8_joint_prior,d8_skip_features,joint_mpc_evaluate
 
@@ -550,8 +550,10 @@ class ActorCritic(nn.Module):
                 wm_prior_weight=self.wm_prior_weight,video_calibrated_lookahead=True,
                 anchor_relative_lcb=False,rd_lagrangian=True,
                 relaxed_budget_margin=is_d8_wm_v2opt(self.state_version),
-                generalized_horizon=is_d8_wm_v2opt(self.state_version),
-                beta=D8_WM_CS_UNCERTAINTY_BETA,temp=D8_WM_CS_MPC_TEMP)
+                calibrated_v3_rd=is_d8_wm_v3(self.state_version),
+                generalized_horizon=is_d8_wm_v2opt_or_v3(self.state_version),
+                beta=(D8_WM_V3_UNCERTAINTY_BETA if is_d8_wm_v3(self.state_version) else D8_WM_CS_UNCERTAINTY_BETA),
+                temp=D8_WM_CS_MPC_TEMP)
         elif is_d8_wm2(self.state_version):
             joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(
                 self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp,

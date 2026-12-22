@@ -4,7 +4,7 @@ import hashlib,json,time,shutil,gzip
 import numpy as np
 from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
-                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,is_d8,is_pergop,
+                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,is_d8,is_d8_wm_v3,is_pergop,
                      D7_PBG_BINS,D7_PROI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,d8_action_bins,d8_filter_bins_pair,d8_uses_partition,d8_uses_filter,
                      BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
@@ -238,16 +238,18 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
         if is_d8(state_version) and model is not None:
             gop_fa=np.asarray([r['factor_actions'] for r in records[::profile.gop]],np.int64)
             pm_all=np.concatenate([np.asarray(r.get('requested_part_modes',np.zeros(QG_N,np.int64)),np.int64) for r in records])
-            p_roi_vals=np.asarray(D8_PROI_LO_BINS,np.int64)[gop_fa[:,3]]
-            p_bg_vals=np.asarray(D8_PBG_HI_BINS,np.int64)[gop_fa[:,4]]
+            _,_,_,proi_bins,pbg_bins,_=d8_action_bins(state_version)
+            p_roi_vals=np.asarray(proi_bins,np.int64)[gop_fa[:,3]]
+            p_bg_vals=np.asarray(pbg_bins,np.int64)[gop_fa[:,4]]
             f_lo_bins,f_hi_bins=d8_filter_bins_pair(state_version)
-            f_lo_vals=np.asarray(f_lo_bins,np.int64)[gop_fa[:,5]]
             f_hi_vals=np.asarray(f_hi_bins,np.int64)[gop_fa[:,6]]
+            f_lo_vals=f_hi_vals if is_d8_wm_v3(state_version) else np.asarray(f_lo_bins,np.int64)[gop_fa[:,5]]
+            mode_keys=(-1,0,1,2) if 1 in pbg_bins else (-1,0,2)
             result['partition_action_diagnostics']={
                 'fraction_p_bg_on':float(np.mean(p_bg_vals>0)),
                 'fraction_p_roi_on':float(np.mean(p_roi_vals>0)),
-                'joint_mode_fractions':{f'({b},{r})':float(np.mean((p_bg_vals==b)&(p_roi_vals==r))) for b in D8_PBG_HI_BINS for r in D8_PROI_LO_BINS},
-                'cell_mode_histogram':{str(m):float(np.mean(pm_all==m)) for m in (-1,0,2)},
+                'joint_mode_fractions':{f'({b},{r})':float(np.mean((p_bg_vals==b)&(p_roi_vals==r))) for b in pbg_bins for r in proi_bins},
+                'cell_mode_histogram':{str(m):float(np.mean(pm_all==m)) for m in mode_keys},
             }
             result['filter_action_diagnostics']={
                 'filt_lo_fractions':{D8_FILT_NAMES[b]:float(np.mean(f_lo_vals==b)) for b in D8_FILT_BINS},

@@ -25,7 +25,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.eval_heldout_test30 import load_frozen_policy, load_test30_ground_truth
 from scripts.eval_kitti_zeroshot import discover_kitti_tracking, parse_kitti_sequence_gt, prepare_kitti_yuv
-from vvcrl.config import D8_FILT_NAMES, FB, H, Profile, QG_NX, QG_NY, QG_SIZE, W, atomic_json, d8_action_bins, d8_filter_bins_pair, digest, is_d8_wm_v2opt, resolve_reward_config
+from vvcrl.config import D8_FILT_NAMES, FB, H, Profile, QG_NX, QG_NY, QG_SIZE, W, atomic_json, d8_action_bins, d8_filter_bins_pair, digest, is_d8_wm_v2opt, is_d8_wm_v3, resolve_reward_config
 from vvcrl.controls import d8_frame_controls, qg64_ortho_action
 from vvcrl.data import open_detector, validation_ap_prediction
 from vvcrl.engine import NativeProcess, verify_decode
@@ -380,8 +380,11 @@ def _encode_and_capture(method, yuv_path, rate, profile, encoder, decoder, tools
                 roi_b, bg_lo_b, bg_hi_b, pr_b, pb_b, _ = d8_action_bins(state_version)
                 fl_lo_b, fl_hi_b = d8_filter_bins_pair(state_version)
                 a = gop_actions.tolist()
-                is_lo = (t_layer <= 2 and bool(obs['reference'])) if is_d8_wm_v2opt(state_version) else (t_layer == 0)
-                f_code = fl_lo_b[int(a[5])] if is_lo else fl_hi_b[int(a[6])]
+                if is_d8_wm_v3(state_version):
+                    f_code = fl_hi_b[int(a[6])]
+                else:
+                    is_lo = (t_layer <= 2 and bool(obs['reference'])) if is_d8_wm_v2opt(state_version) else (t_layer == 0)
+                    f_code = fl_lo_b[int(a[5])] if is_lo else fl_hi_b[int(a[6])]
                 ctrl_label = f"QP({roi_b[a[0]]:+d},{bg_lo_b[a[1]]:+d},{bg_hi_b[a[2]]:+d}) P({pr_b[a[3]]},{pb_b[a[4]]}) {D8_FILT_NAMES[f_code]}"
 
             step_kw = {}

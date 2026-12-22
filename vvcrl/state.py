@@ -15,6 +15,13 @@ def pool(image,grid=CTU):
     ny=(H+grid-1)//grid;nx=(W+grid-1)//grid
     return np.asarray([[image[y*grid:min(H,(y+1)*grid),x*grid:min(W,(x+1)*grid)].mean() for x in range(nx)] for y in range(ny)],np.float32)
 
+def _pool_qg64(image):
+    """Vectorized QG64 mean pool for 320x480 matching pool(image, 64) identically."""
+    split_x=(QG_NX-1)*QG_SIZE
+    left=image[:,:split_x].reshape(QG_NY,QG_SIZE,QG_NX-1,QG_SIZE).mean(axis=(1,3))
+    right=image[:,split_x:].reshape(QG_NY,QG_SIZE,1,W-split_x).mean(axis=(1,3))
+    return np.concatenate([left,right],axis=1).astype(np.float32,copy=False)
+
 def _analytic_importance_prior(y_u8,activity_qg):
     """Deterministic detector-free spatial prior fallback when no trained ImportanceNet is supplied."""
     # Mild road-horizon + visual-activity prior in (0, 1)^(5, 8) (used only in CPU unit tests)
@@ -31,6 +38,8 @@ class StateBuilder:
         if uses_online_budget(state_version) and not self.reward_config.online:raise ValueError('Online state requires online budget reward')
         self.grid=action_grid_size(state_version)
         self.ny,self.nx,_=grid_dims(state_version)
+        self._areas_grid=areas(self.grid)
+        self._areas_qg_norm=(areas(QG_SIZE)/float(QG_SIZE**2)).astype(np.float32)
         self.previous_qp=np.zeros((self.ny,self.nx),np.float32);self.previous_response=np.zeros_like(self.previous_qp)
         self.previous_roi=np.zeros((self.ny,self.nx),bool);self.feedback_global=np.zeros(3,np.float32);self.pending=None
         self.frames,self.rate,self.price=frames,rate,float(price)
@@ -82,9 +91,9 @@ class StateBuilder:
             p_grad,
             qp_qg/63.0,
             act_qg,
-            pool(difference,QG_SIZE),
+            _pool_qg64(difference),
             self.last_action/6.0,
-            areas(QG_SIZE)/float(QG_SIZE**2),
+            self._areas_qg_norm,
             self.previous_qp/63.0,
             self.previous_response/63.0,
         ]).astype(np.float32)
@@ -157,7 +166,7 @@ class StateBuilder:
             if 'winning_qp' not in outcome:raise ValueError('Feedback state requires completed native winning QP')
             qp=np.asarray(outcome['winning_qp'],np.float32)
             if qp.shape!=(self.ny,self.nx) or not np.isfinite(qp).all() or (qp< -12).any() or (qp>63).any():raise ValueError('Bad winning QP map')
-            area=areas(self.grid)
+            area=self._areas_grid
             if is_d5(self.state_version):
                 p_imp,prior_qpa=self.pending[2:]
                 w_hi=p_imp*area;w_lo=(1.0-p_imp)*area

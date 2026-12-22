@@ -14,7 +14,7 @@ import hashlib,json,math,time
 import numpy as np
 import torch
 from torch import nn
-from .config import W,H,FB,CTU,NY,NX,QG_SIZE,QG_NY,QG_NX,atomic_json,digest
+from .config import W,H,FB,CTU,NY,NX,QG_SIZE,QG_NY,QG_NX,QG_N,atomic_json,digest
 
 IMPORTANCE_SCHEMA='vvc-rl-importance-qg64/1'
 IMPORTANCE_V2_QG64_SCHEMA='vvc-rl-importance-qg64/2'
@@ -167,7 +167,7 @@ class ImportanceNetV2QG64(nn.Module):
         return torch.sigmoid(logits)[0].detach().cpu().numpy().astype(np.float32)
     @torch.inference_mode()
     def predict_yuv_batch(self,raw_yuv_batch,prev_y_batch=None,act_qg64_batch=None):
-        """Batched QG64 inference matching predict_yuv numerically (<1e-5) for GOP-level GPU execution."""
+        """GPU-vectorized batched QG64 inference matching predict_yuv numerically (<1e-5)."""
         frames=list(raw_yuv_batch)
         if not frames:
             return np.empty((0,QG_NY,QG_NX),np.float32)
@@ -177,16 +177,47 @@ class ImportanceNetV2QG64(nn.Module):
         else:
             prevs=list(prev_y_batch)
             if len(prevs)!=b:raise ValueError('prev_y_batch length mismatch')
-        yp_np=np.stack([downsample_yuv_pair(frames[i],prevs[i]) for i in range(b)],axis=0)
+        device=next(self.parameters()).device
+        y_px=W*H
+        uv_px=y_px//4
+        raw_arrs=[np.asarray(f,np.uint8).ravel() for f in frames]
+        has_uv=all(a.size>=FB for a in raw_arrs)
+        if has_uv:
+            raw_np=np.stack([a[:FB] for a in raw_arrs],axis=0)
+            raw_t=torch.from_numpy(raw_np).to(device=device,dtype=torch.float32,non_blocking=True)
+            y_t=raw_t[:,:y_px].reshape(b,H,W)
+            u_t=raw_t[:,y_px:y_px+uv_px].reshape(b,H//2,W//2)
+            v_t=raw_t[:,y_px+uv_px:FB].reshape(b,H//2,W//2)
+            u_ds=(u_t.reshape(b,80,2,120,2).mean(dim=(2,4))-128.0)/128.0
+            v_ds=(v_t.reshape(b,80,2,120,2).mean(dim=(2,4))-128.0)/128.0
+        else:
+            raw_np=np.stack([a[:y_px] for a in raw_arrs],axis=0)
+            y_t=torch.from_numpy(raw_np).to(device=device,dtype=torch.float32,non_blocking=True).reshape(b,H,W)
+            u_ds=torch.zeros((b,80,120),device=device,dtype=torch.float32)
+            v_ds=torch.zeros((b,80,120),device=device,dtype=torch.float32)
+        y_ds=y_t.reshape(b,80,4,120,4).mean(dim=(2,4))/255.0
+        has_prev_idx=[i for i,p in enumerate(prevs) if p is not None]
+        diff_ds=torch.zeros((b,80,120),device=device,dtype=torch.float32)
+        if has_prev_idx:
+            prev_np=np.stack([np.asarray(prevs[i],np.uint8).ravel()[:y_px] for i in has_prev_idx],axis=0)
+            py_t=torch.from_numpy(prev_np).to(device=device,dtype=torch.float32,non_blocking=True).reshape(len(has_prev_idx),H,W)
+            idx_t=torch.tensor(has_prev_idx,device=device,dtype=torch.long)
+            diff_ds[idx_t]=(torch.abs(y_t[idx_t]-py_t)/219.0).reshape(len(has_prev_idx),80,4,120,4).mean(dim=(2,4))
+        yp=torch.stack([y_ds,u_ds,v_ds,diff_ds],dim=1)
         if act_qg64_batch is None:
-            aq_np=np.stack([luma_local_activity_qg64(np.asarray(frames[i],np.uint8).ravel()[:W*H]) for i in range(b)],axis=0)[:,None,:,:]
+            left_cols=QG_NX-1
+            split_x=left_cols*QG_SIZE
+            var_l=y_t[:,:,:split_x].reshape(b,QG_NY,QG_SIZE,left_cols,QG_SIZE).var(dim=(2,4),unbiased=False)
+            var_r=y_t[:,:,split_x:].reshape(b,QG_NY,QG_SIZE,1,W-split_x).var(dim=(2,4),unbiased=False)
+            act=torch.cat([var_l,var_r],dim=2)
+            s_act=torch.sort(act.reshape(b,QG_N),dim=1).values
+            mid=QG_N//2
+            med=0.5*(s_act[:,mid-1]+s_act[:,mid])+1e-6 if (QG_N%2==0) else s_act[:,mid]+1e-6
+            aq=(torch.log((act+1e-6)/med[:,None,None]).clamp(-4.0,4.0)/4.0).unsqueeze(1)
         else:
             aq_arr=np.asarray(act_qg64_batch,np.float32)
             if aq_arr.shape!=(b,QG_NY,QG_NX):raise ValueError('act_qg64_batch shape mismatch')
-            aq_np=aq_arr[:,None,:,:]
-        device=next(self.parameters()).device
-        yp=torch.from_numpy(yp_np).to(device=device,dtype=torch.float32)
-        aq=torch.from_numpy(aq_np).to(device=device,dtype=torch.float32)
+            aq=torch.from_numpy(aq_arr[:,None,:,:]).to(device=device,dtype=torch.float32,non_blocking=True)
         logits=self.forward(yp,aq)
         return torch.sigmoid(logits).detach().cpu().numpy().astype(np.float32)
 

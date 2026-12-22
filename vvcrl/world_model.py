@@ -40,6 +40,7 @@ from .config import (
     D8_WM_UNCERTAINTY_BETA,
     D8_WM_V2OPT_COSINE_UPDATES,
     D8_WM_V2OPT_LR_MIN_MULT,
+    D8_WM_V3_MLP_WEIGHT_DECAY,
     D8_WM_WARMUP_GOPS,
     QG_N,
     QG_NX,
@@ -49,6 +50,8 @@ from .config import (
     is_d8_wm2,
     is_d8_wm_cs,
     is_d8_wm_v2opt,
+    is_d8_wm_v3,
+    is_d8_wm_v2opt_or_v3,
     resolve_ppo_config,
     state_shape,
 )
@@ -436,6 +439,7 @@ def joint_mpc_evaluate(
     anchor_relative_lcb=False,
     rd_lagrangian=False,
     relaxed_budget_margin=False,
+    calibrated_v3_rd=False,
     generalized_horizon=False,
     gop_frac=0.125,
     rate_tolerance=0.02,
@@ -485,7 +489,10 @@ def joint_mpc_evaluate(
         cal_steady = (nom_steady + 0.6 * video_bias).clamp(cb_lo, cb_hi)
 
     if rd_lagrangian:
-        if relaxed_budget_margin:
+        if calibrated_v3_rd:
+            lam_bd = (0.022 * torch.exp(-0.50 * g[:, 0])).clamp(0.018, 0.032).unsqueeze(1)
+            c_end_eff = c_end - 1.5
+        elif relaxed_budget_margin:
             lam_bd = (0.010 * torch.exp(-0.75 * g[:, 0])).clamp(0.005, 0.020).unsqueeze(1)
             c_end_eff = c_end - 0.5
         else:
@@ -578,12 +585,15 @@ class WorldModelLearner:
         self.is_v2 = is_d8_wm2(model.state_version)
         self.is_cs = is_d8_wm_cs(model.state_version)
         self.is_v2opt = is_d8_wm_v2opt(model.state_version)
+        self.is_v3 = is_d8_wm_v3(model.state_version)
+        self.is_v2opt_family = is_d8_wm_v2opt_or_v3(model.state_version)
         self.is_v2_family = self.is_v2 or self.is_cs
         skip_wd = D8_WM2_SKIP_WEIGHT_DECAY if self.is_v2_family else D8_WM_SKIP_WEIGHT_DECAY
+        mlp_wd = D8_WM_V3_MLP_WEIGHT_DECAY if self.is_v3 else D8_WM_MLP_WEIGHT_DECAY
         self.optimizer = torch.optim.AdamW(
             [
                 {'params': skip_params, 'name': 'wm_skip', 'lr': config.learning_rate * D8_WM_SKIP_LR_MULT, 'weight_decay': skip_wd},
-                {'params': mlp_params, 'name': 'wm_mlp', 'lr': config.learning_rate, 'weight_decay': D8_WM_MLP_WEIGHT_DECAY},
+                {'params': mlp_params, 'name': 'wm_mlp', 'lr': config.learning_rate, 'weight_decay': mlp_wd},
                 {'params': cp, 'name': 'critic', 'lr': D8_PPO_LR, 'weight_decay': 0.0},
             ],
             lr=config.learning_rate,
@@ -593,7 +603,7 @@ class WorldModelLearner:
         self.update_count = 0
 
     def _strip_rate_save(self, g, target_u, target_r):
-        if self.is_v2opt:
+        if self.is_v2opt_family:
             nom_u = torch.where(g[:, 1] < 0.05, torch.full_like(target_u, 16.5), torch.full_like(target_u, 11.6))
             return target_r + D5_RATE_SAVE_COEF * (target_u - nom_u)
         if self.is_cs:
@@ -697,8 +707,8 @@ class WorldModelLearner:
 
         self.buffer.add_rollout(batch)
         self.update_count += 1
-        lr_mult = wm_v2opt_lr_mult(self.update_count) if self.is_v2opt else 1.0
-        if self.is_v2opt:
+        lr_mult = wm_v2opt_lr_mult(self.update_count) if self.is_v2opt_family else 1.0
+        if self.is_v2opt_family:
             for pg, base_lr in zip(self.optimizer.param_groups, self._base_lrs):
                 pg['lr'] = base_lr * lr_mult
         n_steps = D8_WM_INIT_TRAIN_STEPS if self.update_count == 1 else int(c.epochs)
@@ -905,7 +915,7 @@ class WorldModelLearner:
             'wm_rollout_u_mae': cur_fit['wm_u_mae'],
             'wm_rollout_u_r2': cur_fit['wm_u_r2'],
         }
-        if self.is_v2opt:
+        if self.is_v2opt_family:
             stats['wm_lr_mult'] = float(lr_mult)
         return stats
 

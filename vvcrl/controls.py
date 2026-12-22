@@ -146,9 +146,12 @@ def d8_frame_controls(actions_7,p_imp,temporal_layer,reference=True,state_versio
 
     - actions_7 = (i_roi_lo, i_bg_lo, i_bg_hi, i_proi_lo, i_pbg_hi, i_filt_lo, i_filt_hi)
     - QP + Partition tier split: lo = (T0..T2 and reference), hi = (T3..T5 or non-ref)
-    - In-Loop Filter tier split: lo = T0 CRA anchor, hi = T1..T5
+    - In-Loop Filter tier split:
+      * WM-v3: unified GOP filter (f_hi applied to T0..T5) + physics-coupled BG partition (p_bg active iff d_bg_hi >= 3, bg_thresh=0.15)
+      * WM-v2Opt: lo = T0 CRA anchor, hi = T1..T5
+      * Legacy D8: lo = T0 CRA anchor, hi = T1..T5
     """
-    from .config import d8_action_bins,d8_filter_bins_pair,D8_STATE
+    from .config import d8_action_bins,d8_filter_bins_pair,D8_STATE,D8_V3_BG_THRESH,is_d8_wm_v3
     sv=state_version if state_version is not None else D8_STATE
     roi_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,_=d8_action_bins(sv)
     f_lo_bins,f_hi_bins=d8_filter_bins_pair(sv)
@@ -163,12 +166,17 @@ def d8_frame_controls(actions_7,p_imp,temporal_layer,reference=True,state_versio
     f_hi=f_hi_bins[int(a[6])]
     t=int(temporal_layer)
     is_lo_tier=(t<=2 and bool(reference))
+    v3=is_d8_wm_v3(sv)
     if is_lo_tier:
         deltas=qg64_ortho_action(p_imp,d_roi_lo,d_bg_lo,1.0)
         part_modes=qg64_partition_modes(p_imp,p_bg=0,p_roi=p_roi_lo,gamma=1.0)
     else:
         deltas=qg64_ortho_action(p_imp,0,d_bg_hi,1.0)
-        part_modes=qg64_partition_modes(p_imp,p_bg=p_bg_hi,p_roi=0,gamma=1.0)
-    filt_code=f_lo if t==0 else f_hi
+        if v3:
+            eff_p_bg=p_bg_hi if d_bg_hi>=3 else 0
+            part_modes=qg64_partition_modes(p_imp,p_bg=eff_p_bg,p_roi=0,gamma=1.0,bg_thresh=D8_V3_BG_THRESH)
+        else:
+            part_modes=qg64_partition_modes(p_imp,p_bg=p_bg_hi,p_roi=0,gamma=1.0)
+    filt_code=f_hi if v3 else (f_lo if t==0 else f_hi)
     filter_action=d8_filter_dict(filt_code)
     return deltas,part_modes,filter_action

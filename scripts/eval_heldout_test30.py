@@ -25,7 +25,7 @@ from vvcrl.config import (
     W, H, FB, CTU, QG_SIZE, QG_NY, QG_NX, QG_N, RATES,
     D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS, D7_PBG_BINS, D7_PROI_BINS,
     D8_ROI_LO_BINS, D8_BG_LO_BINS, D8_BG_HI_BINS, D8_PROI_LO_BINS, D8_PBG_HI_BINS, D8_FILT_BINS, D8_FILT_NAMES,
-    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_pergop, d8_action_bins, d8_filter_bins_pair, d8_uses_partition, d8_uses_filter,
+    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_d8_wm_v3, is_pergop, d8_action_bins, d8_filter_bins_pair, d8_uses_partition, d8_uses_filter,
     Profile, RewardConfig, VALIDATION_SELECTION,
     atomic_json, canonical, digest, resolve_reward_config,
 )
@@ -555,12 +555,13 @@ def _eval_worker_batch(batch_spec):
                                 gop_actions = out['actions']
                                 fa = tuple(int(v) for v in gop_actions.tolist())
                                 part_fa.append((pbg_bins[fa[4]], proi_bins[fa[3]]))
-                                filt_fa.append((f_lo_bins[fa[5]], f_hi_bins[fa[6]]))
+                                f_lo_log = f_hi_bins[fa[6]] if is_d8_wm_v3(state_version) else f_lo_bins[fa[5]]
+                                filt_fa.append((f_lo_log, f_hi_bins[fa[6]]))
                                 qp_fa.append((roi_bins[fa[0]], bg_lo_bins[fa[1]], bg_hi_bins[fa[2]]))
                                 key_a = (
                                     f'r={roi_bins[fa[0]]},bl={bg_lo_bins[fa[1]]},bh={bg_hi_bins[fa[2]]},'
                                     f'pr={proi_bins[fa[3]]},pb={pbg_bins[fa[4]]},'
-                                    f'fl={D8_FILT_NAMES[f_lo_bins[fa[5]]]},fh={D8_FILT_NAMES[f_hi_bins[fa[6]]]}'
+                                    f'fl={D8_FILT_NAMES[f_lo_log]},fh={D8_FILT_NAMES[f_hi_bins[fa[6]]]}'
                                 )
                                 action_counts[key_a] = action_counts.get(key_a, 0) + 1
                                 t_action_counts.setdefault('GOP', {})
@@ -652,8 +653,10 @@ def _eval_worker_batch(batch_spec):
                 }
                 if part_fa:
                     pa = np.asarray(part_fa, np.int64)
-                    pbg_bins = D8_PBG_HI_BINS if (state_version is not None and is_d8(state_version)) else D7_PBG_BINS
-                    proi_bins = D8_PROI_LO_BINS if (state_version is not None and is_d8(state_version)) else D7_PROI_BINS
+                    if state_version is not None and is_d8(state_version):
+                        _, _, _, proi_bins, pbg_bins, _ = d8_action_bins(state_version)
+                    else:
+                        pbg_bins, proi_bins = D7_PBG_BINS, D7_PROI_BINS
                     payload['partition_action_diagnostics'] = {
                         'fraction_p_bg_on': float(np.mean(pa[:, 0] > 0)),
                         'fraction_p_roi_on': float(np.mean(pa[:, 1] > 0)),
