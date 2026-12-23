@@ -490,8 +490,8 @@ def joint_mpc_evaluate(
 
     if rd_lagrangian:
         if calibrated_v3_rd:
-            lam_bd = (0.022 * torch.exp(-0.50 * g[:, 0])).clamp(0.018, 0.032).unsqueeze(1)
-            c_end_eff = c_end - 1.5
+            lam_bd = (0.014 * torch.exp(-0.50 * g[:, 0])).clamp(0.010, 0.024).unsqueeze(1)
+            c_end_eff = c_end - 1.0
         elif relaxed_budget_margin:
             lam_bd = (0.010 * torch.exp(-0.75 * g[:, 0])).clamp(0.005, 0.020).unsqueeze(1)
             c_end_eff = c_end - 0.5

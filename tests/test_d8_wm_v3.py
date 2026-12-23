@@ -1,17 +1,18 @@
-"""Unit tests for WM-v3 (D8_WM_V3_STATE = 'd8-wm-mpc-v3-pergop-3act-v1').
+"""Unit tests for WM-v3b (D8_WM_V3_STATE = 'd8-wm-mpc-v3-pergop-3act-v1').
 
 Verifies:
-1. State registration, 720 joint actions, Upd-0 neutral parity, and zero changes
-   to legacy D8_WM_CS_STATE and D8_WM_V2OPT_STATE.
+1. State registration, 360 joint actions (p_bg locked to 0, p_roi in (0, 1)),
+   Upd-0 neutral parity, and zero changes to legacy D8_WM_CS_STATE and
+   D8_WM_V2OPT_STATE.
 2. Unified T0..T5 per-GOP filter decoding (f_hi applied on every temporal layer).
-3. Physics-coupled BG partition gate (p_bg=1 active iff d_bg_hi >= 3, bg_thresh=0.15
-   protects [0.15, 0.35) Guard Band).
-4. Calibrated WM-v3 MPC (lam_bd in [0.018, 0.032], c_end_eff = c_end - 1.5, beta=0.70)
-   suppresses bg_hi=0 waste while preserving roi_lo=-3/-4 and proi_lo=1.
+3. Partition semantics on WM-v3b (p_bg=0 always on T3..T5; p_roi=1 unlocks ROI
+   on T0..T2 ref).
+4. Calibrated WM-v3b MPC (lam_bd in [0.010, 0.024], c_end_eff = c_end - 1.0,
+   beta=0.50) balances ROI investment against background savings while keeping
+   a tighter cap margin than v2Opt-b (c_end - 0.5).
 5. Exact numerical parity (<1e-5) of vectorized ImportanceNetV2QG64.predict_yuv_batch
-   and StateBuilder _pool_qg64 vs single-frame predict_yuv and pool (including edge
-   cases: prev_y=None, luma-only frames, random full I420 clips).
-6. End-to-end synthetic WorldModelLearner update + save/resume parity (mlp_wd=2e-2,
+   and StateBuilder _pool_qg64 vs single-frame predict_yuv and pool.
+6. End-to-end synthetic WorldModelLearner update + save/resume parity (mlp_wd=1e-2,
    Cosine LR, GOP-0 16.5% rate-save stripping, rollout_u_r2).
 """
 import tempfile
@@ -85,14 +86,16 @@ class TestD8WMV3(unittest.TestCase):
             D8_V3_PBG_HI_BINS,
             D8_FILT_BINS,
         ))
-        self.assertEqual(D8_V3_PBG_HI_BINS, (0, 1))
+        self.assertEqual(D8_V3_PBG_HI_BINS, (0,))
         self.assertEqual(d8_filter_bins_pair(D8_WM_V3_STATE), ((0,), D8_FILT_BINS))
         # Legacy CS and V2Opt retain p_bg=(0, 2)
         self.assertEqual(d8_action_bins(D8_WM_CS_STATE)[4], D8_PBG_HI_BINS)
         self.assertEqual(d8_action_bins(D8_WM_V2OPT_STATE)[4], D8_PBG_HI_BINS)
 
         m_v3 = ActorCritic(D8_WM_V3_STATE)
-        self.assertEqual(m_v3._wm_joint_table.shape, (720, 7))
+        self.assertEqual(m_v3._wm_joint_table.shape, (360, 7))
+        self.assertAlmostEqual(D8_WM_V3_UNCERTAINTY_BETA, 0.50, places=8)
+        self.assertAlmostEqual(D8_WM_V3_MLP_WEIGHT_DECAY, 1e-2, places=8)
         # Update-0 deterministic neutral parity
         x = torch.zeros((1, 9, QG_NY, QG_NX), dtype=torch.float32)
         g = torch.zeros((1, 23), dtype=torch.float32)
@@ -121,25 +124,18 @@ class TestD8WMV3(unittest.TestCase):
         p_imp = np.full((QG_NY, QG_NX), 0.20, dtype=np.float32)
         p_imp[0, :4] = 0.05   # pure background (< 0.15)
         p_imp[2, :4] = 0.80   # ROI (>= 0.35)
-        # p_bg index 1 -> value 1 (soft TT prune)
-        # Case A: d_bg_hi = 0 (index 0) -> physics gate disables p_bg
-        a_no_qp = np.array([4, 0, 0, 0, 1, 0, 0], dtype=np.int64)
-        _, pm_no_qp, _ = d8_frame_controls(a_no_qp, p_imp, temporal_layer=3, reference=False, state_version=D8_WM_V3_STATE)
-        self.assertTrue(np.all(pm_no_qp == 0))
-        # Case B: d_bg_hi = 3 (index 1) -> p_bg=1 activates ONLY on p_imp < 0.15
-        a_with_qp = np.array([4, 0, 1, 0, 1, 0, 0], dtype=np.int64)
-        _, pm_qp, _ = d8_frame_controls(a_with_qp, p_imp, temporal_layer=3, reference=False, state_version=D8_WM_V3_STATE)
-        pm_2d = pm_qp.reshape(QG_NY, QG_NX)
-        self.assertTrue(np.all(pm_2d[0, :4] == 1))
-        self.assertTrue(np.all(pm_2d[0, 4:] == 0))   # 0.20 protected by Guard Band [0.15, 0.35)
-        self.assertTrue(np.all(pm_2d[2, :4] == 0))   # ROI untouched on hi tier
+        # In WM-v3b, p_bg is locked to (0,) -> T3..T5 partition modes are always 0
+        a_hi = np.array([4, 0, 1, 0, 0, 0, 0], dtype=np.int64)
+        _, pm_hi, _ = d8_frame_controls(a_hi, p_imp, temporal_layer=3, reference=False, state_version=D8_WM_V3_STATE)
+        self.assertTrue(np.all(pm_hi == 0))
         self.assertEqual(D8_V3_BG_THRESH, 0.15)
-        # Case C: lo tier (T0..T2 ref) p_roi=1 still unlocks ROI cleanly
+        # lo tier (T0..T2 ref): p_roi=1 still unlocks ROI cleanly (-1) while leaving BG untouched (0)
         a_roi = np.array([1, 2, 1, 1, 0, 0, 0], dtype=np.int64)
         _, pm_lo, _ = d8_frame_controls(a_roi, p_imp, temporal_layer=1, reference=True, state_version=D8_WM_V3_STATE)
         pm_lo_2d = pm_lo.reshape(QG_NY, QG_NX)
         self.assertTrue(np.all(pm_lo_2d[2, :4] == -1))
         self.assertTrue(np.all(pm_lo_2d[0, :4] == 0))
+        self.assertTrue(np.all(pm_lo_2d[0, 4:] == 0))
 
     def test_calibrated_v3_mpc_prefers_bg_saving_over_bg_zero(self):
         class _StubMember:
@@ -156,9 +152,9 @@ class TestD8WMV3(unittest.TestCase):
         prior = torch.zeros(3, dtype=torch.float32)
         x = torch.zeros((1, 9, QG_NY, QG_NX), dtype=torch.float32)
         # Action 0: bg_hi=0 (baseline du=0, dr=0)
-        # Action 1: bg_hi=6 (saves 1.0% bit, costs 0.015 AP -> ratio 0.015 < lam_lo 0.018)
-        # Action 2: roi_lo=-3 (spends 1.0% bit, gains 0.038 AP -> ratio 0.038 > lam_hi 0.032)
-        ens = [_StubMember([0.0, -1.0, +1.0], [0.0, -0.015, +0.038])]
+        # Action 1: bg_hi=6 (saves 1.0% bit, costs 0.008 AP -> ratio 0.008 < lam_lo 0.010)
+        # Action 2: roi_lo=-3 (spends 1.0% bit, gains 0.038 AP -> ratio 0.038 > lam_hi 0.024)
+        ens = [_StubMember([0.0, -1.0, +1.0], [0.0, -0.008, +0.038])]
         for log_r in (np.log(50 / 120), np.log(120 / 120), np.log(200 / 120)):
             g = torch.zeros((1, 23), dtype=torch.float32)
             g[0, 0] = float(log_r)
@@ -174,11 +170,11 @@ class TestD8WMV3(unittest.TestCase):
             # Both bg_hi=6 (action 1) and roi_lo=-3 (action 2) MUST beat baseline 0 across ALL rates 50k..200k!
             self.assertGreater(float(q_v3[0, 1]), float(q_v3[0, 0]), f'bg_hi=6 lost to 0 at log_r={log_r}')
             self.assertGreater(float(q_v3[0, 2]), float(q_v3[0, 0]), f'roi_lo=-3 lost to 0 at log_r={log_r}')
-        # Verify strict margin c_end - 1.5 (100.5%) penalizes overspend vs v2opt-b (101.5%)
-        ens_over = [_StubMember([0.0, 2.0, 0.0], [0.0, 0.05, 0.0], u0_val=11.6)]
+        # Verify strict margin c_end - 1.0 (101.0%) penalizes overspend vs v2opt-b (c_end - 0.5 = 101.5%)
+        ens_over = [_StubMember([0.0, 2.5, 0.0], [0.0, 0.05, 0.0], u0_val=11.6)]
         g_last = torch.zeros((1, 23), dtype=torch.float32)
         g_last[0, 1] = 7.0 / 8.0
-        g_last[0, 3] = 0.874  # 87.4 + 11.6 = 99.0% base; +2.0% = 101.0% (between 100.5% and 101.5%)
+        g_last[0, 3] = 0.874  # 87.4 + 11.6 = 99.0% base; +2.5% = 101.5% (above 101.0% v3b cap, at 101.5% v2opt-b cap)
         g_last[0, 14] = 0.10
         _, _, q_v2_last, _, _ = joint_mpc_evaluate(
             ens_over, x, g_last, 1.0, prior,
