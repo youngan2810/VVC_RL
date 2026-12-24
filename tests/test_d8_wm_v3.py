@@ -39,6 +39,9 @@ from vvcrl.config import (
     D8_WM_V2OPT_LR_MIN_MULT,
     D8_WM_V2OPT_STATE,
     D8_WM_V3_MLP_WEIGHT_DECAY,
+    D8_WM_V3_ILF_STATE,
+    D8_WM_V3_PART_STATE,
+    D8_WM_V3_QPILF_STATE,
     D8_WM_V3_STATE,
     D8_WM_V3_UNCERTAINTY_BETA,
     FB,
@@ -50,6 +53,9 @@ from vvcrl.config import (
     W,
     d8_action_bins,
     d8_filter_bins_pair,
+    d8_uses_filter,
+    d8_uses_partition,
+    is_d8_wm_cs,
     is_d8_wm_v2opt,
     is_d8_wm_v2opt_or_v3,
     is_d8_wm_v3,
@@ -57,6 +63,7 @@ from vvcrl.config import (
 from vvcrl.controls import d8_frame_controls
 from vvcrl.importance import ImportanceNetV2QG64, luma_local_activity_qg64
 from vvcrl.model import ActorCritic
+from vvcrl.ppo import residual_mechanics_ok
 from vvcrl.state import StateBuilder, _pool_qg64, pool
 from vvcrl.world_model import joint_mpc_evaluate, make_learner, wm_v2opt_lr_mult
 
@@ -284,6 +291,102 @@ class TestD8WMV3(unittest.TestCase):
         l_res.load_extra_state_dict(extra)
         self.assertEqual(l_res.update_count, 1)
         self.assertEqual(len(l_res.buffer), n)
+
+    def test_v3_ablation_states_part_ilf_qpilf(self):
+        specs = (
+            (D8_WM_V3_PART_STATE, 2, True, False, ((0,), (0,))),
+            (D8_WM_V3_ILF_STATE, 3, False, True, ((0,), D8_FILT_BINS)),
+            (D8_WM_V3_QPILF_STATE, 180, False, True, ((0,), D8_FILT_BINS)),
+        )
+        p_imp = np.full((QG_NY, QG_NX), 0.10, dtype=np.float32)
+        p_imp[2, :4] = 0.80  # ROI >= 0.35
+
+        for sv, exp_n, exp_part, exp_filt, exp_fp in specs:
+            self.assertTrue(is_d8_wm_v3(sv))
+            self.assertTrue(is_d8_wm_cs(sv))
+            self.assertTrue(is_d8_wm_v2opt_or_v3(sv))
+            self.assertFalse(is_d8_wm_v2opt(sv))
+            self.assertEqual(d8_uses_partition(sv), exp_part)
+            self.assertEqual(d8_uses_filter(sv), exp_filt)
+            self.assertEqual(d8_filter_bins_pair(sv), exp_fp)
+
+            torch.manual_seed(101)
+            m = ActorCritic(sv)
+            self.assertEqual(m._wm_joint_table.shape, (exp_n, 7))
+
+            # Update-0 neutral Cold-Start parity
+            x0 = torch.zeros((1, 9, QG_NY, QG_NX), dtype=torch.float32)
+            g0 = torch.zeros((1, 23), dtype=torch.float32)
+            out0 = m.act(x0[0], g0[0], deterministic=True)
+            d0, pm0, fa0 = d8_frame_controls(out0['actions'], x0[0, 0], temporal_layer=0, reference=True, state_version=sv)
+            self.assertTrue(np.all(d0 == 0))
+            self.assertTrue(np.all(pm0 == 0))
+            self.assertEqual(fa0, {'alf_disable': 0, 'sao_mode': 0})
+
+            # Active control decoding check
+            if sv == D8_WM_V3_PART_STATE:
+                act = np.array([0, 0, 0, 1, 0, 0, 0], dtype=np.int64)
+                d, pm, fa = d8_frame_controls(act, p_imp, temporal_layer=1, reference=True, state_version=sv)
+                self.assertTrue(np.all(d == 0))
+                pm_2d = pm.reshape(QG_NY, QG_NX)
+                self.assertTrue(np.all(pm_2d[2, :4] == -1))
+                self.assertTrue(np.all(pm_2d[0, :] == 0))
+                self.assertEqual(fa, {'alf_disable': 0, 'sao_mode': 0})
+            elif sv == D8_WM_V3_ILF_STATE:
+                for fh_idx, exp_fa in ((1, {'alf_disable': 1, 'sao_mode': 0}), (2, {'alf_disable': 1, 'sao_mode': 2})):
+                    act = np.array([0, 0, 0, 0, 0, 0, fh_idx], dtype=np.int64)
+                    for t in range(6):
+                        d, pm, fa = d8_frame_controls(act, p_imp, temporal_layer=t, reference=(t <= 2), state_version=sv)
+                        self.assertTrue(np.all(d == 0))
+                        self.assertTrue(np.all(pm == 0))
+                        self.assertEqual(fa, exp_fa)
+            else:  # D8_WM_V3_QPILF_STATE: roi_lo=-4 (idx 0), bg_lo=4 (idx 2), bg_hi=3 (idx 1), filt_hi=1
+                act = np.array([0, 2, 1, 0, 0, 0, 1], dtype=np.int64)
+                for t in range(6):
+                    d, pm, fa = d8_frame_controls(act, p_imp, temporal_layer=t, reference=(t <= 2), state_version=sv)
+                    self.assertTrue(np.any(d != 0))
+                    self.assertTrue(np.all(pm == 0))
+                    self.assertEqual(fa, {'alf_disable': 1, 'sao_mode': 0})
+
+            # Synthetic update + residual_mechanics_ok + save/load round-trip parity
+            learner = make_learner(m)
+            mlp_pg = [pg for pg in learner.optimizer.param_groups if pg['name'] == 'wm_mlp'][0]
+            self.assertAlmostEqual(mlp_pg['weight_decay'], D8_WM_V3_MLP_WEIGHT_DECAY, places=8)
+            n = 8
+            rng = np.random.default_rng(31)
+            xs = rng.normal(0.0, 1.0, size=(n, 9, QG_NY, QG_NX)).astype(np.float32)
+            xs[:, 0] = np.clip(xs[:, 0] * 0.2 + 0.3, 0.0, 1.0)
+            xs[:, 6] = 1.0
+            gs = np.zeros((n, 23), dtype=np.float32)
+            gs[:, 1] = np.arange(n, dtype=np.float32) / float(n)
+            gs[:, 3] = np.linspace(0.0, 0.85, n, dtype=np.float32)
+            gs[:, 14] = 0.10
+            acts = np.zeros((n, 7), dtype=np.int64)
+            with torch.no_grad():
+                ev = m.evaluate(torch.from_numpy(xs), torch.from_numpy(gs), torch.from_numpy(acts))
+                lps = ev['log_prob'].numpy()
+                vals = ev['value'].numpy()
+            done = np.zeros(n, dtype=bool)
+            done[-1] = True
+            batch = {
+                'x': xs, 'g': gs, 'actions': acts, 'log_prob': lps, 'value': vals,
+                'reward': np.linspace(0.02, 0.08, n, dtype=np.float32), 'done': done,
+                'aux_target': np.full((n, QG_NY, QG_NX), 0.5, dtype=np.float32),
+                'aux_weight': np.ones((n, QG_NY, QG_NX), dtype=np.float32),
+            }
+            stats = learner.update(batch)
+            self.assertGreater(stats['actor_head_change'], 0.0, sv)
+            self.assertGreater(stats['policy_head_gradient_norm'], 0.0, sv)
+            self.assertTrue(residual_mechanics_ok(m, stats), f'residual_mechanics_ok failed for {sv}')
+
+            # Round-trip reload parity
+            extra = learner.extra_state_dict()
+            m2 = ActorCritic(sv)
+            m2.load_state_dict(m.state_dict())
+            l2 = make_learner(m2)
+            l2.load_extra_state_dict(extra)
+            self.assertEqual(l2.update_count, 1)
+            self.assertEqual(len(l2.buffer), n)
 
 
 if __name__ == '__main__':

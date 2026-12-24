@@ -65,11 +65,15 @@ D8_SAC_CS_STATE='d8-sac-cs-pergop-3act-v1'
 D8_WM_CS_STATE='d8-wm-mpc-cs-pergop-3act-v1'
 D8_WM_V2OPT_STATE='d8-wm-mpc-v2opt-pergop-3act-v1'
 D8_WM_V3_STATE='d8-wm-mpc-v3-pergop-3act-v1'
+D8_WM_V3_PART_STATE='d8-wm-mpc-v3-part-v1'
+D8_WM_V3_ILF_STATE='d8-wm-mpc-v3-ilf-v1'
+D8_WM_V3_QPILF_STATE='d8-wm-mpc-v3-qpilf-v1'
+D8_WM_V3_FAMILY=(D8_WM_V3_STATE,D8_WM_V3_PART_STATE,D8_WM_V3_ILF_STATE,D8_WM_V3_QPILF_STATE)
 D8_WM_CS_QP_STATE='d8-wm-mpc-cs-qp-v1'
 D8_WM_CS_QPPART_STATE='d8-wm-mpc-cs-qppart-v1'
 D8_SAC_FAMILY=(D8_SAC_STATE,D8_SAC_CS_STATE)
-D8_WM_FAMILY=(D8_WM_STATE,D8_WM2_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,D8_WM_V3_STATE,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
-D8_CS_FAMILY=(D8_PPO_CS_STATE,D8_SAC_CS_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,D8_WM_V3_STATE,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+D8_WM_FAMILY=(D8_WM_STATE,D8_WM2_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+D8_CS_FAMILY=(D8_PPO_CS_STATE,D8_SAC_CS_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
 D8_FAMILY=(D8_STATE,D8_PPO_CS_STATE,*D8_SAC_FAMILY,*D8_WM_FAMILY)
 D5_FAMILY=(D5_STATE,D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
 D51_FAMILY=(D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
@@ -82,6 +86,7 @@ STATE_SHAPES={LEGACY_STATE:(8,15),FEEDBACK_STATE:(11,18),
               D5_STATE:(9,23),D51_STATE:(9,23),D51B_STATE:(9,23),D7_STATE:(9,23),D8_STATE:(9,23),
               D8_SAC_STATE:(9,23),D8_WM_STATE:(9,23),D8_WM2_STATE:(9,23),
               D8_PPO_CS_STATE:(9,23),D8_SAC_CS_STATE:(9,23),D8_WM_CS_STATE:(9,23),D8_WM_V2OPT_STATE:(9,23),D8_WM_V3_STATE:(9,23),
+              D8_WM_V3_PART_STATE:(9,23),D8_WM_V3_ILF_STATE:(9,23),D8_WM_V3_QPILF_STATE:(9,23),
               D8_WM_CS_QP_STATE:(9,23),D8_WM_CS_QPPART_STATE:(9,23)}
 BUDGET_VALUE_SCALE=100.
 D5_RATE_SAVE_COEF=0.08
@@ -165,19 +170,25 @@ def is_d8(version):return version in D8_FAMILY
 def is_d8_sac(version):return version in D8_SAC_FAMILY
 def is_d8_wm(version):return version in D8_WM_FAMILY
 def is_d8_wm2(version):return version==D8_WM2_STATE
-def is_d8_wm_cs(version):return version in (D8_WM_CS_STATE,D8_WM_V2OPT_STATE,D8_WM_V3_STATE,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+def is_d8_wm_cs(version):return version in (D8_WM_CS_STATE,D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
 def is_d8_wm_v2opt(version):return version==D8_WM_V2OPT_STATE
-def is_d8_wm_v3(version):return version==D8_WM_V3_STATE
-def is_d8_wm_v2opt_or_v3(version):return version in (D8_WM_V2OPT_STATE,D8_WM_V3_STATE)
+def is_d8_wm_v3(version):return version in D8_WM_V3_FAMILY
+def is_d8_wm_v2opt_or_v3(version):return version in (D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY)
 def is_d8_cs(version):return version in D8_CS_FAMILY
 def is_pergop(version):return version in D8_FAMILY
-def d8_uses_partition(version):return is_d8(version) and version!=D8_WM_CS_QP_STATE
-def d8_uses_filter(version):return is_d8(version) and version not in (D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+def d8_uses_partition(version):return is_d8(version) and version not in (D8_WM_CS_QP_STATE,D8_WM_V3_ILF_STATE,D8_WM_V3_QPILF_STATE)
+def d8_uses_filter(version):return is_d8(version) and version not in (D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE,D8_WM_V3_PART_STATE)
 def d8_action_bins(version=D8_STATE):
     if version==D8_WM_CS_QP_STATE:
         return (D8_CS_ROI_LO_BINS,D8_CS_BG_LO_BINS,D8_CS_BG_HI_BINS,(0,),(0,),(0,))
     if version==D8_WM_CS_QPPART_STATE:
         return (D8_CS_ROI_LO_BINS,D8_CS_BG_LO_BINS,D8_CS_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,(0,))
+    if version==D8_WM_V3_PART_STATE:
+        return ((0,),(0,),(0,),D8_PROI_LO_BINS,D8_V3_PBG_HI_BINS,(0,))
+    if version==D8_WM_V3_ILF_STATE:
+        return ((0,),(0,),(0,),(0,),(0,),D8_FILT_BINS)
+    if version==D8_WM_V3_QPILF_STATE:
+        return (D8_CS_ROI_LO_BINS,D8_CS_BG_LO_BINS,D8_CS_BG_HI_BINS,(0,),(0,),D8_FILT_BINS)
     if version==D8_WM_V3_STATE:
         return (D8_CS_ROI_LO_BINS,D8_CS_BG_LO_BINS,D8_CS_BG_HI_BINS,D8_PROI_LO_BINS,D8_V3_PBG_HI_BINS,D8_FILT_BINS)
     if is_d8_cs(version):
@@ -185,7 +196,9 @@ def d8_action_bins(version=D8_STATE):
     return (D8_ROI_LO_BINS,D8_BG_LO_BINS,D8_BG_HI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS)
 def d8_filter_bins_pair(version=D8_STATE):
     """Return (filt_lo_bins, filt_hi_bins) allowing asymmetric reference-frame protection or unified GOP filter."""
-    if version in (D8_WM_V2OPT_STATE,D8_WM_V3_STATE):
+    if not d8_uses_filter(version):
+        return ((0,),(0,))
+    if version==D8_WM_V2OPT_STATE or is_d8_wm_v3(version):
         return ((0,),D8_FILT_BINS)
     filt_bins=d8_action_bins(version)[5]
     return (filt_bins,filt_bins)
