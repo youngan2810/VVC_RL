@@ -135,6 +135,27 @@ COMPONENT_SPECS = {
         'p_bg': 2,
         'p_roi': 0,
     },
+    'depquant_off': {
+        'label': 'DepQuant=0',
+        'group': 'transform',
+        'mode': 'cli',
+        'qpa': 1,
+        'extra_additional': ('DepQuant=0',),
+    },
+    'transform_new_off': {
+        'label': 'LFNST=0 + MTSImplicit=0',
+        'group': 'transform',
+        'mode': 'cli',
+        'qpa': 1,
+        'extra_additional': ('LFNST=0', 'MTSImplicit=0'),
+    },
+    'chroma_cc_off': {
+        'label': 'JointCbCr=0 + CCLM=0',
+        'group': 'transform',
+        'mode': 'cli',
+        'qpa': 1,
+        'extra_additional': ('JointCbCr=0', 'LMChroma=0'),
+    },
 }
 
 BATCH_PRESETS = {
@@ -155,6 +176,12 @@ BATCH_PRESETS = {
         'inter_complex_off',
         'intra_new_off',
         'bg_mtt_prune',
+    ),
+    'batch3': (
+        'anchor_qpa',
+        'depquant_off',
+        'transform_new_off',
+        'chroma_cc_off',
     ),
     'all': tuple(COMPONENT_SPECS.keys()),
 }

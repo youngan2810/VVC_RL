@@ -35,15 +35,19 @@ def _parse_additional(cmd):
 
 class TestVvcComponents(unittest.TestCase):
     def test_component_specs_and_batches(self):
-        self.assertEqual(len(COMPONENT_SPECS), 13)
+        self.assertEqual(len(COMPONENT_SPECS), 16)
         self.assertIn('anchor_qpa', COMPONENT_SPECS)
         self.assertEqual(BATCH_PRESETS['batch1'][0], 'anchor_qpa')
         self.assertEqual(BATCH_PRESETS['batch2'][0], 'anchor_qpa')
-        union = set(BATCH_PRESETS['batch1']) | set(BATCH_PRESETS['batch2'])
+        self.assertEqual(BATCH_PRESETS['batch3'][0], 'anchor_qpa')
+        b1, b2, b3 = set(BATCH_PRESETS['batch1']), set(BATCH_PRESETS['batch2']), set(BATCH_PRESETS['batch3'])
+        union = b1 | b2 | b3
         self.assertEqual(union, set(COMPONENT_SPECS.keys()))
         self.assertEqual(set(BATCH_PRESETS['all']), set(COMPONENT_SPECS.keys()))
-        # Overlap between batch1 and batch2 is strictly anchor_qpa
-        self.assertEqual(set(BATCH_PRESETS['batch1']) & set(BATCH_PRESETS['batch2']), {'anchor_qpa'})
+        # Overlap between any two batches is strictly anchor_qpa
+        self.assertEqual(b1 & b2, {'anchor_qpa'})
+        self.assertEqual(b1 & b3, {'anchor_qpa'})
+        self.assertEqual(b2 & b3, {'anchor_qpa'})
 
         prof = Profile(frames=256)
         for name, spec in COMPONENT_SPECS.items():
@@ -65,6 +69,14 @@ class TestVvcComponents(unittest.TestCase):
                 self.assertEqual(add.get('SAO'), '0')
                 self.assertEqual(add.get('ALF'), '0')
                 self.assertEqual(add.get('CCALF'), '0')
+            elif name == 'depquant_off':
+                self.assertEqual(add.get('DepQuant'), '0')
+            elif name == 'transform_new_off':
+                self.assertEqual(add.get('LFNST'), '0')
+                self.assertEqual(add.get('MTSImplicit'), '0')
+            elif name == 'chroma_cc_off':
+                self.assertEqual(add.get('JointCbCr'), '0')
+                self.assertEqual(add.get('LMChroma'), '0')
 
         # Duplicate key must raise
         bad_spec = {'qpa': 1, 'extra_additional': ('GOPSize=16',)}
@@ -76,7 +88,7 @@ class TestVvcComponents(unittest.TestCase):
         env = _clean_env()
         prof = Profile(frames=32).validate()
         cli_methods = [k for k, v in COMPONENT_SPECS.items() if v['mode'] == 'cli']
-        self.assertEqual(len(cli_methods), 12)
+        self.assertEqual(len(cli_methods), 15)
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             yuv = _make_synthetic_textured_yuv(tdir / 'synth_32.yuv', frames=32)
