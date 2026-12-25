@@ -4,7 +4,7 @@ import itertools,json,time,uuid,math,sys
 import numpy as np
 import torch
 from .config import (Profile,PPOConfig,RewardConfig,RATES,atomic_json,digest,LEGACY_STATE,CHECKPOINT_SCHEMA,
-                     D_STATES,D5_STATE,D51_STATE,is_d51,resolve_ppo_config,resolve_reward_config)
+                     D_STATES,D5_STATE,D51_STATE,is_d51,is_d8_v4,resolve_ppo_config,resolve_reward_config)
 from .locked.data import VideoCatalog
 from .model import ActorCritic,model_hash,state_dict_hash
 from .ppo import PPO,policy_state_diagnostics
@@ -195,7 +195,8 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
             if time.monotonic()>deadline-900:break
             validation+=collect(specs(val_items[j:j+2],'val',val_snapshot,f'val_update{iteration:06}_batch{j:03}'))
         if model_hash(model)!=before:raise ValueError('Validation changed model')
-        report=(rd_validation_summary if rd_selection else validation_summary)(validation,val_items,reward_config)
+        bal_rd=rd_selection and is_d8_v4(state_version)
+        report=(rd_validation_summary(validation,val_items,reward_config,balanced=bal_rd) if rd_selection else validation_summary(validation,val_items,reward_config))
         score=report['macro_delta_quality']
         val_batch=load_batches(validation,expected_split='val',state_version=state_version,reward_config=reward_config,reward_scale=ppo_config.reward_scale,expected_model=before) if validation else None
         report.update(model_unchanged=True,model_sha256=before,rollout_diagnostics=rollout_summary(validation),
@@ -214,8 +215,8 @@ def mini_train(root,output,preflight,toolchain,input_root,tools,*,updates=10,val
             prior_best=max([0.]+[r['macro_delta_utility'] for r in previous if r.get('eligible_utility_checkpoint')])
             if report['macro_delta_utility']>prior_best:
                 save_checkpoint(output/'checkpoints/best_utility.pt',model,ppo,prices,iteration,episodes,bind,best,seed)
-        if rd_selection and better_rd_checkpoint(report,best):
-            best={**report['bd_ap50_95'],'iteration':iteration}
+        if rd_selection and better_rd_checkpoint(report,best,balanced=bal_rd):
+            best={**(report['bd_balanced'] if bal_rd else report['bd_ap50_95']),'iteration':iteration}
             save_checkpoint(output/'checkpoints/best_validation.pt',model,ppo,prices,iteration,episodes,bind,best,seed)
         elif not rd_selection and report['eligible_checkpoint'] and score>best:
             best=score;save_checkpoint(output/'checkpoints/best_validation.pt',model,ppo,prices,iteration,episodes,bind,best,seed)

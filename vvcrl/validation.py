@@ -1,6 +1,6 @@
 """Useful-learning diagnostics use the same cap as the training objective."""
 import numpy as np
-from .config import DELTAS,D5_DELTAS,RewardConfig
+from .config import DELTAS,D5_DELTAS,D8_V4_DELTAS,RewardConfig
 from .reward import strict_bitrate_cap
 
 def validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
@@ -37,7 +37,7 @@ def validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
 def rollout_summary(rows):
     if not rows:return {'clips':0}
     results=[x['result'] for x in rows]
-    bins=D5_DELTAS if any(r.get('action_grid')==64 for r in results) else DELTAS
+    bins=D8_V4_DELTAS if any(('-6' in r.get('requested_action_distribution',{}) or '-5' in r.get('requested_action_distribution',{})) for r in results) else (D5_DELTAS if any(r.get('action_grid')==64 for r in results) else DELTAS)
     out={'clips':len(rows),'mean_task_gain':float(np.mean([r['clip_objective']['task_component'] for r in results])),
         'mean_bitrate_component':float(np.mean([r['clip_objective']['bit_component'] for r in results])),
         'mean_raw_return':float(np.mean([r['raw_return'] for r in results])),
@@ -66,10 +66,12 @@ def rollout_summary(rows):
             'joint_filter_fractions':{k:float(np.mean([d['joint_filter_fractions'][k] for d in f_diags])) for k in f_diags[0]['joint_filter_fractions']},
             'mean_qp_bins':{k:float(np.mean([d['mean_qp_bins'][k] for d in f_diags])) for k in f_diags[0]['mean_qp_bins']},
         }
+        if 'gamma_fractions' in f_diags[0]:
+            out['filter_action_summary']['gamma_fractions']={k:float(np.mean([d['gamma_fractions'][k] for d in f_diags])) for k in f_diags[0]['gamma_fractions']}
     return out
 
 
-def rd_validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
+def rd_validation_summary(rows,expected_pairs,reward_config=RewardConfig(),*,balanced=False):
     """Select on pooled real-label RD curves; teacher metrics remain diagnostics.
 
     AP pools confidence-ranked predictions across four videos at each rate.
@@ -120,11 +122,32 @@ def rd_validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
     for metric,key in (('ap50','bd_ap50'),('ap50_95','bd_ap50_95')):
         report[key]=bd_metrics([(p['qpa']['actual_kbps'],p['qpa'][metric]) for p in report['rd_curves']],
                                [(p['ppo']['actual_kbps'],p['ppo'][metric]) for p in report['rd_curves']])
-    primary=report['bd_ap50_95'];rate,quality=primary['bd_rate_percent'],primary['bd_ap_pp']
-    valid=rate is not None and quality is not None and np.isfinite([rate,quality]).all()
-    report['eligible_checkpoint']=bool(report['feasible'] and valid and rate< -1e-9 and quality>1e-9)
-    report['selection_reason']=('bitrate_cap_failed' if not report['feasible'] else
-        'undefined_rd_overlap' if not valid else 'improving_rd' if report['eligible_checkpoint'] else 'no_joint_rd_improvement')
+    if balanced:
+        m50=report['bd_ap50'];m95=report['bd_ap50_95']
+        r50,q50=m50['bd_rate_percent'],m50['bd_ap_pp']
+        r95,q95=m95['bd_rate_percent'],m95['bd_ap_pp']
+        all_valid=(r50 is not None and q50 is not None and r95 is not None and q95 is not None
+                   and np.isfinite([r50,q50,r95,q95]).all())
+        report['selection_mode']='balanced_ap50_ap50_95'
+        report['bd_balanced']={
+            'bd_rate_percent':float(0.5*(r50+r95)) if all_valid else None,
+            'bd_ap_pp':float(0.5*(q50+q95)) if all_valid else None,
+            'bd_rate_ap50_percent':r50,'bd_rate_ap50_95_percent':r95,
+            'bd_ap50_pp':q50,'bd_ap50_95_pp':q95,
+        }
+        report['eligible_checkpoint']=bool(
+            report['feasible'] and all_valid
+            and r50 < -1e-9 and q50 > 1e-9
+            and r95 < -1e-9 and q95 > 1e-9
+        )
+        report['selection_reason']=('bitrate_cap_failed' if not report['feasible'] else
+            'undefined_rd_overlap' if not all_valid else 'improving_rd' if report['eligible_checkpoint'] else 'no_joint_rd_improvement')
+    else:
+        primary=report['bd_ap50_95'];rate,quality=primary['bd_rate_percent'],primary['bd_ap_pp']
+        valid=rate is not None and quality is not None and np.isfinite([rate,quality]).all()
+        report['eligible_checkpoint']=bool(report['feasible'] and valid and rate< -1e-9 and quality>1e-9)
+        report['selection_reason']=('bitrate_cap_failed' if not report['feasible'] else
+            'undefined_rd_overlap' if not valid else 'improving_rd' if report['eligible_checkpoint'] else 'no_joint_rd_improvement')
     enc_ms=[x['result']['native_encode_ms_per_frame'] for x in rows if (x['result'].get('native_encode_ms_per_frame') or 0)>0]
     if enc_ms:report['mean_native_encode_ms_per_frame']=float(np.mean(enc_ms))
     dt_vals=[(x['result']['native_encode_ms_total']/x['result']['anchor_native_encode_ms_total']-1.0)*100.0
@@ -148,12 +171,14 @@ def rd_validation_summary(rows,expected_pairs,reward_config=RewardConfig()):
             'joint_filter_fractions':{k:float(np.mean([d['joint_filter_fractions'][k] for d in f_diags])) for k in f_diags[0]['joint_filter_fractions']},
             'mean_qp_bins':{k:float(np.mean([d['mean_qp_bins'][k] for d in f_diags])) for k in f_diags[0]['mean_qp_bins']},
         }
+        if 'gamma_fractions' in f_diags[0]:
+            report['filter_action_summary']['gamma_fractions']={k:float(np.mean([d['gamma_fractions'][k] for d in f_diags])) for k in f_diags[0]['gamma_fractions']}
     return report
 
 
-def better_rd_checkpoint(report,best):
+def better_rd_checkpoint(report,best,*,balanced=False):
     if not report['eligible_checkpoint']:return False
-    candidate=report['bd_ap50_95']
+    candidate=report['bd_balanced'] if balanced else report['bd_ap50_95']
     if best is None:return True
     delta=candidate['bd_rate_percent']-best['bd_rate_percent']
     return delta< -1e-9 or (abs(delta)<=1e-9 and candidate['bd_ap_pp']>best['bd_ap_pp']+1e-9)

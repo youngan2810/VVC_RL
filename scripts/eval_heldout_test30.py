@@ -24,8 +24,8 @@ if str(ROOT) not in sys.path:
 from vvcrl.config import (
     W, H, FB, CTU, QG_SIZE, QG_NY, QG_NX, QG_N, RATES,
     D51_ROI_BINS, D51_BG_BINS, D51_GAMMA_BINS, D7_PBG_BINS, D7_PROI_BINS,
-    D8_ROI_LO_BINS, D8_BG_LO_BINS, D8_BG_HI_BINS, D8_PROI_LO_BINS, D8_PBG_HI_BINS, D8_FILT_BINS, D8_FILT_NAMES,
-    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_d8_wm_v3, is_pergop, d8_action_bins, d8_filter_bins_pair, d8_uses_partition, d8_uses_filter,
+    D8_ROI_LO_BINS, D8_BG_LO_BINS, D8_BG_HI_BINS, D8_PROI_LO_BINS, D8_PBG_HI_BINS, D8_FILT_BINS, D8_FILT_NAMES, D8_V4_FILT_NAMES,
+    D51_STATE, D51B_STATE, D7_STATE, D8_STATE, is_d5, is_d51, is_d7, is_d8, is_d8_v4, is_d8_wm_v3, is_pergop, uses_wide_qg64, d8_action_bins, d8_filter_bins_pair, d8_uses_partition, d8_uses_filter,
     Profile, RewardConfig, VALIDATION_SELECTION,
     atomic_json, canonical, digest, resolve_reward_config,
 )
@@ -472,6 +472,7 @@ def _eval_worker_batch(batch_spec):
             part_fa = []
             filt_fa = []
             qp_fa = []
+            gamma_fa = []
             try:
                 if method == 'qpa_off':
                     payload = _eval_qpa_off_clip(
@@ -507,6 +508,7 @@ def _eval_worker_batch(batch_spec):
                     batch_spec['encoder'], source, work_dir, profile, rate,
                     feedback=feedback, action_grid=grid,
                     **({'enable_filter': True} if ((state_version is not None and d8_uses_filter(state_version)) or method == 'fischer_no_ilf') else {}),
+                    **({'wide_delta': True} if (state_version is not None and uses_wide_qg64(state_version)) else {}),
                 )
                 gop_actions = None
                 for k in range(profile.frames):
@@ -554,15 +556,27 @@ def _eval_worker_batch(batch_spec):
                                 out = model.act(x, g, deterministic=True)
                                 gop_actions = out['actions']
                                 fa = tuple(int(v) for v in gop_actions.tolist())
-                                part_fa.append((pbg_bins[fa[4]], proi_bins[fa[3]]))
-                                f_lo_log = f_hi_bins[fa[6]] if is_d8_wm_v3(state_version) else f_lo_bins[fa[5]]
-                                filt_fa.append((f_lo_log, f_hi_bins[fa[6]]))
-                                qp_fa.append((roi_bins[fa[0]], bg_lo_bins[fa[1]], bg_hi_bins[fa[2]]))
-                                key_a = (
-                                    f'r={roi_bins[fa[0]]},bl={bg_lo_bins[fa[1]]},bh={bg_hi_bins[fa[2]]},'
-                                    f'pr={proi_bins[fa[3]]},pb={pbg_bins[fa[4]]},'
-                                    f'fl={D8_FILT_NAMES[f_lo_log]},fh={D8_FILT_NAMES[f_hi_bins[fa[6]]]}'
-                                )
+                                if is_d8_v4(state_version):
+                                    gv = float(proi_bins[fa[3]])
+                                    gamma_fa.append(gv)
+                                    part_fa.append((0, 0))
+                                    f_code = f_hi_bins[fa[6]]
+                                    filt_fa.append((f_code, f_code))
+                                    qp_fa.append((roi_bins[fa[0]], bg_lo_bins[fa[1]], bg_hi_bins[fa[2]]))
+                                    key_a = (
+                                        f'r={roi_bins[fa[0]]},bl={bg_lo_bins[fa[1]]},bh={bg_hi_bins[fa[2]]},'
+                                        f'gm={gv:.2f},f={D8_V4_FILT_NAMES[f_code]}'
+                                    )
+                                else:
+                                    part_fa.append((pbg_bins[fa[4]], proi_bins[fa[3]]))
+                                    f_lo_log = f_hi_bins[fa[6]] if is_d8_wm_v3(state_version) else f_lo_bins[fa[5]]
+                                    filt_fa.append((f_lo_log, f_hi_bins[fa[6]]))
+                                    qp_fa.append((roi_bins[fa[0]], bg_lo_bins[fa[1]], bg_hi_bins[fa[2]]))
+                                    key_a = (
+                                        f'r={roi_bins[fa[0]]},bl={bg_lo_bins[fa[1]]},bh={bg_hi_bins[fa[2]]},'
+                                        f'pr={proi_bins[fa[3]]},pb={pbg_bins[fa[4]]},'
+                                        f'fl={D8_FILT_NAMES[f_lo_log]},fh={D8_FILT_NAMES[f_hi_bins[fa[6]]]}'
+                                    )
                                 action_counts[key_a] = action_counts.get(key_a, 0) + 1
                                 t_action_counts.setdefault('GOP', {})
                                 t_action_counts['GOP'][key_a] = t_action_counts['GOP'].get(key_a, 0) + 1
@@ -653,26 +667,35 @@ def _eval_worker_batch(batch_spec):
                 }
                 if part_fa:
                     pa = np.asarray(part_fa, np.int64)
-                    if state_version is not None and is_d8(state_version):
-                        _, _, _, proi_bins, pbg_bins, _ = d8_action_bins(state_version)
+                    if state_version is not None and is_d8_v4(state_version):
+                        payload['partition_action_diagnostics'] = {
+                            'fraction_p_bg_on': 0.0,
+                            'fraction_p_roi_on': 0.0,
+                            'joint_mode_fractions': {'(0,0)': 1.0},
+                        }
                     else:
-                        pbg_bins, proi_bins = D7_PBG_BINS, D7_PROI_BINS
-                    payload['partition_action_diagnostics'] = {
-                        'fraction_p_bg_on': float(np.mean(pa[:, 0] > 0)),
-                        'fraction_p_roi_on': float(np.mean(pa[:, 1] > 0)),
-                        'joint_mode_fractions': {
-                            f'({b},{r_v})': float(np.mean((pa[:, 0] == b) & (pa[:, 1] == r_v)))
-                            for b in pbg_bins for r_v in proi_bins
-                        },
-                    }
+                        if state_version is not None and is_d8(state_version):
+                            _, _, _, proi_bins, pbg_bins, _ = d8_action_bins(state_version)
+                        else:
+                            pbg_bins, proi_bins = D7_PBG_BINS, D7_PROI_BINS
+                        payload['partition_action_diagnostics'] = {
+                            'fraction_p_bg_on': float(np.mean(pa[:, 0] > 0)),
+                            'fraction_p_roi_on': float(np.mean(pa[:, 1] > 0)),
+                            'joint_mode_fractions': {
+                                f'({b},{r_v})': float(np.mean((pa[:, 0] == b) & (pa[:, 1] == r_v)))
+                                for b in pbg_bins for r_v in proi_bins
+                            },
+                        }
                 if filt_fa:
                     fa_arr = np.asarray(filt_fa, np.int64)
                     q_arr = np.asarray(qp_fa, np.float32)
-                    payload['filter_action_diagnostics'] = {
-                        'filt_lo_fractions': {D8_FILT_NAMES[b]: float(np.mean(fa_arr[:, 0] == b)) for b in D8_FILT_BINS},
-                        'filt_hi_fractions': {D8_FILT_NAMES[b]: float(np.mean(fa_arr[:, 1] == b)) for b in D8_FILT_BINS},
+                    v4_flag = state_version is not None and is_d8_v4(state_version)
+                    fnames = D8_V4_FILT_NAMES if v4_flag else D8_FILT_NAMES
+                    fdiag = {
+                        'filt_lo_fractions': {fnames[b]: float(np.mean(fa_arr[:, 0] == b)) for b in D8_FILT_BINS},
+                        'filt_hi_fractions': {fnames[b]: float(np.mean(fa_arr[:, 1] == b)) for b in D8_FILT_BINS},
                         'joint_filter_fractions': {
-                            f'({D8_FILT_NAMES[lo]},{D8_FILT_NAMES[hi]})': float(np.mean((fa_arr[:, 0] == lo) & (fa_arr[:, 1] == hi)))
+                            f'({fnames[lo]},{fnames[hi]})': float(np.mean((fa_arr[:, 0] == lo) & (fa_arr[:, 1] == hi)))
                             for lo in D8_FILT_BINS for hi in D8_FILT_BINS
                         },
                         'mean_qp_bins': {
@@ -681,6 +704,12 @@ def _eval_worker_batch(batch_spec):
                             'bg_hi': float(np.mean(q_arr[:, 2])),
                         },
                     }
+                    if v4_flag and gamma_fa:
+                        g_arr = np.asarray(gamma_fa, np.float32)
+                        _, _, _, g_bins, _, _ = d8_action_bins(state_version)
+                        fdiag['gamma_fractions'] = {f'{float(gv):.2f}': float(np.mean(np.isclose(g_arr, gv))) for gv in g_bins}
+                        fdiag['mean_qp_bins']['gamma'] = float(np.mean(g_arr))
+                    payload['filter_action_diagnostics'] = fdiag
                 atomic_json(out_file, payload)
                 results.append(payload)
                 if idx_i % 5 == 0 or idx_i == len(pending):

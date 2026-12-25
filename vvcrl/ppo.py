@@ -103,8 +103,9 @@ def d5_head_diagnostics(out):
     result={}
     actions=out['factor_actions'].detach().cpu().numpy()
     if 'filt_lo_logits' in out:
+        slot3=('gamma','gamma_logits') if 'gamma_logits' in out else ('proi_lo','proi_lo_logits')
         heads=(('roi_lo','roi_lo_logits'),('bg_lo','bg_lo_logits'),('bg_hi','bg_hi_logits'),
-               ('proi_lo','proi_lo_logits'),('pbg_hi','pbg_hi_logits'),
+               slot3,('pbg_hi','pbg_hi_logits'),
                ('filt_lo','filt_lo_logits'),('filt_hi','filt_hi_logits'))
     elif 'pbg_logits' in out:
         heads=(('roi','roi_logits'),('bg','bg_logits'),('gamma','gamma_logits'),('p_bg','pbg_logits'),('p_roi','proi_logits'))
@@ -264,7 +265,7 @@ class PPO:
             value_error=float((replay['value']-torch.as_tensor(batch['value'])).abs().max())
             if is_d5(m.state_version):
                 learning['head_behavior_before_update']=d5_head_diagnostics(replay)
-                head_keys=(('roi_lo_logits','bg_lo_logits','bg_hi_logits','proi_lo_logits','pbg_hi_logits','filt_lo_logits','filt_hi_logits')
+                head_keys=(tuple(f'{name}_logits' for name,_,_,_ in m._d8_head_specs)
                            if is_d8(m.state_version) else
                            (('roi_logits','bg_logits','gamma_logits','pbg_logits','proi_logits') if is_d7(m.state_version) else
                             (('roi_logits','bg_logits','gamma_logits') if is_d51(m.state_version) else ('base_logits','roi_logits','bg_logits'))))

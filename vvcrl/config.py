@@ -9,9 +9,11 @@ GT_TASK='car_detection_gt_ap50_95'
 D5_TASK='car_detection_gop_gt_miou_rate'
 D51_TASK='car_detection_gop_gt_ap_rate'
 D51B_TASK='car_detection_gop_gt_ap_relcap'
+D8_V4_TASK='car_detection_gop_gt_dual_ap_rate'
 UPSTREAM='1a4f83bd9feeb91c6792fb8e0676b1c8f3683d4f'
 DELTAS=(-2,-1,0,1,2)
 D5_DELTAS=(-4,-3,-2,-1,0,1,2,3,4,5,6)
+D8_V4_DELTAS=(-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6)
 D5_BASE_BINS=(-2,-1,0,1,2,3)
 D5_ROI_BINS=(-4,-3,-2,-1,0,1)
 D5_BG_BINS=(0,1,2,3,4,5,6)
@@ -37,6 +39,9 @@ D8_FILT_NAMES=('default','alf_off','alf_sao_off')
 D8_CS_ROI_LO_BINS=(-4,-3,-2,-1,0)
 D8_CS_BG_LO_BINS=(0,2,4,6)
 D8_CS_BG_HI_BINS=(0,3,6)
+D8_V4_ROI_LO_BINS=(-6,-4,-3,-2,0)
+D8_V4_GAMMA_BINS=(0.65,1.0)
+D8_V4_FILT_NAMES=('default','alf_off','asym_ilf')
 RATES=(50,80,120,160,200)
 W,H,FPS,CTU=480,320,30,128
 NY,NX,N=3,4,12
@@ -69,11 +74,13 @@ D8_WM_V3_PART_STATE='d8-wm-mpc-v3-part-v1'
 D8_WM_V3_ILF_STATE='d8-wm-mpc-v3-ilf-v1'
 D8_WM_V3_QPILF_STATE='d8-wm-mpc-v3-qpilf-v1'
 D8_WM_V3_FAMILY=(D8_WM_V3_STATE,D8_WM_V3_PART_STATE,D8_WM_V3_ILF_STATE,D8_WM_V3_QPILF_STATE)
+D8_WM_V4_QPILF_STATE='d8-wm-mpc-v4-qpilf-v1'
+D8_V4_FAMILY=(D8_WM_V4_QPILF_STATE,)
 D8_WM_CS_QP_STATE='d8-wm-mpc-cs-qp-v1'
 D8_WM_CS_QPPART_STATE='d8-wm-mpc-cs-qppart-v1'
 D8_SAC_FAMILY=(D8_SAC_STATE,D8_SAC_CS_STATE)
-D8_WM_FAMILY=(D8_WM_STATE,D8_WM2_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
-D8_CS_FAMILY=(D8_PPO_CS_STATE,D8_SAC_CS_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+D8_WM_FAMILY=(D8_WM_STATE,D8_WM2_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY,*D8_V4_FAMILY,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+D8_CS_FAMILY=(D8_PPO_CS_STATE,D8_SAC_CS_STATE,D8_WM_CS_STATE,D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY,*D8_V4_FAMILY,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
 D8_FAMILY=(D8_STATE,D8_PPO_CS_STATE,*D8_SAC_FAMILY,*D8_WM_FAMILY)
 D5_FAMILY=(D5_STATE,D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
 D51_FAMILY=(D51_STATE,D51B_STATE,D7_STATE,*D8_FAMILY)
@@ -87,6 +94,7 @@ STATE_SHAPES={LEGACY_STATE:(8,15),FEEDBACK_STATE:(11,18),
               D8_SAC_STATE:(9,23),D8_WM_STATE:(9,23),D8_WM2_STATE:(9,23),
               D8_PPO_CS_STATE:(9,23),D8_SAC_CS_STATE:(9,23),D8_WM_CS_STATE:(9,23),D8_WM_V2OPT_STATE:(9,23),D8_WM_V3_STATE:(9,23),
               D8_WM_V3_PART_STATE:(9,23),D8_WM_V3_ILF_STATE:(9,23),D8_WM_V3_QPILF_STATE:(9,23),
+              D8_WM_V4_QPILF_STATE:(9,23),
               D8_WM_CS_QP_STATE:(9,23),D8_WM_CS_QPPART_STATE:(9,23)}
 BUDGET_VALUE_SCALE=100.
 D5_RATE_SAVE_COEF=0.08
@@ -140,8 +148,11 @@ D8_WM_CS_MPC_TEMP=0.15
 D8_WM_CS_R_SKIP_SCALE=0.50
 D8_WM_V2OPT_LR_MIN_MULT=0.20
 D8_WM_V2OPT_COSINE_UPDATES=20
+D8_WM_V4_COSINE_UPDATES=30
 D8_WM_V3_UNCERTAINTY_BETA=0.50
 D8_WM_V3_MLP_WEIGHT_DECAY=1e-2
+D8_V4_AP95_WEIGHT=0.65
+D8_V4_AP50_WEIGHT=0.35
 D8_SAC_BUFFER_CAPACITY=2048
 D8_SAC_BATCH_SIZE=64
 D8_SAC_CRITIC_STEPS=8
@@ -170,15 +181,20 @@ def is_d8(version):return version in D8_FAMILY
 def is_d8_sac(version):return version in D8_SAC_FAMILY
 def is_d8_wm(version):return version in D8_WM_FAMILY
 def is_d8_wm2(version):return version==D8_WM2_STATE
-def is_d8_wm_cs(version):return version in (D8_WM_CS_STATE,D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
+def is_d8_wm_cs(version):return version in (D8_WM_CS_STATE,D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY,*D8_V4_FAMILY,D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE)
 def is_d8_wm_v2opt(version):return version==D8_WM_V2OPT_STATE
 def is_d8_wm_v3(version):return version in D8_WM_V3_FAMILY
+def is_d8_v4(version):return version in D8_V4_FAMILY
+def is_d8_wm_v4(version):return version==D8_WM_V4_QPILF_STATE
 def is_d8_wm_v2opt_or_v3(version):return version in (D8_WM_V2OPT_STATE,*D8_WM_V3_FAMILY)
+def uses_wide_qg64(version):return version in D8_V4_FAMILY
 def is_d8_cs(version):return version in D8_CS_FAMILY
 def is_pergop(version):return version in D8_FAMILY
-def d8_uses_partition(version):return is_d8(version) and version not in (D8_WM_CS_QP_STATE,D8_WM_V3_ILF_STATE,D8_WM_V3_QPILF_STATE)
+def d8_uses_partition(version):return is_d8(version) and version not in (D8_WM_CS_QP_STATE,D8_WM_V3_ILF_STATE,D8_WM_V3_QPILF_STATE,D8_WM_V4_QPILF_STATE)
 def d8_uses_filter(version):return is_d8(version) and version not in (D8_WM_CS_QP_STATE,D8_WM_CS_QPPART_STATE,D8_WM_V3_PART_STATE)
 def d8_action_bins(version=D8_STATE):
+    if version==D8_WM_V4_QPILF_STATE:
+        return (D8_V4_ROI_LO_BINS,D8_CS_BG_LO_BINS,D8_CS_BG_HI_BINS,D8_V4_GAMMA_BINS,(0,),D8_FILT_BINS)
     if version==D8_WM_CS_QP_STATE:
         return (D8_CS_ROI_LO_BINS,D8_CS_BG_LO_BINS,D8_CS_BG_HI_BINS,(0,),(0,),(0,))
     if version==D8_WM_CS_QPPART_STATE:
@@ -198,7 +214,7 @@ def d8_filter_bins_pair(version=D8_STATE):
     """Return (filt_lo_bins, filt_hi_bins) allowing asymmetric reference-frame protection or unified GOP filter."""
     if not d8_uses_filter(version):
         return ((0,),(0,))
-    if version==D8_WM_V2OPT_STATE or is_d8_wm_v3(version):
+    if version==D8_WM_V2OPT_STATE or is_d8_wm_v3(version) or is_d8_v4(version):
         return ((0,),D8_FILT_BINS)
     filt_bins=d8_action_bins(version)[5]
     return (filt_bins,filt_bins)
@@ -224,12 +240,13 @@ GT_REWARD='task-budget-v5-online-gt-ap50-95'
 D5_REWARD='task-budget-v6-gop-gt-rate'
 D51_REWARD='task-budget-v7-gop-ap-rate'
 D51B_REWARD='task-budget-v8-gop-ap-relcap'
+D8_V4_REWARD='task-budget-v9-gop-dual-ap-rate'
 COMBINED_REWARD='task-budget-v3-progressive-soft-iou'
 
 def validate_experiment(state_version,reward_config):
     state_shape(state_version);reward_config.validate()
     if state_version in (D51B_STATE,D7_STATE,*D8_FAMILY):
-        if reward_config.version not in (D51B_REWARD,D51_REWARD,D5_REWARD,GT_REWARD):raise ValueError('D5.1b/D7/D8 requires a D5.1b/D5.1/D5/GT task reward')
+        if reward_config.version not in (D8_V4_REWARD,D51B_REWARD,D51_REWARD,D5_REWARD,GT_REWARD):raise ValueError('D5.1b/D7/D8 requires a D5.1b/D5.1/D5/GT task reward')
     elif state_version==D51_STATE:
         if reward_config.version not in (D51_REWARD,D5_REWARD,GT_REWARD):raise ValueError('D5.1 requires task-budget-v7-gop-ap-rate, task-budget-v6-gop-gt-rate or task-budget-v5-online-gt-ap50-95')
     elif state_version==D5_STATE:
@@ -244,7 +261,7 @@ def state_shape(version=LEGACY_STATE):
     if version not in STATE_SHAPES:raise ValueError('Unknown state schema: '+str(version))
     return STATE_SHAPES[version]
 
-REWARD_VERSIONS=('task-budget-v2','paired-linear-v1','task-budget-v3-progressive','task-budget-v2-soft-iou','task-budget-v3-progressive-soft-iou',ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD)
+REWARD_VERSIONS=('task-budget-v2','paired-linear-v1','task-budget-v3-progressive','task-budget-v2-soft-iou','task-budget-v3-progressive-soft-iou',ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD,D8_V4_REWARD)
 UTILITY_SCHEMA='teacher-f1-and-matched-iou/1'
 
 @dataclass(frozen=True)
@@ -253,34 +270,37 @@ class RewardConfig:
     rate_tolerance:float=.02
     rate_save_coef:float=0.0
     @property
-    def progressive(self):return self.version in ('task-budget-v3-progressive','task-budget-v3-progressive-soft-iou',ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD)
+    def progressive(self):return self.version in ('task-budget-v3-progressive','task-budget-v3-progressive-soft-iou',ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD,D8_V4_REWARD)
     @property
-    def online(self):return self.version in (ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD)
+    def online(self):return self.version in (ONLINE_REWARD,GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD,D8_V4_REWARD)
     @property
     def gt_ap(self):return self.version==GT_REWARD
     @property
-    def gop_gt_rate(self):return self.version in (D5_REWARD,D51_REWARD,D51B_REWARD)
+    def gop_gt_rate(self):return self.version in (D5_REWARD,D51_REWARD,D51B_REWARD,D8_V4_REWARD)
     @property
-    def gop_gt_ap(self):return self.version in (D51_REWARD,D51B_REWARD)
+    def gop_gt_ap(self):return self.version in (D51_REWARD,D51B_REWARD,D8_V4_REWARD)
+    @property
+    def gop_gt_dual_ap(self):return self.version==D8_V4_REWARD
     @property
     def relative_train_cap(self):return self.version==D51B_REWARD
     @property
-    def uses_train_gt(self):return self.version in (GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD)
+    def uses_train_gt(self):return self.version in (GT_REWARD,D5_REWARD,D51_REWARD,D51B_REWARD,D8_V4_REWARD)
     @property
-    def utility(self):return 'gop_gt_ap50_95' if self.gop_gt_ap else ('gop_gt_miou_f1' if self.gop_gt_rate else ('gt_ap50_95' if self.gt_ap else ('matched_iou_f1_v1' if self.version.endswith('-soft-iou') else TASK)))
+    def utility(self):return 'gop_gt_dual_ap' if self.gop_gt_dual_ap else ('gop_gt_ap50_95' if self.gop_gt_ap else ('gop_gt_miou_f1' if self.gop_gt_rate else ('gt_ap50_95' if self.gt_ap else ('matched_iou_f1_v1' if self.version.endswith('-soft-iou') else TASK))))
     def validate(self):
         if self.version not in REWARD_VERSIONS or not 0<=self.rate_tolerance<=.1:
             raise ValueError('Unknown reward version or invalid bitrate tolerance')
         if not math.isfinite(float(self.rate_save_coef)) or not 0.0<=self.rate_save_coef<=1.0:
             raise ValueError('Invalid rate_save_coef; expected finite value in [0, 1]')
-        if self.rate_save_coef>0 and self.version not in (D5_REWARD,D51_REWARD,D51B_REWARD):
-            raise ValueError('rate_save_coef>0 is supported only for D5/D5.1/D5.1b GOP-GT rate rewards')
+        if self.rate_save_coef>0 and self.version not in (D5_REWARD,D51_REWARD,D51B_REWARD,D8_V4_REWARD):
+            raise ValueError('rate_save_coef>0 is supported only for D5/D5.1/D5.1b/D8-v4 GOP-GT rate rewards')
         return self
 
 def resolve_reward_config(state_version=LEGACY_STATE,config=None):
     state_shape(state_version)
     if config is None:
-        if state_version in D8_FAMILY:config=RewardConfig(D51_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
+        if is_d8_v4(state_version):config=RewardConfig(D8_V4_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
+        elif state_version in D8_FAMILY:config=RewardConfig(D51_REWARD,rate_save_coef=D8_RATE_SAVE_COEF)
         elif state_version==D7_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D7_RATE_SAVE_COEF)
         elif state_version==D51B_STATE:config=RewardConfig(D51B_REWARD,rate_save_coef=D51B_RATE_SAVE_COEF)
         elif state_version==D51_STATE:config=RewardConfig(D51_REWARD,rate_save_coef=D51_RATE_SAVE_COEF)
@@ -432,5 +452,13 @@ D51B_REWARD_PROTOCOL={
     'schema':'train-gop-gt-ap50-95-relcap/1','split':'train','videos':16,
     'objective':'dense per-GOP GT COCO-101 AP50:95 (conf>=0.001) with anchor-safe train cap max(strict_cap, anchor_bits) and strict validation cap',
     'task_reward':'per-GOP32 exact 101-point multi-IoU AP50:95; eliminates phantom train penalty when QPA anchor overshoots target',
+    'actor_receives_gt':False,'actor_detector_free':True,'test_used':False,
+}
+
+D8_V4_REWARD_PROTOCOL={
+    **{k:VALIDATION_SELECTION[k] for k in ('class','confidence','nms_iou','max_dets','fp32','ap','ap_engine','annotation_sha256','mapping')},
+    'schema':'train-gop-gt-dual-ap-rate/1','split':'train','videos':16,
+    'objective':'dense per-GOP GT dual-IoU COCO-101 (0.65*AP50:95 + 0.35*AP50, conf>=0.001) minus mild rate-saving and strict cap-overshoot cost',
+    'task_reward':'per-GOP32 exact 101-point 0.65*AP50:95 + 0.35*AP50 over annotated frames; balances small/distant car recall (AP50) and tight localization (AP50:95)',
     'actor_receives_gt':False,'actor_detector_free':True,'test_used':False,
 }

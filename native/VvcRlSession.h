@@ -1,8 +1,8 @@
 #pragma once
 // Online picture handshake. Inactive unless VVCRL_SESSION_DIR is explicitly set.
 // The existing QG/lambda path stays in QpaProbe.h; this adds observation/outcome IO.
-// Supports both legacy CTU128 (12 deltas in [-2, 2]) and QG64 (40 deltas in [-4, 6])
-// selected explicitly via VVCRL_ACTION_GRID={ctu128|qg64}.
+// Supports legacy CTU128 (12 deltas in [-2, 2]), QG64 (40 deltas in [-4, 6]),
+// and QG64-wide (40 deltas in [-6, 6]) via VVCRL_ACTION_GRID={ctu128|qg64|qg64_wide}.
 #include <atomic>
 #include <chrono>
 #include <algorithm>
@@ -85,6 +85,7 @@ template<class SliceT,class CfgT> inline void before(SliceT& slice,const CfgT& c
   const std::string grid_mode=env("VVCRL_ACTION_GRID");
   if(grid_mode.empty() || grid_mode=="ctu128"){s.action_grid=128;s.min_delta=-2;s.max_delta=2;}
   else if(grid_mode=="qg64"){s.action_grid=64;s.min_delta=-4;s.max_delta=6;}
+  else if(grid_mode=="qg64_wide"){s.action_grid=64;s.min_delta=-6;s.max_delta=6;}
   else throw std::runtime_error("Unknown VVCRL_ACTION_GRID: "+grid_mode);
   const int n_ctu=((s.width+s.ctu-1)/s.ctu)*((s.height+s.ctu-1)/s.ctu);
   const int n_act=((s.width+s.action_grid-1)/s.action_grid)*((s.height+s.action_grid-1)/s.action_grid);

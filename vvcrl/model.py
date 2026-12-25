@@ -4,7 +4,7 @@ from torch import nn
 from torch.distributions import Categorical
 from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
                      D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,D8_STATE,
-                     d8_action_bins,d8_filter_bins_pair,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_cs,is_d8_wm,is_d8_wm2,is_d8_wm_cs,is_d8_wm_v2opt,is_d8_wm_v3,is_d8_wm_v2opt_or_v3,BUDGET_VALUE_SCALE,
+                     d8_action_bins,d8_filter_bins_pair,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_cs,is_d8_v4,is_d8_wm,is_d8_wm2,is_d8_wm_cs,is_d8_wm_v2opt,is_d8_wm_v3,is_d8_wm_v4,is_d8_wm_v2opt_or_v3,BUDGET_VALUE_SCALE,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
                      D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,
                      D8_MLP_RESIDUAL_SCALE,D8_WM_ENSEMBLE_SIZE,D8_WM2_UNCERTAINTY_BETA,D8_WM2_MPC_TEMP,
@@ -199,6 +199,17 @@ class ActorCritic(nn.Module):
     def _d8_specs_for(state_version):
         roi_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,_=d8_action_bins(state_version)
         f_lo_bins,f_hi_bins=d8_filter_bins_pair(state_version)
+        if is_d8_v4(state_version):
+            specs = (
+                ('roi_lo',roi_bins,0,0.25),
+                ('bg_lo',bg_lo_bins,0,0.30),
+                ('bg_hi',bg_hi_bins,0,0.38),
+                ('gamma',proi_bins,1.0,0.55),
+                ('pbg_hi',pbg_bins,0,1.0),
+                ('filt_lo',f_lo_bins,0,1.0),
+                ('filt_hi',f_hi_bins,0,0.38),
+            )
+            return tuple((n,b,v,1.0 if len(b)<=1 else p) for n,b,v,p in specs)
         if is_d8_cs(state_version):
             specs = (
                 ('roi_lo',roi_bins,0,0.25),
@@ -253,6 +264,8 @@ class ActorCritic(nn.Module):
         self.register_buffer('_d8_roi_lo',torch.tensor(roi_bins,dtype=torch.float32),persistent=False)
         self.register_buffer('_d8_bg_lo',torch.tensor(bg_lo_bins,dtype=torch.float32),persistent=False)
         self.register_buffer('_d8_bg_hi',torch.tensor(bg_hi_bins,dtype=torch.float32),persistent=False)
+        if is_d8_v4(self.state_version):
+            self.register_buffer('_d8_gamma',torch.tensor(d8_action_bins(self.state_version)[3],dtype=torch.float32),persistent=False)
 
     def _init_d8_wm(self,spatial_channels,global_channels):
         """D8-WM: PETS Probabilistic Ensemble World Model + Exact Joint MPC + disjoint Critic/Aux."""
@@ -276,6 +289,8 @@ class ActorCritic(nn.Module):
         self.register_buffer('_d8_roi_lo',torch.tensor(roi_bins,dtype=torch.float32),persistent=False)
         self.register_buffer('_d8_bg_lo',torch.tensor(bg_lo_bins,dtype=torch.float32),persistent=False)
         self.register_buffer('_d8_bg_hi',torch.tensor(bg_hi_bins,dtype=torch.float32),persistent=False)
+        if is_d8_v4(self.state_version):
+            self.register_buffer('_d8_gamma',torch.tensor(d8_action_bins(self.state_version)[3],dtype=torch.float32),persistent=False)
 
     def d8_wm_param_groups(self):
         if not is_d8_wm(self.state_version):raise ValueError('d8_wm_param_groups requires D8_WM_STATE')
@@ -545,14 +560,16 @@ class ActorCritic(nn.Module):
         batch=len(x)
         p_imp=x[:,0].clamp(0.0,1.0)
         if is_d8_wm_cs(self.state_version):
+            v4=is_d8_wm_v4(self.state_version)
             joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(
                 self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp,
                 wm_prior_weight=self.wm_prior_weight,video_calibrated_lookahead=True,
                 anchor_relative_lcb=False,rd_lagrangian=True,
                 relaxed_budget_margin=is_d8_wm_v2opt(self.state_version),
                 calibrated_v3_rd=is_d8_wm_v3(self.state_version),
-                generalized_horizon=is_d8_wm_v2opt_or_v3(self.state_version),
-                beta=(D8_WM_V3_UNCERTAINTY_BETA if is_d8_wm_v3(self.state_version) else D8_WM_CS_UNCERTAINTY_BETA),
+                calibrated_v4_rd=v4,
+                generalized_horizon=is_d8_wm_v2opt_or_v3(self.state_version) or v4,
+                beta=(D8_WM_V3_UNCERTAINTY_BETA if (is_d8_wm_v3(self.state_version) or v4) else D8_WM_CS_UNCERTAINTY_BETA),
                 temp=D8_WM_CS_MPC_TEMP)
         elif is_d8_wm2(self.state_version):
             joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(
@@ -578,8 +595,14 @@ class ActorCritic(nn.Module):
         d_roi_lo=self._d8_roi_lo.to(x.device)[chosen[0]][:,None,None]
         d_bg_lo=self._d8_bg_lo.to(x.device)[chosen[1]][:,None,None]
         d_bg_hi=self._d8_bg_hi.to(x.device)[chosen[2]][:,None,None]
-        deltas_lo=torch.round(p_imp*d_roi_lo+(1.0-p_imp)*d_bg_lo).clamp(-4.0,6.0)
-        deltas_hi=torch.round((1.0-p_imp)*d_bg_hi).clamp(-4.0,6.0)
+        if is_d8_v4(self.state_version):
+            d_gamma=self._d8_gamma.to(x.device)[chosen[3]][:,None,None]
+            p_eff=torch.where(p_imp>0.0,p_imp.clamp_min(1e-6).pow(d_gamma),torch.zeros_like(p_imp))
+            deltas_lo=torch.round(p_eff*d_roi_lo+(1.0-p_eff)*d_bg_lo).clamp(-6.0,6.0)
+            deltas_hi=torch.round((1.0-p_eff)*d_bg_hi).clamp(-6.0,6.0)
+        else:
+            deltas_lo=torch.round(p_imp*d_roi_lo+(1.0-p_imp)*d_bg_lo).clamp(-4.0,6.0)
+            deltas_hi=torch.round((1.0-p_imp)*d_bg_hi).clamp(-4.0,6.0)
         cz,cpool=self._features(x,g,self.critic_spatial,self.critic_global)
         aux=self.auxiliary(torch.cat([cz,(deltas_lo/6.0).unsqueeze(1),(deltas_hi/6.0).unsqueeze(1)],dim=1)).squeeze(1)
         value_residual=self.critic(cpool).squeeze(-1);value_offset=self.value_budget_offset(g)

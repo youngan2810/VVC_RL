@@ -41,6 +41,7 @@ from .config import (
     D8_WM_V2OPT_COSINE_UPDATES,
     D8_WM_V2OPT_LR_MIN_MULT,
     D8_WM_V3_MLP_WEIGHT_DECAY,
+    D8_WM_V4_COSINE_UPDATES,
     D8_WM_WARMUP_GOPS,
     QG_N,
     QG_NX,
@@ -51,6 +52,7 @@ from .config import (
     is_d8_wm_cs,
     is_d8_wm_v2opt,
     is_d8_wm_v3,
+    is_d8_wm_v4,
     is_d8_wm_v2opt_or_v3,
     resolve_ppo_config,
     state_shape,
@@ -417,12 +419,12 @@ class ProbabilisticDynamicsNet(nn.Module):
         return u0, du_flat, dr_flat
 
 
-def wm_v2opt_lr_mult(update_count):
+def wm_v2opt_lr_mult(update_count, total_updates=D8_WM_V2OPT_COSINE_UPDATES):
     """Deterministic cosine LR multiplier (1.0 -> D8_WM_V2OPT_LR_MIN_MULT) keyed solely by update_count."""
     u = int(update_count)
     if u <= 1:
         return 1.0
-    denom = float(max(D8_WM_V2OPT_COSINE_UPDATES - 1, 1))
+    denom = float(max(int(total_updates) - 1, 1))
     p = min(1.0, float(u - 1) / denom)
     return float(D8_WM_V2OPT_LR_MIN_MULT + (1.0 - D8_WM_V2OPT_LR_MIN_MULT) * 0.5 * (1.0 + math.cos(math.pi * p)))
 
@@ -440,6 +442,7 @@ def joint_mpc_evaluate(
     rd_lagrangian=False,
     relaxed_budget_margin=False,
     calibrated_v3_rd=False,
+    calibrated_v4_rd=False,
     generalized_horizon=False,
     gop_frac=0.125,
     rate_tolerance=0.02,
@@ -489,7 +492,10 @@ def joint_mpc_evaluate(
         cal_steady = (nom_steady + 0.6 * video_bias).clamp(cb_lo, cb_hi)
 
     if rd_lagrangian:
-        if calibrated_v3_rd:
+        if calibrated_v4_rd:
+            lam_bd = (0.008 * torch.exp(-0.75 * g[:, 0])).clamp(0.004, 0.016).unsqueeze(1)
+            c_end_eff = c_end - 0.5
+        elif calibrated_v3_rd:
             lam_bd = (0.014 * torch.exp(-0.50 * g[:, 0])).clamp(0.010, 0.024).unsqueeze(1)
             c_end_eff = c_end - 1.0
         elif relaxed_budget_margin:
@@ -586,10 +592,11 @@ class WorldModelLearner:
         self.is_cs = is_d8_wm_cs(model.state_version)
         self.is_v2opt = is_d8_wm_v2opt(model.state_version)
         self.is_v3 = is_d8_wm_v3(model.state_version)
-        self.is_v2opt_family = is_d8_wm_v2opt_or_v3(model.state_version)
+        self.is_v4 = is_d8_wm_v4(model.state_version)
+        self.is_v2opt_family = is_d8_wm_v2opt_or_v3(model.state_version) or self.is_v4
         self.is_v2_family = self.is_v2 or self.is_cs
         skip_wd = D8_WM2_SKIP_WEIGHT_DECAY if self.is_v2_family else D8_WM_SKIP_WEIGHT_DECAY
-        mlp_wd = D8_WM_V3_MLP_WEIGHT_DECAY if self.is_v3 else D8_WM_MLP_WEIGHT_DECAY
+        mlp_wd = D8_WM_V3_MLP_WEIGHT_DECAY if (self.is_v3 or self.is_v4) else D8_WM_MLP_WEIGHT_DECAY
         self.optimizer = torch.optim.AdamW(
             [
                 {'params': skip_params, 'name': 'wm_skip', 'lr': config.learning_rate * D8_WM_SKIP_LR_MULT, 'weight_decay': skip_wd},
@@ -707,7 +714,8 @@ class WorldModelLearner:
 
         self.buffer.add_rollout(batch)
         self.update_count += 1
-        lr_mult = wm_v2opt_lr_mult(self.update_count) if self.is_v2opt_family else 1.0
+        cosine_horizon = D8_WM_V4_COSINE_UPDATES if self.is_v4 else D8_WM_V2OPT_COSINE_UPDATES
+        lr_mult = wm_v2opt_lr_mult(self.update_count, cosine_horizon) if self.is_v2opt_family else 1.0
         if self.is_v2opt_family:
             for pg, base_lr in zip(self.optimizer.param_groups, self._base_lrs):
                 pg['lr'] = base_lr * lr_mult
@@ -765,8 +773,14 @@ class WorldModelLearner:
             c_d_bg_lo = m._d8_bg_lo.to(cx.device)[cact[:, 1]][:, None, None]
             c_d_bg_hi = m._d8_bg_hi.to(cx.device)[cact[:, 2]][:, None, None]
             p_imp_c = cx[:, 0].clamp(0.0, 1.0)
-            deltas_lo = torch.round(p_imp_c * c_d_roi_lo + (1.0 - p_imp_c) * c_d_bg_lo).clamp(-4.0, 6.0)
-            deltas_hi = torch.round((1.0 - p_imp_c) * c_d_bg_hi).clamp(-4.0, 6.0)
+            if self.is_v4:
+                c_d_gamma = m._d8_gamma.to(cx.device)[cact[:, 3]][:, None, None]
+                p_eff_c = torch.where(p_imp_c > 0.0, p_imp_c.clamp_min(1e-6).pow(c_d_gamma), torch.zeros_like(p_imp_c))
+                deltas_lo = torch.round(p_eff_c * c_d_roi_lo + (1.0 - p_eff_c) * c_d_bg_lo).clamp(-6.0, 6.0)
+                deltas_hi = torch.round((1.0 - p_eff_c) * c_d_bg_hi).clamp(-6.0, 6.0)
+            else:
+                deltas_lo = torch.round(p_imp_c * c_d_roi_lo + (1.0 - p_imp_c) * c_d_bg_lo).clamp(-4.0, 6.0)
+                deltas_hi = torch.round((1.0 - p_imp_c) * c_d_bg_hi).clamp(-4.0, 6.0)
             c_aux = m.auxiliary(torch.cat([cz, (deltas_lo / 6.0).unsqueeze(1), (deltas_hi / 6.0).unsqueeze(1)], dim=1)).squeeze(1)
             c_vres = m.critic(cpool).squeeze(-1)
             c_voff = m.value_budget_offset(cg)

@@ -75,13 +75,8 @@ def gt_multi_iou_f1(gt_boxes,pred_boxes,conf_thres=0.25):
     target=np.divide(kept,counts,out=np.zeros_like(kept),where=counts>0)
     return float(np.mean(f1s)),target,counts
 
-def gt_gop_ap50_95(frame_pairs):
-    """Exact 101-point COCO-style multi-IoU AP50:95 pooled across annotated frames in a GOP.
-
-    frame_pairs: sequence of (gt_boxes, pred_boxes) where gt_boxes is [[x1,y1,x2,y2],...]
-    and pred_boxes is [[x1,y1,x2,y2,score],...] (e.g. conf>=0.001).
-    Returns scalar in [0.0, 1.0]; GOPs with zero annotated cars return 1.0 (neutral delta vs anchor).
-    """
+def _gt_gop_aps(frame_pairs):
+    """Compute exact 101-point COCO-style (AP50, AP50:95) pooled across annotated frames in a GOP."""
     thresholds=np.linspace(0.50,0.95,10)
     r_grid=np.linspace(0.0,1.0,101)
     total_gt=0
@@ -118,8 +113,8 @@ def gt_gop_ap50_95(frame_pairs):
                 if best_g>=0:
                     used_g.add(best_g);tp[pi]=1.0
             pooled_tp[ti].append(tp)
-    if total_gt==0:return 1.0
-    if not pooled_scores:return 0.0
+    if total_gt==0:return 1.0,1.0
+    if not pooled_scores:return 0.0,0.0
     all_scores=np.concatenate(pooled_scores)
     g_order=np.argsort(-all_scores,kind='mergesort')
     ranks=np.arange(1,len(all_scores)+1,dtype=np.float64)
@@ -133,7 +128,22 @@ def gt_gop_ap50_95(frame_pairs):
         idx=np.searchsorted(rec,r_grid,side='left')
         vals=np.where(idx<len(prec_env),prec_env[np.minimum(idx,len(prec_env)-1)],0.0)
         aps.append(float(np.mean(vals)))
-    return float(np.clip(np.mean(aps),0.0,1.0))
+    return float(np.clip(aps[0],0.0,1.0)),float(np.clip(np.mean(aps),0.0,1.0))
+
+def gt_gop_ap50_95(frame_pairs):
+    """Exact 101-point COCO-style multi-IoU AP50:95 pooled across annotated frames in a GOP.
+
+    frame_pairs: sequence of (gt_boxes, pred_boxes) where gt_boxes is [[x1,y1,x2,y2],...]
+    and pred_boxes is [[x1,y1,x2,y2,score],...] (e.g. conf>=0.001).
+    Returns scalar in [0.0, 1.0]; GOPs with zero annotated cars return 1.0 (neutral delta vs anchor).
+    """
+    _,ap50_95=_gt_gop_aps(frame_pairs)
+    return ap50_95
+
+def gt_gop_dual_ap(frame_pairs,w_ap95=0.65,w_ap50=0.35):
+    """Exact 101-point COCO-style dual-IoU GOP score: w_ap95*AP50:95 + w_ap50*AP50."""
+    ap50,ap50_95=_gt_gop_aps(frame_pairs)
+    return float(np.clip(float(w_ap95)*ap50_95+float(w_ap50)*ap50,0.0,1.0))
 
 def summary(frames):
     if not frames:raise ValueError('No completed frames')

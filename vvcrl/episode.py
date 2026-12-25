@@ -2,22 +2,23 @@ from dataclasses import asdict
 from pathlib import Path
 import hashlib,json,time,shutil,gzip
 import numpy as np
-from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,
+from .config import (FB,W,H,CTU,QG_SIZE,QG_NY,QG_NX,QG_N,DELTAS,D5_DELTAS,D8_V4_DELTAS,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,D8_V4_TASK,
+                     D8_V4_AP95_WEIGHT,D8_V4_AP50_WEIGHT,
                      RewardConfig,atomic_json,digest,canonical,LEGACY_STATE,FEEDBACK_STATE,state_shape,
-                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,is_d8,is_d8_wm_v3,is_pergop,
-                     D7_PBG_BINS,D7_PROI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,d8_action_bins,d8_filter_bins_pair,d8_uses_partition,d8_uses_filter,
-                     BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,
+                     UTILITY_SCHEMA,uses_feedback,D_STATES,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d5,is_d7,is_d8,is_d8_v4,is_d8_wm_v3,is_pergop,uses_wide_qg64,
+                     D7_PBG_BINS,D7_PROI_BINS,D8_PROI_LO_BINS,D8_PBG_HI_BINS,D8_FILT_BINS,D8_FILT_NAMES,D8_V4_FILT_NAMES,d8_action_bins,d8_filter_bins_pair,d8_uses_partition,d8_uses_filter,
+                     BUDGET_VALUE_SCALE,resolve_reward_config,TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,D8_V4_REWARD_PROTOCOL,
                      VALIDATION_SELECTION,action_grid_size,grid_dims,uses_budget_offset,uses_disjoint_critic)
 from .engine import NativeProcess,verify_decode,audit_trace
 from .state import StateBuilder
 from .controls import d8_frame_controls
-from .metrics import task,summary,gt_multi_iou_f1,gt_gop_ap50_95
+from .metrics import task,summary,gt_multi_iou_f1,gt_gop_ap50_95,gt_gop_dual_ap
 from .reward import reward,clip_objective,ProgressiveBudget
 from .model import model_hash
 
 def cache_identity(source,profile,rate,encoder,detector_identity,boxes,reward_config=None):
     teacher_sha=hashlib.sha256(canonical(boxes).encode()).hexdigest()
-    tname=D51B_TASK if reward_config is not None and reward_config.relative_train_cap else (D51_TASK if reward_config is not None and reward_config.gop_gt_ap else (D5_TASK if reward_config is not None and reward_config.gop_gt_rate else (GT_TASK if reward_config is not None and reward_config.gt_ap else TASK)))
+    tname=D8_V4_TASK if reward_config is not None and reward_config.gop_gt_dual_ap else (D51B_TASK if reward_config is not None and reward_config.relative_train_cap else (D51_TASK if reward_config is not None and reward_config.gop_gt_ap else (D5_TASK if reward_config is not None and reward_config.gop_gt_rate else (GT_TASK if reward_config is not None and reward_config.gt_ap else TASK))))
     return {'source_pixel_sha256':digest(source),'source_teacher_sha256':teacher_sha,'profile':asdict(profile),'rate':rate,'encoder_sha256':digest(encoder),'detector':detector_identity,'task':tname,'utility_schema':UTILITY_SCHEMA}
 
 def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profile,rate,folder,model=None,anchor=None,price=1.,deterministic=False,fixed=None,split='train',verify=True,reward_config=None,state_version=LEGACY_STATE,reward_scale=100.,validation_gt=None,training_gt=None,action_grid=None,importance_model=None):
@@ -37,13 +38,14 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     if grid not in (CTU,QG_SIZE):raise ValueError('Unsupported action grid: '+str(grid))
     if model is not None and grid!=action_grid_size(state_version):raise ValueError('Model/action_grid mismatch')
     ny,nx,n_cells=(QG_NY,QG_NX,QG_N) if grid==QG_SIZE else (3,4,12)
-    min_d,max_d=(-4,6) if grid==QG_SIZE else (-2,2)
-    delta_bins=D5_DELTAS if grid==QG_SIZE else DELTAS
+    wide_qg64=uses_wide_qg64(state_version) and grid==QG_SIZE
+    min_d,max_d=((-6,6) if wide_qg64 else (-4,6)) if grid==QG_SIZE else (-2,2)
+    delta_bins=(D8_V4_DELTAS if wide_qg64 else D5_DELTAS) if grid==QG_SIZE else DELTAS
     gt=training_gt if split=='train' else validation_gt
     ap_key='training_ap' if split=='train' else 'validation_ap'
     if reward_config.uses_train_gt and gt is None:raise ValueError('GT reward requires authenticated labels for the same split; never fall back to teacher')
     if gt is not None:
-        expected_protocols=(TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL) if split=='train' else (VALIDATION_SELECTION,)
+        expected_protocols=(TRAINING_REWARD_PROTOCOL,D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,D8_V4_REWARD_PROTOCOL) if split=='train' else (VALIDATION_SELECTION,)
         if gt['protocol'] not in expected_protocols:raise ValueError('GT task protocol/split differs')
         if hashlib.sha256(canonical(gt['frames']).encode()).hexdigest()!=gt['gt_sha256']:raise ValueError('GT task identity differs')
         ap_frames={f['poc']:f for f in gt['frames']}
@@ -71,7 +73,7 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
     pergop=is_pergop(state_version)
     filter_enabled=is_d8(state_version) and d8_uses_filter(state_version) and model is not None
     state=StateBuilder(source,boxes,profile.frames,rate,price,state_ver_env,reward_config,importance_model=importance_model)
-    try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=fb_enabled,action_grid=grid,**({'enable_filter':True} if filter_enabled else {}))
+    try:proc=NativeProcess(encoder,source,folder,profile,rate,feedback=fb_enabled,action_grid=grid,**({'enable_filter':True} if filter_enabled else {}),**({'wide_delta':True} if wide_qg64 else {}))
     except BaseException:state.close();raise
     batch={k:[] for k in ('x','g','actions','log_prob','value','reward','done','aux_target','aux_weight')};records=[];by_poc={};occupancies=[];timing={'state':0.,'decision':0.,'encode_handshake':0.,'decoded_detector':0.}
     n_gops=profile.frames//profile.gop;gop_scores=[[] for _ in range(n_gops)];gop_ap_pairs=[[] for _ in range(n_gops)];by_gop={}
@@ -145,7 +147,9 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
                 score=anchor_score=0.0;gop_weight=0.0
                 if (k+1)%profile.gop==0:
                     gidx=k//profile.gop
-                    if reward_config.gop_gt_ap:
+                    if reward_config.gop_gt_dual_ap:
+                        cur_g=gt_gop_dual_ap(gop_ap_pairs[gidx],D8_V4_AP95_WEIGHT,D8_V4_AP50_WEIGHT) if gop_ap_pairs[gidx] else 1.0
+                    elif reward_config.gop_gt_ap:
                         cur_g=gt_gop_ap50_95(gop_ap_pairs[gidx]) if gop_ap_pairs[gidx] else 1.0
                     else:
                         cur_g=float(np.mean(gop_scores[gidx])) if gop_scores[gidx] else 1.0
@@ -238,29 +242,52 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
         if is_d8(state_version) and model is not None:
             gop_fa=np.asarray([r['factor_actions'] for r in records[::profile.gop]],np.int64)
             pm_all=np.concatenate([np.asarray(r.get('requested_part_modes',np.zeros(QG_N,np.int64)),np.int64) for r in records])
-            _,_,_,proi_bins,pbg_bins,_=d8_action_bins(state_version)
-            p_roi_vals=np.asarray(proi_bins,np.int64)[gop_fa[:,3]]
-            p_bg_vals=np.asarray(pbg_bins,np.int64)[gop_fa[:,4]]
+            roi_lo_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,_=d8_action_bins(state_version)
             f_lo_bins,f_hi_bins=d8_filter_bins_pair(state_version)
             f_hi_vals=np.asarray(f_hi_bins,np.int64)[gop_fa[:,6]]
-            f_lo_vals=f_hi_vals if is_d8_wm_v3(state_version) else np.asarray(f_lo_bins,np.int64)[gop_fa[:,5]]
-            mode_keys=(-1,0,1,2) if 1 in pbg_bins else (-1,0,2)
-            result['partition_action_diagnostics']={
-                'fraction_p_bg_on':float(np.mean(p_bg_vals>0)),
-                'fraction_p_roi_on':float(np.mean(p_roi_vals>0)),
-                'joint_mode_fractions':{f'({b},{r})':float(np.mean((p_bg_vals==b)&(p_roi_vals==r))) for b in pbg_bins for r in proi_bins},
-                'cell_mode_histogram':{str(m):float(np.mean(pm_all==m)) for m in mode_keys},
-            }
-            result['filter_action_diagnostics']={
-                'filt_lo_fractions':{D8_FILT_NAMES[b]:float(np.mean(f_lo_vals==b)) for b in D8_FILT_BINS},
-                'filt_hi_fractions':{D8_FILT_NAMES[b]:float(np.mean(f_hi_vals==b)) for b in D8_FILT_BINS},
-                'joint_filter_fractions':{f'({D8_FILT_NAMES[lo]},{D8_FILT_NAMES[hi]})':float(np.mean((f_lo_vals==lo)&(f_hi_vals==hi))) for lo in D8_FILT_BINS for hi in D8_FILT_BINS},
-                'mean_qp_bins':{
-                    'roi_lo':float(np.mean(np.asarray(d8_action_bins(state_version)[0],np.float32)[gop_fa[:,0]])),
-                    'bg_lo':float(np.mean(np.asarray(d8_action_bins(state_version)[1],np.float32)[gop_fa[:,1]])),
-                    'bg_hi':float(np.mean(np.asarray(d8_action_bins(state_version)[2],np.float32)[gop_fa[:,2]])),
-                },
-            }
+            if is_d8_v4(state_version):
+                f_lo_vals=f_hi_vals
+                filt_names=D8_V4_FILT_NAMES
+                gamma_vals=np.asarray(proi_bins,np.float32)[gop_fa[:,3]]
+                result['partition_action_diagnostics']={
+                    'fraction_p_bg_on':0.0,
+                    'fraction_p_roi_on':0.0,
+                    'joint_mode_fractions':{'(0,0)':1.0},
+                    'cell_mode_histogram':{'0':1.0},
+                }
+                result['filter_action_diagnostics']={
+                    'filt_lo_fractions':{filt_names[b]:float(np.mean(f_lo_vals==b)) for b in D8_FILT_BINS},
+                    'filt_hi_fractions':{filt_names[b]:float(np.mean(f_hi_vals==b)) for b in D8_FILT_BINS},
+                    'joint_filter_fractions':{f'({filt_names[lo]},{filt_names[hi]})':float(np.mean((f_lo_vals==lo)&(f_hi_vals==hi))) for lo in D8_FILT_BINS for hi in D8_FILT_BINS},
+                    'gamma_fractions':{f'{float(gv):.2f}':float(np.mean(np.isclose(gamma_vals,gv))) for gv in proi_bins},
+                    'mean_qp_bins':{
+                        'roi_lo':float(np.mean(np.asarray(roi_lo_bins,np.float32)[gop_fa[:,0]])),
+                        'bg_lo':float(np.mean(np.asarray(bg_lo_bins,np.float32)[gop_fa[:,1]])),
+                        'bg_hi':float(np.mean(np.asarray(bg_hi_bins,np.float32)[gop_fa[:,2]])),
+                        'gamma':float(np.mean(gamma_vals)),
+                    },
+                }
+            else:
+                p_roi_vals=np.asarray(proi_bins,np.int64)[gop_fa[:,3]]
+                p_bg_vals=np.asarray(pbg_bins,np.int64)[gop_fa[:,4]]
+                f_lo_vals=f_hi_vals if is_d8_wm_v3(state_version) else np.asarray(f_lo_bins,np.int64)[gop_fa[:,5]]
+                mode_keys=(-1,0,1,2) if 1 in pbg_bins else (-1,0,2)
+                result['partition_action_diagnostics']={
+                    'fraction_p_bg_on':float(np.mean(p_bg_vals>0)),
+                    'fraction_p_roi_on':float(np.mean(p_roi_vals>0)),
+                    'joint_mode_fractions':{f'({b},{r})':float(np.mean((p_bg_vals==b)&(p_roi_vals==r))) for b in pbg_bins for r in proi_bins},
+                    'cell_mode_histogram':{str(m):float(np.mean(pm_all==m)) for m in mode_keys},
+                }
+                result['filter_action_diagnostics']={
+                    'filt_lo_fractions':{D8_FILT_NAMES[b]:float(np.mean(f_lo_vals==b)) for b in D8_FILT_BINS},
+                    'filt_hi_fractions':{D8_FILT_NAMES[b]:float(np.mean(f_hi_vals==b)) for b in D8_FILT_BINS},
+                    'joint_filter_fractions':{f'({D8_FILT_NAMES[lo]},{D8_FILT_NAMES[hi]})':float(np.mean((f_lo_vals==lo)&(f_hi_vals==hi))) for lo in D8_FILT_BINS for hi in D8_FILT_BINS},
+                    'mean_qp_bins':{
+                        'roi_lo':float(np.mean(np.asarray(roi_lo_bins,np.float32)[gop_fa[:,0]])),
+                        'bg_lo':float(np.mean(np.asarray(bg_lo_bins,np.float32)[gop_fa[:,1]])),
+                        'bg_hi':float(np.mean(np.asarray(bg_hi_bins,np.float32)[gop_fa[:,2]])),
+                    },
+                }
         elif is_d7(state_version) and model is not None:
             fa=np.asarray([r['factor_actions'] for r in records],np.int64)
             pm_all=np.concatenate([np.asarray(r.get('requested_part_modes',np.zeros(QG_N,np.int64)),np.int64) for r in records])
@@ -274,7 +301,11 @@ def run_episode(*,encoder,decoder,source,boxes,detector,detector_identity,profil
             }
         if by_gop:
             result['by_gop']=by_gop
-            if reward_config.gop_gt_ap:
+            if reward_config.gop_gt_dual_ap:
+                result['gop_gt_dual_ap']=float(np.mean([by_gop[str(g)] for g in range(n_gops)]))
+                result['gop_gt_ap50_95']=float(np.mean([gt_gop_ap50_95(gop_ap_pairs[g]) if gop_ap_pairs[g] else 1.0 for g in range(n_gops)]))
+                result['gop_gt_miou_f1']=float(np.mean([float(np.mean(gs)) if gs else 1.0 for gs in gop_scores]))
+            elif reward_config.gop_gt_ap:
                 result['gop_gt_ap50_95']=float(np.mean([by_gop[str(g)] for g in range(n_gops)]))
                 result['gop_gt_miou_f1']=float(np.mean([float(np.mean(gs)) if gs else 1.0 for gs in gop_scores]))
             else:

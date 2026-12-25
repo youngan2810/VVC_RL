@@ -3,10 +3,10 @@ from pathlib import Path
 import json,platform
 import numpy as np
 import torch
-from .config import (SCHEMA,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,
-                     LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,D5_STATE,D51_STATE,
+from .config import (SCHEMA,TASK,GT_TASK,D5_TASK,D51_TASK,D51B_TASK,D8_V4_TASK,PPOConfig,RewardConfig,atomic_json,canonical,digest,fingerprint,
+                     LEGACY_STATE,state_shape,UTILITY_SCHEMA,validate_experiment,D4_STATE,D5_STATE,D51_STATE,is_d8_v4,
                      BUDGET_VALUE_SCALE,resolve_ppo_config,resolve_reward_config,TRAINING_REWARD_PROTOCOL,
-                     D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,uses_budget_offset,uses_rd_selection)
+                     D5_REWARD_PROTOCOL,D51_REWARD_PROTOCOL,D51B_REWARD_PROTOCOL,D8_V4_REWARD_PROTOCOL,uses_budget_offset,uses_rd_selection)
 from .data import DETECTOR_ID
 
 MANDATORY=('unit_contracts','rgb_protocol','native_noop_parity','all_five_integer_bins','spatial_mapping','actor_to_encoder',
@@ -34,9 +34,14 @@ def binding(root,toolchain,profile,workers=2,reward_config=None,ppo_config=None,
         if importlib.metadata.version('pycocotools')!='2.0.11':raise ValueError('COCO AP engine must be pycocotools==2.0.11')
         result['validation_selection']=VALIDATION_SELECTION
         result['metric_environment']={k:importlib.metadata.version(k) for k in ('pycocotools','scipy')}
+        if is_d8_v4(state_version):
+            result['rd_selection_mode']='balanced_ap50_ap50_95'
     if reward_config.gt_ap:
         result['task']=GT_TASK
         result['training_reward_protocol']=TRAINING_REWARD_PROTOCOL
+    elif reward_config.gop_gt_dual_ap:
+        result['task']=D8_V4_TASK
+        result['training_reward_protocol']=D8_V4_REWARD_PROTOCOL
     elif reward_config.relative_train_cap:
         result['task']=D51B_TASK
         result['training_reward_protocol']=D51B_REWARD_PROTOCOL

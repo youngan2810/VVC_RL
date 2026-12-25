@@ -6,20 +6,22 @@ from .config import Profile,FB,W,H,CTU,QG_SIZE,NY,NX,QG_NY,QG_NX,atomic_json,dig
 from .feedback import WinningTrace
 
 class NativeProcess:
-    def __init__(self,encoder,source,folder,profile,rate,timeout=300,*,feedback=False,action_grid=CTU,enable_filter=False):
+    def __init__(self,encoder,source,folder,profile,rate,timeout=300,*,feedback=False,action_grid=CTU,enable_filter=False,wide_delta=False):
         if action_grid not in (CTU,QG_SIZE):raise ValueError('Unsupported native action grid: '+str(action_grid))
+        if wide_delta and action_grid!=QG_SIZE:raise ValueError('wide_delta requires action_grid=64 (QG_SIZE)')
         self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=False)
         self.profile=profile.validate();self.rate=rate;self.timeout=timeout;self.k=0;self.bits=0;self.encode_ms_total=0.0;self.seen=set();self.episode=uuid.uuid4().hex
         self.action_grid=action_grid
         self.enable_filter=bool(enable_filter)
+        self.wide_delta=bool(wide_delta)
         self.expected_n=QG_NY*QG_NX if action_grid==QG_SIZE else NY*NX
-        self.min_delta,self.max_delta=(-4,6) if action_grid==QG_SIZE else (-2,2)
+        self.min_delta,self.max_delta=((-6,6) if self.wide_delta else (-4,6)) if action_grid==QG_SIZE else (-2,2)
         self.bridge=self.folder/'bridge';self.bridge.mkdir();self.recon=self.folder/'recon';self.recon.mkdir()
         self.stream=self.folder/'stream.266';self.log=self.folder/'encoder.log';self.logfile=self.log.open('wb')
         env={k:v for k,v in os.environ.items() if not k.startswith(('VVCRL_','VVENC_QPA_PROBE_','VVENC_RCDOT_','VVENC_RL_'))}
         env.update(VVCRL_SESSION_DIR=str(self.bridge.resolve()),VVCRL_EPISODE=self.episode,
           VVENC_QPA_PROBE_TRACE=str((self.folder/'trace.csv').resolve()),VVENC_QPA_PROBE_RECON=str(self.recon.resolve()))
-        if action_grid==QG_SIZE:env['VVCRL_ACTION_GRID']='qg64'
+        if action_grid==QG_SIZE:env['VVCRL_ACTION_GRID']='qg64_wide' if self.wide_delta else 'qg64'
         if self.enable_filter:env['VVCRL_ENABLE_FILTER']='1'
         self.feedback=WinningTrace(self.folder/'trace.csv',grid=action_grid) if feedback else None
         if feedback:env['VVCRL_FEEDBACK']='1'

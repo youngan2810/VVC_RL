@@ -64,12 +64,12 @@ def qg64_importance_action(p_imp,delta_base,delta_roi,delta_bg):
     raw=float(delta_base)+p*float(delta_roi)+(1.0-p)*float(delta_bg)
     return np.clip(np.rint(raw),-4,6).astype(np.int64).ravel()
 
-def qg64_ortho_action(p_imp,delta_roi,delta_bg,gamma=1.0):
-    """D5.1 orthogonal mapping: p_eff = p^gamma -> round(p_eff*d_roi + (1-p_eff)*d_bg) in [-4, 6]."""
+def qg64_ortho_action(p_imp,delta_roi,delta_bg,gamma=1.0,*,min_delta=-4,max_delta=6):
+    """D5.1 orthogonal mapping: p_eff = p^gamma -> round(p_eff*d_roi + (1-p_eff)*d_bg) in [min_delta, max_delta]."""
     p=np.clip(np.asarray(p_imp,np.float32).reshape(QG_NY,QG_NX),0.0,1.0)
     p_eff=np.where(p>0.0,np.power(np.maximum(p,1e-6),float(gamma)),0.0)
     raw=p_eff*float(delta_roi)+(1.0-p_eff)*float(delta_bg)
-    return np.clip(np.rint(raw),-4,6).astype(np.int64).ravel()
+    return np.clip(np.rint(raw),int(min_delta),int(max_delta)).astype(np.int64).ravel()
 
 def qg64_detector_free_temporal_action(p_imp,temporal_layer,reference=True):
     """Stage-0 detector-free temporal baseline (algebraically identical to headroom probe)."""
@@ -151,7 +151,7 @@ def d8_frame_controls(actions_7,p_imp,temporal_layer,reference=True,state_versio
       * WM-v2Opt: lo = T0 CRA anchor, hi = T1..T5
       * Legacy D8: lo = T0 CRA anchor, hi = T1..T5
     """
-    from .config import d8_action_bins,d8_filter_bins_pair,D8_STATE,D8_V3_BG_THRESH,is_d8_wm_v3
+    from .config import QG_N,d8_action_bins,d8_filter_bins_pair,D8_STATE,D8_V3_BG_THRESH,is_d8_v4,is_d8_wm_v3
     sv=state_version if state_version is not None else D8_STATE
     roi_bins,bg_lo_bins,bg_hi_bins,proi_bins,pbg_bins,_=d8_action_bins(sv)
     f_lo_bins,f_hi_bins=d8_filter_bins_pair(sv)
@@ -160,12 +160,29 @@ def d8_frame_controls(actions_7,p_imp,temporal_layer,reference=True,state_versio
     d_roi_lo=roi_bins[int(a[0])]
     d_bg_lo=bg_lo_bins[int(a[1])]
     d_bg_hi=bg_hi_bins[int(a[2])]
+    t=int(temporal_layer)
+    is_lo_tier=(t<=2 and bool(reference))
+    if is_d8_v4(sv):
+        gamma=float(proi_bins[int(a[3])])
+        f_hi=f_hi_bins[int(a[6])]
+        if is_lo_tier:
+            deltas=qg64_ortho_action(p_imp,d_roi_lo,d_bg_lo,gamma,min_delta=-6,max_delta=6)
+        else:
+            deltas=qg64_ortho_action(p_imp,0,d_bg_hi,gamma,min_delta=-6,max_delta=6)
+        part_modes=np.zeros(QG_N,np.int64)
+        if f_hi==0:
+            filter_action={'alf_disable':0,'sao_mode':0}
+        elif f_hi==1:
+            filter_action={'alf_disable':1,'sao_mode':0}
+        elif f_hi==2:
+            filter_action={'alf_disable':1,'sao_mode':0} if is_lo_tier else {'alf_disable':1,'sao_mode':2}
+        else:
+            raise ValueError(f'Invalid D8-v4 filter code={f_hi}; expected 0, 1, or 2')
+        return deltas,part_modes,filter_action
     p_roi_lo=proi_bins[int(a[3])]
     p_bg_hi=pbg_bins[int(a[4])]
     f_lo=f_lo_bins[int(a[5])]
     f_hi=f_hi_bins[int(a[6])]
-    t=int(temporal_layer)
-    is_lo_tier=(t<=2 and bool(reference))
     v3=is_d8_wm_v3(sv)
     if is_lo_tier:
         deltas=qg64_ortho_action(p_imp,d_roi_lo,d_bg_lo,1.0)
