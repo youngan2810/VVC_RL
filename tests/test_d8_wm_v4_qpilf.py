@@ -44,6 +44,8 @@ from vvcrl.config import (
     D8_WM_V3_STATE,
     D8_WM_V4_COSINE_UPDATES,
     D8_WM_V4_QPILF_STATE,
+    D8_PPO_V4_QPILF_STATE,
+    D8_SAC_V4_QPILF_STATE,
     Profile,
     QG_NX,
     QG_NY,
@@ -55,12 +57,16 @@ from vvcrl.config import (
     d8_filter_bins_pair,
     d8_uses_filter,
     d8_uses_partition,
+    is_d8_cs,
+    is_d8_sac,
     is_d8_v4,
+    is_d8_wm,
     is_d8_wm_cs,
     is_d8_wm_v2opt,
     is_d8_wm_v2opt_or_v3,
     is_d8_wm_v3,
     is_d8_wm_v4,
+    resolve_ppo_config,
     resolve_reward_config,
     uses_wide_qg64,
 )
@@ -68,8 +74,9 @@ from vvcrl.controls import d8_frame_controls, qg64_ortho_action
 from vvcrl.engine import NativeProcess
 from vvcrl.metrics import gt_gop_ap50_95, gt_gop_dual_ap
 from vvcrl.model import ActorCritic
-from vvcrl.ppo import d5_head_diagnostics, residual_mechanics_ok
+from vvcrl.ppo import PPO, d5_head_diagnostics, residual_mechanics_ok
 from vvcrl.reward import clip_objective, reward
+from vvcrl.sac import FactorizedDiscreteSAC
 from vvcrl.validation import better_rd_checkpoint, rd_validation_summary
 from vvcrl.world_model import joint_mpc_evaluate, make_learner, wm_v2opt_lr_mult
 
@@ -421,6 +428,102 @@ class TestD8WMV4QPILF(unittest.TestCase):
                 self.assertEqual((p_wide.min_delta, p_wide.max_delta), (-6, 6))
                 self.assertEqual(mock_popen.call_args.kwargs['env']['VVCRL_ACTION_GRID'], 'qg64_wide')
                 p_wide.logfile.close()
+
+    def test_ppo_and_sac_v4_qpilf_parity_and_update(self):
+        cases = (
+            (D8_PPO_V4_QPILF_STATE, False, PPO, 6),
+            (D8_SAC_V4_QPILF_STATE, True, FactorizedDiscreteSAC, 8),
+        )
+        for sv, exp_sac, exp_cls, exp_epochs in cases:
+            self.assertTrue(is_d8_v4(sv))
+            self.assertTrue(uses_wide_qg64(sv))
+            self.assertTrue(is_d8_cs(sv))
+            self.assertFalse(d8_uses_partition(sv))
+            self.assertTrue(d8_uses_filter(sv))
+            self.assertFalse(is_d8_wm(sv))
+            self.assertFalse(is_d8_wm_v4(sv))
+            self.assertFalse(is_d8_wm_cs(sv))
+            self.assertEqual(is_d8_sac(sv), exp_sac)
+            self.assertEqual(d8_action_bins(sv), (
+                D8_V4_ROI_LO_BINS,
+                D8_CS_BG_LO_BINS,
+                D8_CS_BG_HI_BINS,
+                D8_V4_GAMMA_BINS,
+                (0,),
+                D8_FILT_BINS,
+            ))
+            rc = resolve_reward_config(sv)
+            self.assertEqual(rc.version, D8_V4_REWARD)
+            self.assertAlmostEqual(rc.rate_save_coef, D8_RATE_SAVE_COEF, places=8)
+            pc = resolve_ppo_config(sv)
+            self.assertAlmostEqual(pc.learning_rate, 5e-4, places=8)
+            self.assertEqual(pc.epochs, exp_epochs)
+
+            torch.manual_seed(505)
+            m = ActorCritic(sv)
+            learner = make_learner(m)
+            self.assertIsInstance(learner, exp_cls)
+            if exp_sac:
+                self.assertEqual(learner.kl_coef, 0.0)
+
+            # Update-0 deterministic Cold-Start neutral parity
+            x0 = torch.zeros((1, 9, QG_NY, QG_NX), dtype=torch.float32)
+            g0 = torch.zeros((1, 23), dtype=torch.float32)
+            out0 = m.act(x0[0], g0[0], deterministic=True)
+            d0, pm0, fa0 = d8_frame_controls(out0['actions'], x0[0, 0], temporal_layer=0, reference=True, state_version=sv)
+            self.assertTrue(np.all(d0 == 0))
+            self.assertTrue(np.all(pm0 == 0))
+            self.assertEqual(fa0, {'alf_disable': 0, 'sao_mode': 0})
+
+            # Synthetic 8-GOP rollout update + diagnostics + save/reload parity
+            n = 8
+            rng = np.random.default_rng(91)
+            xs = rng.normal(0.0, 1.0, size=(n, 9, QG_NY, QG_NX)).astype(np.float32)
+            xs[:, 0] = np.clip(xs[:, 0] * 0.2 + 0.3, 0.0, 1.0)
+            xs[:, 6] = 1.0
+            gs = np.zeros((n, 23), dtype=np.float32)
+            gs[:, 1] = np.arange(n, dtype=np.float32) / float(n)
+            gs[:, 3] = np.linspace(0.0, 0.85, n, dtype=np.float32)
+            gs[:, 14] = 0.10
+            acts = np.zeros((n, 7), dtype=np.int64)
+            acts[:, 0] = 0  # roi_lo = -6
+            acts[:, 3] = 0  # gamma = 0.65
+            with torch.no_grad():
+                ev = m.evaluate(torch.from_numpy(xs), torch.from_numpy(gs), torch.from_numpy(acts))
+                self.assertIn('gamma_logits', ev)
+                diag = d5_head_diagnostics(ev)
+                self.assertIn('gamma', diag)
+                lps = ev['log_prob'].numpy()
+                vals = ev['value'].numpy()
+            done = np.zeros(n, dtype=bool)
+            done[-1] = True
+            batch = {
+                'x': xs, 'g': gs, 'actions': acts, 'log_prob': lps, 'value': vals,
+                'reward': np.linspace(0.02, 0.12, n, dtype=np.float32), 'done': done,
+                'aux_target': np.full((n, QG_NY, QG_NX), 0.5, dtype=np.float32),
+                'aux_weight': np.ones((n, QG_NY, QG_NX), dtype=np.float32),
+            }
+            stats = learner.update(batch)
+            self.assertGreater(stats['actor_head_change'], 0.0, sv)
+            self.assertGreater(stats['critic_head_change'], 0.0, sv)
+            self.assertGreater(stats['policy_head_gradient_norm'], 0.0, sv)
+            self.assertTrue(residual_mechanics_ok(m, stats), f'residual_mechanics_ok failed for {sv}')
+
+            # Save/reload parity (model + optimizer + SAC extra_state_dict)
+            m2 = ActorCritic(sv)
+            m2.load_state_dict(m.state_dict())
+            l2 = make_learner(m2)
+            l2.optimizer.load_state_dict(learner.optimizer.state_dict())
+            if exp_sac:
+                l2.load_extra_state_dict(learner.extra_state_dict())
+                self.assertEqual(l2.update_count, 1)
+                self.assertEqual(len(l2.buffer), n)
+
+        # Confirm WM-v4 remains untouched
+        self.assertTrue(is_d8_wm_v4(D8_WM_V4_QPILF_STATE))
+        self.assertTrue(is_d8_wm(D8_WM_V4_QPILF_STATE))
+        self.assertTrue(is_d8_wm_cs(D8_WM_V4_QPILF_STATE))
+        self.assertEqual(ActorCritic(D8_WM_V4_QPILF_STATE)._wm_joint_table.shape, (360, 7))
 
 
 if __name__ == '__main__':

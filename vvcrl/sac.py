@@ -381,7 +381,7 @@ class FactorizedDiscreteSAC:
             replay_error = float((replay['log_prob'] - old_log).abs().max())
             value_error = float((replay['value'] - torch.as_tensor(batch['value'])).abs().max())
             learning['head_behavior_before_update'] = d5_head_diagnostics(replay)
-            head_keys = ('roi_lo_logits', 'bg_lo_logits', 'bg_hi_logits', 'proi_lo_logits', 'pbg_hi_logits', 'filt_lo_logits', 'filt_hi_logits')
+            head_keys = tuple(f'{name}_logits' for name, _, _, _ in m._d8_head_specs)
             factor_probabilities = np.concatenate([replay[k].softmax(-1).cpu().numpy() for k in head_keys], axis=-1)
             factor_actions = replay['factor_actions'].cpu().numpy()
             factor_active = np.ones((len(x), len(head_keys)), dtype=bool)

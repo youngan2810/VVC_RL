@@ -253,7 +253,8 @@ class ActorCritic(nn.Module):
             s_lin=nn.Linear(7,len(bins),bias=False)
             with torch.no_grad():
                 s_lin.weight.zero_()
-                s_lin.weight[bins.index(ws_val),0]=_gap(ws_prob,len(bins))
+                if len(bins)>1:
+                    s_lin.weight[bins.index(ws_val),0]=_gap(ws_prob,len(bins))
             setattr(self,f'd8_skip_{name}',s_lin)
         self.critic_spatial=nn.Sequential(
             nn.Conv2d(spatial_channels,32,3,padding=1),nn.GroupNorm(4,32),nn.Tanh(),
@@ -538,8 +539,14 @@ class ActorCritic(nn.Module):
         d_roi_lo=self._d8_roi_lo.to(x.device)[chosen[0]][:,None,None]
         d_bg_lo=self._d8_bg_lo.to(x.device)[chosen[1]][:,None,None]
         d_bg_hi=self._d8_bg_hi.to(x.device)[chosen[2]][:,None,None]
-        deltas_lo=torch.round(p_imp*d_roi_lo+(1.0-p_imp)*d_bg_lo).clamp(-4.0,6.0)
-        deltas_hi=torch.round((1.0-p_imp)*d_bg_hi).clamp(-4.0,6.0)
+        if is_d8_v4(self.state_version):
+            d_gamma=self._d8_gamma.to(x.device)[chosen[3]][:,None,None]
+            p_eff=torch.where(p_imp>0.0,p_imp.clamp_min(1e-6).pow(d_gamma),torch.zeros_like(p_imp))
+            deltas_lo=torch.round(p_eff*d_roi_lo+(1.0-p_eff)*d_bg_lo).clamp(-6.0,6.0)
+            deltas_hi=torch.round((1.0-p_eff)*d_bg_hi).clamp(-6.0,6.0)
+        else:
+            deltas_lo=torch.round(p_imp*d_roi_lo+(1.0-p_imp)*d_bg_lo).clamp(-4.0,6.0)
+            deltas_hi=torch.round((1.0-p_imp)*d_bg_hi).clamp(-4.0,6.0)
         cz,cpool=self._features(x,g,self.critic_spatial,self.critic_global)
         aux=self.auxiliary(torch.cat([cz,(deltas_lo/6.0).unsqueeze(1),(deltas_hi/6.0).unsqueeze(1)],dim=1)).squeeze(1)
         value_residual=self.critic(cpool).squeeze(-1);value_offset=self.value_budget_offset(g)
