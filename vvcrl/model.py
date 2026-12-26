@@ -4,11 +4,12 @@ from torch import nn
 from torch.distributions import Categorical
 from .config import (NY,NX,N,QG_NY,QG_NX,QG_N,LEGACY_STATE,state_shape,D_STATES,REGION_STATES,
                      D2_NEUTRAL_STATE,D4_STATE,D5_STATE,D51_STATE,D51B_STATE,D7_STATE,D8_STATE,
-                     d8_action_bins,d8_filter_bins_pair,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_cs,is_d8_v4,is_d8_wm,is_d8_wm2,is_d8_wm_cs,is_d8_wm_v2opt,is_d8_wm_v3,is_d8_wm_v4,is_d8_wm_v2opt_or_v3,BUDGET_VALUE_SCALE,
+                     d8_action_bins,d8_filter_bins_pair,is_d5,is_d51,is_d51b,is_d7,is_d8,is_d8_cs,is_d8_v4,is_d8_wm,is_d8_wm2,is_d8_wm_cs,is_d8_wm_v2opt,is_d8_wm_v3,is_d8_wm_v4,is_d8_wm_v4b,is_d8_wm_v2opt_or_v3,BUDGET_VALUE_SCALE,
                      D5_BASE_BINS,D5_ROI_BINS,D5_BG_BINS,D51_ROI_BINS,D51_BG_BINS,D51_GAMMA_BINS,
                      D7_PBG_BINS,D7_PROI_BINS,D7_BG_THRESH,D7_ROI_THRESH,
                      D8_MLP_RESIDUAL_SCALE,D8_WM_ENSEMBLE_SIZE,D8_WM2_UNCERTAINTY_BETA,D8_WM2_MPC_TEMP,
                      D8_WM_CS_UNCERTAINTY_BETA,D8_WM_CS_MPC_TEMP,D8_WM_V3_UNCERTAINTY_BETA,
+                     D8_WM_V4B_PAIR_SCALE,D8_WM_V4B_R_SKIP_SCALE,D8_WM_V4B_UNCERTAINTY_BETA,D8_WM_V4B_TRAIN_MPC_TEMP,
                      uses_budget_offset,uses_disjoint_critic)
 from .world_model import ProbabilisticDynamicsNet,build_d8_joint_prior,d8_skip_features,joint_mpc_evaluate
 
@@ -273,7 +274,16 @@ class ActorCritic(nn.Module):
         self._d8_head_specs=self._d8_specs_for(self.state_version)
         roi_bins,bg_lo_bins,bg_hi_bins,*_=d8_action_bins(self.state_version)
         wm_ver='cs' if is_d8_wm_cs(self.state_version) else ('v2' if is_d8_wm2(self.state_version) else 'v1')
-        self.wm_ensemble=nn.ModuleList([ProbabilisticDynamicsNet(self._d8_head_specs,version=wm_ver) for _ in range(D8_WM_ENSEMBLE_SIZE)])
+        v4b=is_d8_wm_v4b(self.state_version)
+        self.wm_ensemble=nn.ModuleList([
+            ProbabilisticDynamicsNet(
+                self._d8_head_specs,
+                version=wm_ver,
+                pair_scale=(D8_WM_V4B_PAIR_SCALE if v4b else None),
+                r_skip_scale=(D8_WM_V4B_R_SKIP_SCALE if v4b else None),
+            )
+            for _ in range(D8_WM_ENSEMBLE_SIZE)
+        ])
         self.register_buffer('wm_confidence',torch.tensor(0.0,dtype=torch.float32))
         if wm_ver in ('v2','cs'):
             self.register_buffer('wm_prior_weight',torch.tensor(1.0,dtype=torch.float32))
@@ -568,16 +578,18 @@ class ActorCritic(nn.Module):
         p_imp=x[:,0].clamp(0.0,1.0)
         if is_d8_wm_cs(self.state_version):
             v4=is_d8_wm_v4(self.state_version)
+            v4b=is_d8_wm_v4b(self.state_version)
             joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(
                 self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp,
                 wm_prior_weight=self.wm_prior_weight,video_calibrated_lookahead=True,
                 anchor_relative_lcb=False,rd_lagrangian=True,
                 relaxed_budget_margin=is_d8_wm_v2opt(self.state_version),
                 calibrated_v3_rd=is_d8_wm_v3(self.state_version),
-                calibrated_v4_rd=v4,
+                calibrated_v4_rd=(v4 and not v4b),
+                calibrated_v4b_rd=v4b,
                 generalized_horizon=is_d8_wm_v2opt_or_v3(self.state_version) or v4,
-                beta=(D8_WM_V3_UNCERTAINTY_BETA if (is_d8_wm_v3(self.state_version) or v4) else D8_WM_CS_UNCERTAINTY_BETA),
-                temp=D8_WM_CS_MPC_TEMP)
+                beta=(D8_WM_V4B_UNCERTAINTY_BETA if v4b else (D8_WM_V3_UNCERTAINTY_BETA if (is_d8_wm_v3(self.state_version) or v4) else D8_WM_CS_UNCERTAINTY_BETA)),
+                temp=((D8_WM_CS_MPC_TEMP if deterministic else D8_WM_V4B_TRAIN_MPC_TEMP) if v4b else D8_WM_CS_MPC_TEMP))
         elif is_d8_wm2(self.state_version):
             joint_logits,logits_map,q_mean,q_std,budget_flip=joint_mpc_evaluate(
                 self.wm_ensemble,x,g,self.wm_confidence,self._wm_prior_logp,

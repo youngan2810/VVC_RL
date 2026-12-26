@@ -42,6 +42,7 @@ from .config import (
     D8_WM_V2OPT_LR_MIN_MULT,
     D8_WM_V3_MLP_WEIGHT_DECAY,
     D8_WM_V4_COSINE_UPDATES,
+    D8_WM_V4B_SKIP_WEIGHT_DECAY,
     D8_WM_WARMUP_GOPS,
     QG_N,
     QG_NX,
@@ -53,6 +54,7 @@ from .config import (
     is_d8_wm_v2opt,
     is_d8_wm_v3,
     is_d8_wm_v4,
+    is_d8_wm_v4b,
     is_d8_wm_v2opt_or_v3,
     resolve_ppo_config,
     state_shape,
@@ -249,11 +251,13 @@ class WMReplayBuffer:
 class ProbabilisticDynamicsNet(nn.Module):
     """Dueling factorized heteroscedastic GOP dynamics model (DeltaU%, DeltaR_res)."""
 
-    def __init__(self, head_specs, *, version='v1'):
+    def __init__(self, head_specs, *, version='v1', pair_scale=None, r_skip_scale=None):
         super().__init__()
         if version not in ('v1', 'v2', 'cs'):
             raise ValueError(f'Unknown ProbabilisticDynamicsNet version: {version}')
         self.version = version
+        self.pair_scale = float(D8_WM2_PAIR_SCALE if pair_scale is None else pair_scale)
+        self.r_skip_scale = None if r_skip_scale is None else float(r_skip_scale)
         skip_dim = 9 if version in ('v2', 'cs') else 7
         sc, gc = state_shape(D8_WM_STATE)
         self.head_specs = tuple((name, tuple(bins)) for name, bins, _, _ in head_specs)
@@ -350,7 +354,7 @@ class ProbabilisticDynamicsNet(nn.Module):
             sq = emb.square()
             sum_sq = sq if sum_sq is None else (sum_sq + sq)
         inter = 0.5 * (sum_v.square().sum(dim=-1) - sum_sq.sum(dim=-1))
-        return D8_WM2_PAIR_SCALE * torch.tanh(inter)
+        return getattr(self, 'pair_scale', D8_WM2_PAIR_SCALE) * torch.tanh(inter)
 
     def _pairwise_all_joint(self, prefix):
         n_heads = len(self.head_specs)
@@ -366,7 +370,7 @@ class ProbabilisticDynamicsNet(nn.Module):
             sq = ev.square()
             sum_sq = sq if sum_sq is None else (sum_sq + sq)
         inter = 0.5 * (sum_v.square().sum(dim=-1) - sum_sq.sum(dim=-1))
-        return D8_WM2_PAIR_SCALE * torch.tanh(inter.reshape(1, -1))
+        return getattr(self, 'pair_scale', D8_WM2_PAIR_SCALE) * torch.tanh(inter.reshape(1, -1))
 
     def forward(self, x, g):
         h, s_ctrl = self._encode(x, g)
@@ -377,7 +381,8 @@ class ProbabilisticDynamicsNet(nn.Module):
         du = {}
         dr = {}
         ver = getattr(self, 'version', 'v1')
-        r_skip_scale = D8_WM_CS_R_SKIP_SCALE if ver == 'cs' else (D8_WM2_R_SKIP_SCALE if ver == 'v2' else 1.0)
+        custom_rs = getattr(self, 'r_skip_scale', None)
+        r_skip_scale = custom_rs if custom_rs is not None else (D8_WM_CS_R_SKIP_SCALE if ver == 'cs' else (D8_WM2_R_SKIP_SCALE if ver == 'v2' else 1.0))
         for name, bins in self.head_specs:
             if len(bins) <= 1:
                 du[name] = u0.new_zeros((len(x), 1))
@@ -443,6 +448,7 @@ def joint_mpc_evaluate(
     relaxed_budget_margin=False,
     calibrated_v3_rd=False,
     calibrated_v4_rd=False,
+    calibrated_v4b_rd=False,
     generalized_horizon=False,
     gop_frac=0.125,
     rate_tolerance=0.02,
@@ -492,7 +498,10 @@ def joint_mpc_evaluate(
         cal_steady = (nom_steady + 0.6 * video_bias).clamp(cb_lo, cb_hi)
 
     if rd_lagrangian:
-        if calibrated_v4_rd:
+        if calibrated_v4b_rd:
+            lam_bd = (0.008 * torch.exp(-0.75 * g[:, 0])).clamp(0.004, 0.016).unsqueeze(1)
+            c_end_eff = c_end - 0.8
+        elif calibrated_v4_rd:
             lam_bd = (0.008 * torch.exp(-0.75 * g[:, 0])).clamp(0.004, 0.016).unsqueeze(1)
             c_end_eff = c_end - 0.5
         elif calibrated_v3_rd:
@@ -525,7 +534,15 @@ def joint_mpc_evaluate(
         u_end_k = u_t + delta_u_k + cur_hot_bias + rem_gops * u_rem
         u_end_base_k = u_t + u0_c + cur_hot_bias + rem_gops * u_rem
         cap_pen_k = -price * (torch.relu(u_end_k - c_end_eff) - torch.relu(u_end_base_k - c_end_eff))
-        obj_k = (dr_joint_k - lam_bd * du_joint_k) if rd_lagrangian else dr_joint_k
+        if rd_lagrangian:
+            if calibrated_v4b_rd:
+                surplus_gate = torch.sigmoid((u_end_base_k - 98.5) / 1.5)
+                eff_du_k = torch.where(du_joint_k < 0.0, du_joint_k * surplus_gate, du_joint_k)
+                obj_k = dr_joint_k - lam_bd * eff_du_k
+            else:
+                obj_k = dr_joint_k - lam_bd * du_joint_k
+        else:
+            obj_k = dr_joint_k
         dq_members.append(obj_k + cap_pen_k)
         dr_members.append(obj_k)
 
@@ -593,9 +610,10 @@ class WorldModelLearner:
         self.is_v2opt = is_d8_wm_v2opt(model.state_version)
         self.is_v3 = is_d8_wm_v3(model.state_version)
         self.is_v4 = is_d8_wm_v4(model.state_version)
+        self.is_v4b = is_d8_wm_v4b(model.state_version)
         self.is_v2opt_family = is_d8_wm_v2opt_or_v3(model.state_version) or self.is_v4
         self.is_v2_family = self.is_v2 or self.is_cs
-        skip_wd = D8_WM2_SKIP_WEIGHT_DECAY if self.is_v2_family else D8_WM_SKIP_WEIGHT_DECAY
+        skip_wd = D8_WM_V4B_SKIP_WEIGHT_DECAY if self.is_v4b else (D8_WM2_SKIP_WEIGHT_DECAY if self.is_v2_family else D8_WM_SKIP_WEIGHT_DECAY)
         mlp_wd = D8_WM_V3_MLP_WEIGHT_DECAY if (self.is_v3 or self.is_v4) else D8_WM_MLP_WEIGHT_DECAY
         self.optimizer = torch.optim.AdamW(
             [

@@ -44,8 +44,18 @@ from vvcrl.config import (
     D8_WM_V3_STATE,
     D8_WM_V4_COSINE_UPDATES,
     D8_WM_V4_QPILF_STATE,
+    D8_WM_V4B_PAIR_SCALE,
+    D8_WM_V4B_QPILF_STATE,
+    D8_WM_V4B_R_SKIP_SCALE,
+    D8_WM_V4B_SKIP_WEIGHT_DECAY,
+    D8_WM_V4B_TRAIN_MPC_TEMP,
+    D8_WM_V4B_UNCERTAINTY_BETA,
     D8_PPO_V4_QPILF_STATE,
     D8_SAC_V4_QPILF_STATE,
+    D8_WM_CS_MPC_TEMP,
+    D8_WM2_PAIR_SCALE,
+    D8_WM2_SKIP_WEIGHT_DECAY,
+    D8_WM_CS_R_SKIP_SCALE,
     Profile,
     QG_NX,
     QG_NY,
@@ -66,6 +76,7 @@ from vvcrl.config import (
     is_d8_wm_v2opt_or_v3,
     is_d8_wm_v3,
     is_d8_wm_v4,
+    is_d8_wm_v4b,
     resolve_ppo_config,
     resolve_reward_config,
     uses_wide_qg64,
@@ -521,9 +532,157 @@ class TestD8WMV4QPILF(unittest.TestCase):
 
         # Confirm WM-v4 remains untouched
         self.assertTrue(is_d8_wm_v4(D8_WM_V4_QPILF_STATE))
+        self.assertFalse(is_d8_wm_v4b(D8_WM_V4_QPILF_STATE))
         self.assertTrue(is_d8_wm(D8_WM_V4_QPILF_STATE))
         self.assertTrue(is_d8_wm_cs(D8_WM_V4_QPILF_STATE))
         self.assertEqual(ActorCritic(D8_WM_V4_QPILF_STATE)._wm_joint_table.shape, (360, 7))
+
+    def test_v4b_registration_isolation_and_mdp_parity(self):
+        self.assertTrue(is_d8_v4(D8_WM_V4B_QPILF_STATE))
+        self.assertTrue(is_d8_wm(D8_WM_V4B_QPILF_STATE))
+        self.assertTrue(is_d8_wm_cs(D8_WM_V4B_QPILF_STATE))
+        self.assertTrue(is_d8_wm_v4(D8_WM_V4B_QPILF_STATE))
+        self.assertTrue(is_d8_wm_v4b(D8_WM_V4B_QPILF_STATE))
+        self.assertFalse(is_d8_sac(D8_WM_V4B_QPILF_STATE))
+        self.assertTrue(uses_wide_qg64(D8_WM_V4B_QPILF_STATE))
+        self.assertFalse(d8_uses_partition(D8_WM_V4B_QPILF_STATE))
+        self.assertTrue(d8_uses_filter(D8_WM_V4B_QPILF_STATE))
+
+        # Identical MDP contract (action bins, filter bins, reward) to v4/PPO-v4/SAC-v4
+        self.assertEqual(d8_action_bins(D8_WM_V4B_QPILF_STATE), d8_action_bins(D8_WM_V4_QPILF_STATE))
+        self.assertEqual(d8_filter_bins_pair(D8_WM_V4B_QPILF_STATE), d8_filter_bins_pair(D8_WM_V4_QPILF_STATE))
+        self.assertEqual(resolve_reward_config(D8_WM_V4B_QPILF_STATE), resolve_reward_config(D8_WM_V4_QPILF_STATE))
+        self.assertEqual(resolve_reward_config(D8_WM_V4B_QPILF_STATE), resolve_reward_config(D8_PPO_V4_QPILF_STATE))
+        self.assertEqual(resolve_reward_config(D8_WM_V4B_QPILF_STATE), resolve_reward_config(D8_SAC_V4_QPILF_STATE))
+
+        m_v4 = ActorCritic(D8_WM_V4_QPILF_STATE)
+        m_v4b = ActorCritic(D8_WM_V4B_QPILF_STATE)
+        l_v4 = make_learner(m_v4)
+        l_v4b = make_learner(m_v4b)
+        self.assertEqual(m_v4b._wm_joint_table.shape, (360, 7))
+        self.assertAlmostEqual(m_v4.wm_ensemble[0].pair_scale, D8_WM2_PAIR_SCALE)
+        self.assertIsNone(m_v4.wm_ensemble[0].r_skip_scale)
+        self.assertAlmostEqual(m_v4b.wm_ensemble[0].pair_scale, D8_WM_V4B_PAIR_SCALE)
+        self.assertAlmostEqual(m_v4b.wm_ensemble[0].r_skip_scale, D8_WM_V4B_R_SKIP_SCALE)
+        skip_wd_v4 = next(pg['weight_decay'] for pg in l_v4.optimizer.param_groups if pg['name'] == 'wm_skip')
+        skip_wd_v4b = next(pg['weight_decay'] for pg in l_v4b.optimizer.param_groups if pg['name'] == 'wm_skip')
+        self.assertAlmostEqual(skip_wd_v4, D8_WM2_SKIP_WEIGHT_DECAY)
+        self.assertAlmostEqual(skip_wd_v4b, D8_WM_V4B_SKIP_WEIGHT_DECAY)
+
+        # Update-0 Cold-Start neutral parity
+        x0 = torch.zeros((1, 9, QG_NY, QG_NX), dtype=torch.float32)
+        g0 = torch.zeros((1, 23), dtype=torch.float32)
+        out0 = m_v4b.act(x0[0], g0[0], deterministic=True)
+        d0, pm0, fa0 = d8_frame_controls(out0['actions'], x0[0, 0], temporal_layer=0, reference=True, state_version=D8_WM_V4B_QPILF_STATE)
+        self.assertTrue(np.all(d0 == 0))
+        self.assertTrue(np.all(pm0 == 0))
+        self.assertEqual(fa0, {'alf_disable': 0, 'sao_mode': 0})
+
+    def test_v4b_surplus_gated_lambda_contract(self):
+        class _StubMember:
+            def __init__(self, du_vec, dr_vec, u0_val=11.6):
+                self.head_specs = [('h', (0, 1, 2))]
+                self.dims = (3,)
+                self._u0 = torch.tensor([u0_val], dtype=torch.float32)
+                self._du = torch.tensor([du_vec], dtype=torch.float32)
+                self._dr = torch.tensor([dr_vec], dtype=torch.float32)
+
+            def predict_all_joint(self, x, g):
+                return self._u0, self._du, self._dr
+
+        prior = torch.zeros(3, dtype=torch.float32)
+        x = torch.zeros((1, 9, QG_NY, QG_NX), dtype=torch.float32)
+        # Action 0: base (du=0, dr=0); Action 1: bit-saving (du=-2.0, dr=0); Action 2: bit-spending (du=+2.0, dr=0)
+        ens = [_StubMember([0.0, -2.0, 2.0], [0.0, 0.0, 0.0], u0_val=11.6)]
+
+        # Case 1: u_end_base >= 100% (GOP 7, u_t=90.0 -> u_end_base=101.6%)
+        g_hot = torch.zeros((1, 23), dtype=torch.float32)
+        g_hot[0, 0] = 0.0  # 120k -> lam_bd = 0.008
+        g_hot[0, 1] = 7.0 / 8.0
+        g_hot[0, 3] = 0.90
+        g_hot[0, 14] = 0.0  # isolate pure RD objective without cap_pen_k
+        _, _, q_hot_v4, _, _ = joint_mpc_evaluate(
+            ens, x, g_hot, 1.0, prior,
+            video_calibrated_lookahead=True, rd_lagrangian=True, calibrated_v4_rd=True,
+        )
+        _, _, q_hot_v4b, _, _ = joint_mpc_evaluate(
+            ens, x, g_hot, 1.0, prior,
+            video_calibrated_lookahead=True, rd_lagrangian=True, calibrated_v4b_rd=True,
+        )
+        # Bit-saving bonus retained near full strength (>= 80% of v4) when tight/hot
+        self.assertGreater(float(q_hot_v4b[0, 1]), 0.80 * float(q_hot_v4[0, 1]))
+        # Bit-spending penalty identical
+        self.assertAlmostEqual(float(q_hot_v4b[0, 2]), float(q_hot_v4[0, 2]), places=6)
+
+        # Case 2: u_end_base <= 94% (GOP 7, u_t=82.0 -> u_end_base=93.6%, large surplus)
+        g_cool = g_hot.clone()
+        g_cool[0, 3] = 0.82
+        _, _, q_cool_v4, _, _ = joint_mpc_evaluate(
+            ens, x, g_cool, 1.0, prior,
+            video_calibrated_lookahead=True, rd_lagrangian=True, calibrated_v4_rd=True,
+        )
+        _, _, q_cool_v4b, _, _ = joint_mpc_evaluate(
+            ens, x, g_cool, 1.0, prior,
+            video_calibrated_lookahead=True, rd_lagrangian=True, calibrated_v4b_rd=True,
+        )
+        # Bit-saving bonus strongly attenuated (< 15% of v4) when well below target
+        self.assertLess(float(q_cool_v4b[0, 1]), 0.15 * float(q_cool_v4[0, 1]))
+        # Bit-spending penalty still identical
+        self.assertAlmostEqual(float(q_cool_v4b[0, 2]), float(q_cool_v4[0, 2]), places=6)
+
+    def test_v4b_learner_update_temp_and_reload_parity(self):
+        sv = D8_WM_V4B_QPILF_STATE
+        m = ActorCritic(sv)
+        learner = make_learner(m)
+        self.assertTrue(learner.is_v4 and learner.is_v4b)
+        n = 8
+        rng = np.random.default_rng(123)
+        xs = rng.normal(0.0, 1.0, size=(n, 9, QG_NY, QG_NX)).astype(np.float32)
+        xs[:, 0] = np.clip(xs[:, 0] * 0.2 + 0.3, 0.0, 1.0)
+        xs[:, 6] = 1.0
+        gs = np.zeros((n, 23), dtype=np.float32)
+        gs[:, 1] = np.arange(n, dtype=np.float32) / float(n)
+        gs[:, 3] = np.linspace(0.0, 0.85, n, dtype=np.float32)
+        gs[:, 14] = 0.10
+        acts = np.zeros((n, 7), dtype=np.int64)
+        acts[:, 0] = 0
+        acts[:, 3] = 0
+        with torch.no_grad():
+            ev = m.evaluate(torch.from_numpy(xs), torch.from_numpy(gs), torch.from_numpy(acts))
+            lps = ev['log_prob'].numpy()
+            vals = ev['value'].numpy()
+        done = np.zeros(n, dtype=bool)
+        done[-1] = True
+        batch = {
+            'x': xs, 'g': gs, 'actions': acts, 'log_prob': lps, 'value': vals,
+            'reward': np.linspace(0.02, 0.12, n, dtype=np.float32), 'done': done,
+            'aux_target': np.full((n, QG_NY, QG_NX), 0.5, dtype=np.float32),
+            'aux_weight': np.ones((n, QG_NY, QG_NX), dtype=np.float32),
+        }
+        stats = learner.update(batch)
+        self.assertLess(stats['replay_logprob_error'], 1e-5)
+        self.assertTrue(residual_mechanics_ok(m, stats))
+
+        # Verify train temp (0.22) vs deterministic eval temp (0.15) logit scaling (excluding unscaled prior)
+        with torch.no_grad():
+            xt, gt = torch.from_numpy(xs[:1]), torch.from_numpy(gs[:1])
+            prior = m.wm_prior_weight * m._wm_prior_logp.unsqueeze(0)
+            ev_tr = m.evaluate(xt, gt, deterministic=False)
+            ev_ev = m.evaluate(xt, gt, deterministic=True)
+            centered_tr = (ev_tr['joint_logits'] - prior) * D8_WM_V4B_TRAIN_MPC_TEMP
+            centered_ev = (ev_ev['joint_logits'] - prior) * D8_WM_CS_MPC_TEMP
+            self.assertLess(float((centered_tr - centered_ev).abs().max()), 1e-6)
+
+        # Save / reload exact deterministic parity
+        m2 = ActorCritic(sv)
+        m2.load_state_dict(m.state_dict())
+        l2 = make_learner(m2)
+        l2.optimizer.load_state_dict(learner.optimizer.state_dict())
+        l2.load_extra_state_dict(learner.extra_state_dict())
+        with torch.no_grad():
+            a1 = m.act(torch.from_numpy(xs[0]), torch.from_numpy(gs[0]), deterministic=True)['actions']
+            a2 = m2.act(torch.from_numpy(xs[0]), torch.from_numpy(gs[0]), deterministic=True)['actions']
+            self.assertTrue(np.array_equal(a1, a2))
 
 
 if __name__ == '__main__':
